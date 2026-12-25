@@ -1372,14 +1372,12 @@ class DesignToolRegistry:
         use_api = (engine == 'api') or (engine == 'auto' and self.config.image_gen.is_configured())
 
         if not use_api:
-            # 重要防呆：内容识别填充只能「去杂物/补背景」，绝不能用来「画新主体（如圣诞树）」！
-            if engine != 'content_aware' and prompt and not _is_removal_prompt(prompt):
+            # 重要防呆：内容识别填充只能「去杂物/补背景」，即使显式传 engine="content_aware" 也绝不能用来「画新主体（如圣诞树）」！
+            if prompt and not _is_removal_prompt(prompt):
                 raise ValueError(
-                    f'无法生成新物体「{prompt[:40]}」：当前尚未配置开源生图/重绘模型 API Key（image_gen），'
-                    '内置「内容识别填充」仅支持移除杂物并补全周围背景，不能凭空绘制新主体。'
-                    '请任选一种方式：1) 在「设置/MCP」填写低价开源生图 Key（如硅基流动 FLUX.1-schnell / Qwen-Image）；'
-                    '2) 提供本地素材图路径（PNG/JPG），我可直接替换智能对象或置入融合；'
-                    '3) 若仅需去掉当前主体留出背景，请明确指定 engine="content_aware"。'
+                    f'无法用内容识别填充生成新物体「{prompt[:40]}」：内置「内容识别填充」仅支持移除杂物并补全周围背景，不能凭空绘制新主体。'
+                    '请确认：1) 若要生成新主体，请使用 engine="api"（需已配置 image_gen，如硅基流动 Kwai-Kolors/Kolors 或 Qwen/Qwen-Image-Edit-2509）；'
+                    '2) 若仅需去掉当前主体留出背景，请将 prompt 设为「移除当前主体」或留空。'
                 )
             # 非破坏退回：先新建独立空白像素层，再跨可见层取样填充（兼容当前选中文字/调整/智能对象层）
             commands: list[tuple[str, dict[str, Any]]] = [

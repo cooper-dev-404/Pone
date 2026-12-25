@@ -1469,6 +1469,60 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(calls[-1][1], {'snapshot': 99})
         self.assertEqual(len(b._snapshots), 0)
 
+        # 5. 桌面 Bridge `file.placeEmbedded` 自动转为 capability-scoped `app.open` + 复制粘贴 + 智能对象 + 缩放
+        place_ws = self.tmp / 'place-ws'
+        place_ws.mkdir(parents=True, exist_ok=True)
+        place_asset = place_ws / 'tree.png'
+        shutil.copy2(PRACTICE / '精修素材.png', place_asset)
+        place_events: list[tuple[str, Any]] = []
+
+        class PlacingDesktopBridge:
+            kind = 'desktop'
+            workspace_dir = str(place_ws)
+
+            def ping(self) -> bool:
+                return True
+
+            def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+                params = params or {}
+                if method == 'engine.execute':
+                    cmd = str(params.get('command'))
+                    place_events.append((cmd, dict(params.get('params') or {})))
+                    if cmd == 'file.placeEmbedded':
+                        raise AssertionError('桌面 Bridge 不应直接调用被禁用的 engine.execute(file.placeEmbedded)')
+                    if cmd == 'history.newSnapshot':
+                        return {'snapshot': 101}
+                    return {'ok': True}
+                place_events.append((method, dict(params)))
+                return {'ok': True}
+
+        b2 = EngineBackend()
+        b2._bridge = PlacingDesktopBridge()  # type: ignore[assignment]
+        b2._bridge_meta = {'workspace_dir': str(place_ws)}
+        b2._mode = 'bridge'
+        b2.execute_commands(
+            [
+                ('file.placeEmbedded', {'path': str(place_asset), 'center': [480.0, 360.0], 'scale': 55.0, 'smartObject': True}),
+                ('layer.setProps', {'name': '生成式填充 · 版本1', 'visible': True}),
+            ],
+            snapshot_label='置入测试',
+        )
+        seq = [name for name, _ in place_events]
+        self.assertEqual(
+            seq,
+            [
+                'history.newSnapshot',
+                'app.open',
+                'select.all',
+                'edit.copy',
+                'file.close',
+                'edit.paste',
+                'layer.smartObjects.convertToSmartObject',
+                'edit.transform',
+                'layer.setProps',
+            ],
+        )
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

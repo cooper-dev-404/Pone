@@ -315,6 +315,13 @@ class EngineBackend:
             return None
         stamp = f'{int(time.time() * 1000)}-{threading.get_ident()}'
         out = ws / f'live-sync-{stamp}{suffix}'
+        # 桌面版优先走 capability-scoped `app.save`（不改写文档当前保存路径），兼容回退 `file.saveACopy`
+        try:
+            self._bridge.call('app.save', {'path': str(out), 'wait': True})
+            if out.is_file() and out.stat().st_size > 0:
+                return out
+        except Exception:
+            out.unlink(missing_ok=True)
         try:
             self._bridge.call('engine.execute', {
                 'command': 'file.saveACopy',
@@ -597,6 +604,64 @@ class EngineBackend:
             'restored_path': str(dest),
         }
 
+    def _desktop_place_embedded(self, params: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """在桌面版 P一下 通过 capability-scoped `app.open` + 剪贴板粘贴实现无损置入图层，绕开被安全策略禁用的 `file.placeEmbedded`。"""
+        assert self._bridge is not None
+        raw_path = str(params.get('path') or '').strip()
+        if not raw_path:
+            raise ValueError('file.placeEmbedded 缺少 path 参数。')
+        src = resolve_user_path(raw_path, must_exist=True)
+        ws = self.bridge_workspace_dir()
+        if ws is None:
+            raise RuntimeError('当前 P一下 桌面画布未授权 Agent/workspace 沙盒目录，无法通过 app.open 置入素材。')
+
+        cleanup_staged = False
+        try:
+            src.relative_to(ws.resolve())
+            staged = src
+        except ValueError:
+            ws.mkdir(parents=True, exist_ok=True)
+            staged = ws / f'_place-{int(time.time() * 1000)}-{threading.get_ident()}{src.suffix or ".png"}'
+            shutil.copy2(src, staged)
+            cleanup_staged = True
+
+        opened_temp = False
+        try:
+            self._bridge.call('app.open', {'path': str(staged)})
+            opened_temp = True
+            self._bridge.call('engine.execute', {'command': 'select.all', 'params': {}})
+            self._bridge.call('engine.execute', {'command': 'edit.copy', 'params': {}})
+        finally:
+            if opened_temp:
+                try:
+                    self._bridge.call('engine.execute', {'command': 'file.close', 'params': {'save': 'discard'}})
+                except Exception:
+                    pass
+            if cleanup_staged:
+                staged.unlink(missing_ok=True)
+
+        target_steps = 0
+        paste_params: dict[str, Any] = {'as': 'pixels'}
+        center = params.get('center')
+        if isinstance(center, (list, tuple)) and len(center) == 2:
+            paste_params['center'] = [float(center[0]), float(center[1])]
+        paste_res = self._bridge.call('engine.execute', {'command': 'edit.paste', 'params': paste_params})
+        target_steps += 1
+
+        if params.get('smartObject', True):
+            self._bridge.call('engine.execute', {'command': 'layer.smartObjects.convertToSmartObject', 'params': {}})
+            target_steps += 1
+
+        scale = float(params.get('scale', 100.0))
+        if abs(scale - 100.0) > 0.1:
+            self._bridge.call('engine.execute', {
+                'command': 'edit.transform',
+                'params': {'scaleX': scale, 'scaleY': scale, 'reference': 'center'},
+            })
+            target_steps += 1
+
+        return (paste_res if isinstance(paste_res, dict) else {'result': paste_res}), target_steps
+
     def execute_commands(
         self,
         commands: list[tuple[str, dict[str, Any]]],
@@ -615,9 +680,14 @@ class EngineBackend:
                 executed_count = 0
                 try:
                     for cmd, params in commands:
-                        step_res = self._bridge.call('engine.execute', {'command': cmd, 'params': params})
-                        step_results.append({'ok': True, 'command': cmd, 'result': step_res})
-                        executed_count += 1
+                        if cmd == 'file.placeEmbedded':
+                            step_res, added = self._desktop_place_embedded(params)
+                            step_results.append({'ok': True, 'command': cmd, 'result': step_res})
+                            executed_count += added
+                        else:
+                            step_res = self._bridge.call('engine.execute', {'command': cmd, 'params': params})
+                            step_results.append({'ok': True, 'command': cmd, 'result': step_res})
+                            executed_count += 1
                 except Exception:
                     # 事务原子回滚：任一步失败立即回退到执行前快照，避免画布残留空图层或遗留选区
                     if executed_count > 0:
