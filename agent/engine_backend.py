@@ -685,9 +685,15 @@ class EngineBackend:
                             step_results.append({'ok': True, 'command': cmd, 'result': step_res})
                             executed_count += added
                         else:
-                            step_res = self._bridge.call('engine.execute', {'command': cmd, 'params': params})
-                            step_results.append({'ok': True, 'command': cmd, 'result': step_res})
-                            executed_count += 1
+                            try:
+                                step_res = self._bridge.call('engine.execute', {'command': cmd, 'params': params})
+                                step_results.append({'ok': True, 'command': cmd, 'result': step_res})
+                                executed_count += 1
+                            except Exception as step_err:
+                                if cmd == 'select.deselect' and 'no selection' in str(step_err).lower():
+                                    step_results.append({'ok': True, 'command': cmd, 'result': {'skipped': 'no_selection'}})
+                                else:
+                                    raise
                 except Exception:
                     # 事务原子回滚：任一步失败立即回退到执行前快照，避免画布残留空图层或遗留选区
                     if executed_count > 0:

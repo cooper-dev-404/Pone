@@ -1490,6 +1490,8 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
                     place_events.append((cmd, dict(params.get('params') or {})))
                     if cmd == 'file.placeEmbedded':
                         raise AssertionError('桌面 Bridge 不应直接调用被禁用的 engine.execute(file.placeEmbedded)')
+                    if cmd == 'select.deselect':
+                        raise RuntimeError('command `select.deselect` is not available right now: no selection')
                     if cmd == 'history.newSnapshot':
                         return {'snapshot': 101}
                     return {'ok': True}
@@ -1503,6 +1505,8 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         b2.execute_commands(
             [
                 ('file.placeEmbedded', {'path': str(place_asset), 'center': [480.0, 360.0], 'scale': 55.0, 'smartObject': True}),
+                ('layer.layerMask.revealSelection', {}),
+                ('select.deselect', {}),
                 ('layer.setProps', {'name': '生成式填充 · 版本1', 'visible': True}),
             ],
             snapshot_label='置入测试',
@@ -1519,6 +1523,8 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
                 'edit.paste',
                 'layer.smartObjects.convertToSmartObject',
                 'edit.transform',
+                'layer.layerMask.revealSelection',
+                'select.deselect',
                 'layer.setProps',
             ],
         )
