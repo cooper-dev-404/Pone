@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from typing import Any, TextIO
 
-from . import __version__
+from . import __version__, brand_kit
 from .config import AgentConfig, REPO_ROOT
 from .tools_registry import DesignToolRegistry
 
@@ -132,6 +132,12 @@ class PyixiaMcpServer:
                             'mimeType': 'application/json',
                             'description': 'tools/batch_recipe.json 渠道交付尺寸与格式配置。',
                         },
+                        {
+                            'uri': 'pyixia://brand-kit',
+                            'name': 'P一下 品牌视觉规范',
+                            'mimeType': 'application/json',
+                            'description': '已保存的品牌字体、色板、调性与交付规范记忆。',
+                        },
                     ],
                 })
 
@@ -216,6 +222,8 @@ class PyixiaMcpServer:
             data = self.registry.backend.list_presets()['actions']
         elif uri == 'pyixia://presets/batch-recipe':
             data = self.registry.backend.list_presets()['batch_recipe']
+        elif uri == 'pyixia://brand-kit':
+            data = brand_kit.load_brand_store()
         else:
             raise KeyError(f'Unknown resource URI: {uri}')
         return {

@@ -1,16 +1,20 @@
 """P一下 全能设计统一工具箱（内置 Agent 与外部 MCP 共享同一套工具定义与执行逻辑）。"""
 from __future__ import annotations
 
+import base64
 import csv
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import secrets
 import sys
 import tempfile
 from typing import Any, Callable
 
+from . import brand_kit
 from .config import AgentConfig, TOOLS_DIR, agent_home
 from .engine_backend import BATCH_RECIPE_JSON, EngineBackend
+from .milestone4_ops import GRADING_RECIPES, build_rect_mask_png, compute_anchor_origin
 from .model_client import OpenAICompatClient, UsageStats
 
 if str(TOOLS_DIR) not in sys.path:
@@ -100,6 +104,11 @@ class DesignToolRegistry:
             return False, ''
         if spec.risk == 'confirm_required':
             return True, f'工具 {name} 涉及外部付费生成或高风险写操作，请确认执行。'
+        if name in ('generative_fill', 'generative_expand'):
+            engine = str(args.get('engine') or 'auto')
+            will_call_api = (engine == 'api') or (engine == 'auto' and self.config.image_gen.is_configured())
+            if will_call_api:
+                return True, f'工具 {name} 将调用外部生成式图像 API（可能产生费用），请确认执行。'
         if name == 'command_batch':
             cmds = args.get('commands') or []
             for item in cmds:
@@ -507,6 +516,150 @@ class DesignToolRegistry:
         ))
 
         self._add(ToolSpec(
+            name='generative_fill',
+            description='生成式填充与多版本切换（PS-62）：在指定矩形区域生成内容或移除杂物，支持参考图约束与多版本（1~3个可切换独立图层）；选区外像素逐一保持不变。未配置生图 API 时自动退回非破坏内容识别填充。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'rect': {
+                        'type': 'array',
+                        'items': {'type': 'integer'},
+                        'minItems': 4,
+                        'maxItems': 4,
+                        'description': '目标填充区域 [x, y, width, height]。',
+                    },
+                    'prompt': {'type': 'string', 'description': '填充提示词；留空表示自然移除并补全背景。'},
+                    'variants': {'type': 'integer', 'description': '生成候选版本数量（1~3，默认 1），多版本以可切换独立图层保存。'},
+                    'reference_image_path': {'type': 'string', 'description': '可选参考图路径，用于风格或材质约束。'},
+                    'feather': {'type': 'number', 'description': '选区蒙版羽化像素（默认 2）。'},
+                    'engine': {'type': 'string', 'enum': ['auto', 'api', 'content_aware'], 'description': 'auto 优先外部生图编辑 API，未配置则用内置内容识别填充。'},
+                },
+                'required': ['rect'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._generative_fill,
+        ))
+
+        self._add(ToolSpec(
+            name='generative_expand',
+            description='生成式扩图（PS-62）：按目标宽高与锚点扩展画布，保留原图层完整不动，仅对新增外延区域生成/填充独立扩展层，方便对照检查与继续编辑。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'width': {'type': 'integer', 'description': '扩图后的目标宽度（须大于等于原宽）。'},
+                    'height': {'type': 'integer', 'description': '扩图后的目标高度（须大于等于原高）。'},
+                    'anchor': {
+                        'type': 'string',
+                        'enum': ['center', 'top', 'bottom', 'left', 'right', 'topLeft', 'topRight', 'bottomLeft', 'bottomRight'],
+                        'description': '原图在新画布中的锚点位置（默认 center）。',
+                    },
+                    'prompt': {'type': 'string', 'description': '可选外延场景描述提示词。'},
+                    'engine': {'type': 'string', 'enum': ['auto', 'api', 'content_aware']},
+                },
+                'required': ['width', 'height'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._generative_expand,
+        ))
+
+        self._add(ToolSpec(
+            name='semantic_matte',
+            description='语义主体抠图、去背景与天空蒙版/替换（PS-16/PS-18/PS-63）：输出带可编辑灰阶蒙版的独立新图层，支持智能边缘半径与去边色，保留原图。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'target': {'type': 'string', 'enum': ['subject', 'remove_background', 'sky'], 'description': '抠取目标：subject 主体、remove_background 去背景、sky 语义天空。'},
+                    'layer': {'description': '可选，指定目标图层 ID 或名称。'},
+                    'refine_radius': {'type': 'number', 'description': '细化边缘智能半径（默认 4，0 表示不额外细化）。'},
+                    'decontaminate': {'type': 'boolean', 'description': '是否开启去边色减轻背景溢色（默认 false）。'},
+                    'decontaminate_amount': {'type': 'number', 'description': '去边色强度 0~100（默认 75）。'},
+                    'sky_threshold': {'type': 'integer', 'description': 'target=sky 时的阈值 0~100（默认 50）。'},
+                    'replace_sky_path': {'type': 'string', 'description': '可选，target=sky 时将此天空图作为带天空蒙版的独立智能对象置入。'},
+                },
+                'required': ['target'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._semantic_matte,
+        ))
+
+        self._add(ToolSpec(
+            name='upscale_document',
+            description='高保真超分辨率放大（PS-63）：按倍率或目标尺寸无损快照放大文档（默认 Preserve Details 2.0 重采样 + 可选轻度细节锐化），随时可一键回退原图。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'scale': {'type': 'number', 'description': '放大倍率（例如 2.0；与 width/height 二选一）。'},
+                    'width': {'type': 'integer', 'description': '目标宽度（像素）。'},
+                    'height': {'type': 'integer', 'description': '目标高度（像素）。'},
+                    'method': {'type': 'string', 'enum': ['preserveDetails', 'lanczos', 'bicubicSmoother', 'bicubicSharper'], 'description': '重采样算法（默认 preserveDetails）。'},
+                    'sharpen_amount': {'type': 'number', 'description': '可选放大后细节锐化强度 0~200（默认 0 不额外锐化）。'},
+                },
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._upscale_document,
+        ))
+
+        self._add(ToolSpec(
+            name='smart_relight_and_grade',
+            description='智能光色与风格调色（PS-63）：以 100% 可回改调整层（LUT/曲线/曝光/色相/滤镜）一键应用电商提亮、暖调胶片、冷灰棚拍、低光提暗保亮或自定义光色，支持剪贴到指定主体层与强度调节。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'style': {
+                        'type': 'string',
+                        'enum': ['ecommerce_bright', 'warm_film', 'cool_studio', 'shadow_recovery', 'teal_orange', 'custom'],
+                        'description': '预设光色风格，或 custom 自定义参数。',
+                    },
+                    'clip_to_layer': {'description': '可选，剪贴到指定主体图层 ID 或名称（不改背景）。'},
+                    'strength': {'type': 'number', 'description': '整体效果强度 0.1~1.0（通过调整层不透明度实现，默认 1.0）。'},
+                    'custom_lut': {'type': 'string', 'enum': ['warm', 'cool', 'tealOrange', 'bleachBypass', 'fadedFilm', 'dayForNight', 'monoContrast', 'crossProcess']},
+                    'custom_exposure': {'type': 'number', 'description': '自定义曝光补偿（-5~5）。'},
+                    'custom_saturation': {'type': 'number', 'description': '自定义饱和度（-100~100）。'},
+                },
+                'required': ['style'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._smart_relight_and_grade,
+        ))
+
+        self._add(ToolSpec(
+            name='manage_brand_kit',
+            description='管理品牌视觉规范与设计记忆（主/辅字体、品牌色板、视觉调性、常用渠道尺寸与文案禁忌），保存后会在后续设计会话中自动遵循。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'action': {'type': 'string', 'enum': ['get', 'list', 'upsert', 'set_active', 'delete']},
+                    'name': {'type': 'string', 'description': '品牌/店铺规范名称。'},
+                    'primary_font': {'type': 'string'},
+                    'secondary_font': {'type': 'string'},
+                    'colors': {'type': 'array', 'items': {'type': 'string'}},
+                    'tone': {'type': 'string'},
+                    'export_sizes': {'type': 'array', 'items': {'type': 'string'}},
+                    'rules': {'type': 'array', 'items': {'type': 'string'}},
+                },
+                'required': ['action'],
+                'additionalProperties': False,
+            },
+            risk='safe',
+            handler=self._manage_brand_kit,
+        ))
+
+        self._add(ToolSpec(
             name='snapshot_undo',
             description='查看本次会话的操作快照列表，或一键回退到指定快照（或上一步修改前状态）。',
             input_schema={
@@ -784,6 +937,7 @@ class DesignToolRegistry:
         feather = float(args.get('feather', 2.0))
         color_adapt = str(args.get('color_adaptation', 'default'))
         commands: list[tuple[str, dict[str, Any]]] = [
+            ('layer.new.layer', {'name': '内容识别修复层'}),
             ('select.rect', {'x': x, 'y': y, 'width': w, 'height': h, 'ellipse': ellipse}),
         ]
         if feather > 0:
@@ -795,7 +949,7 @@ class DesignToolRegistry:
             'rotationAdaptation': 'none',
             'scale': False,
             'mirror': False,
-            'output': 'new',
+            'output': 'current',
         }))
         commands.append(('select.deselect', {}))
         exec_res = self.backend.execute_commands(
@@ -918,6 +1072,401 @@ class DesignToolRegistry:
             'asset_path': str(asset_path),
             'layer_name': layer_name,
         }
+
+    def _generative_fill(self, args: dict[str, Any]) -> dict[str, Any]:
+        x, y, w, h = [int(v) for v in args['rect']]
+        if w <= 0 or h <= 0:
+            raise ValueError('rect 宽高必须大于 0。')
+        prompt = str(args.get('prompt') or '').strip()
+        variants = max(1, min(3, int(args.get('variants') or 1)))
+        feather = float(args.get('feather', 2.0))
+        engine = str(args.get('engine') or 'auto')
+        doc_path = args.get('document_path')
+        use_api = (engine == 'api') or (engine == 'auto' and self.config.image_gen.is_configured())
+
+        if not use_api:
+            # 非破坏退回：先新建独立空白像素层，再跨可见层取样填充（兼容当前选中文字/调整/智能对象层）
+            commands: list[tuple[str, dict[str, Any]]] = [
+                ('layer.new.layer', {'name': '生成式填充 · 内容识别层'}),
+                ('select.rect', {'x': x, 'y': y, 'width': w, 'height': h, 'ellipse': False}),
+            ]
+            if feather > 0:
+                commands.append(('select.modify.feather', {'radius': feather}))
+            commands.append(('edit.contentAwareFill', {
+                'sampling': 'rectangular',
+                'sampleAllLayers': True,
+                'colorAdaptation': 'default',
+                'rotationAdaptation': 'none',
+                'scale': False,
+                'mirror': False,
+                'output': 'current',
+            }))
+            commands.append(('select.deselect', {}))
+            exec_res = self.backend.execute_commands(
+                commands,
+                document_path=doc_path,
+                output_path=args.get('output_path'),
+                snapshot_label=f'生成式填充(内容识别) ({x},{y},{w}x{h})',
+            )
+            return {
+                'mode': exec_res['mode'],
+                'engine_used': 'content_aware',
+                'output': exec_res.get('output'),
+                'snapshot_id': exec_res.get('snapshot_id'),
+                'rect': [x, y, w, h],
+                'variants_created': ['生成式填充 · 内容识别层'],
+                'non_destructive': True,
+            }
+
+        # 外部低价开源生图编辑 API（/v1/images/edits），多版本独立带蒙版图层写回
+        info = self.backend.inspect(doc_path)
+        doc_w, doc_h = int(info['width']), int(info['height'])
+        rendered = self.backend.render_preview_png(document_path=doc_path, max_side=max(doc_w, doc_h))
+        canvas_png = base64.b64decode(rendered['png_base64'])
+        mask_png = build_rect_mask_png(int(rendered['width']), int(rendered['height']), (x, y, w, h), invert=False)
+        ref_png = None
+        if args.get('reference_image_path'):
+            ref_png = Path(args['reference_image_path']).expanduser().resolve(strict=True).read_bytes()
+
+        images = self.model_client.edit_image(
+            canvas_png,
+            mask_png,
+            prompt or 'seamlessly remove object and restore natural background texture',
+            size=f'{rendered["width"]}x{rendered["height"]}',
+            n=variants,
+            reference_png=ref_png,
+        )
+        gen_dir = agent_home() / 'generated'
+        gen_dir.mkdir(parents=True, exist_ok=True)
+        run_tag = secrets.token_hex(4)
+        created_layers: list[str] = []
+        commands = []
+        for idx, img_bytes in enumerate(images, 1):
+            layer_name = f'生成式填充 · 版本{idx}'
+            asset = gen_dir / f'genfill-{run_tag}-v{idx}.png'
+            asset.write_bytes(img_bytes)
+            commands.append(('file.placeEmbedded', {
+                'path': str(asset),
+                'center': [doc_w / 2.0, doc_h / 2.0],
+                'scale': 100.0,
+                'smartObject': True,
+            }))
+            commands.append(('select.rect', {'x': x, 'y': y, 'width': w, 'height': h, 'ellipse': False}))
+            if feather > 0:
+                commands.append(('select.modify.feather', {'radius': feather}))
+            commands.append(('layer.layerMask.revealSelection', {}))
+            commands.append(('select.deselect', {}))
+            commands.append(('layer.setProps', {'name': layer_name, 'visible': idx == 1}))
+            created_layers.append(layer_name)
+
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=doc_path,
+            output_path=args.get('output_path'),
+            snapshot_label=f'生成式填充({len(created_layers)}版本)',
+        )
+        return {
+            'mode': exec_res['mode'],
+            'engine_used': 'api',
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'rect': [x, y, w, h],
+            'variants_created': created_layers,
+            'active_variant': created_layers[0],
+            'non_destructive': True,
+        }
+
+    def _generative_expand(self, args: dict[str, Any]) -> dict[str, Any]:
+        target_w = int(args['width'])
+        target_h = int(args['height'])
+        anchor = str(args.get('anchor') or 'center')
+        prompt = str(args.get('prompt') or '').strip()
+        engine = str(args.get('engine') or 'auto')
+        doc_path = args.get('document_path')
+
+        info = self.backend.inspect(doc_path)
+        src_w, src_h = int(info['width']), int(info['height'])
+        if target_w < src_w or target_h < src_h or (target_w == src_w and target_h == src_h):
+            raise ValueError(f'扩图目标尺寸 {target_w}×{target_h} 必须大于原画布 {src_w}×{src_h}。')
+        ox, oy = compute_anchor_origin(src_w, src_h, target_w, target_h, anchor)
+        use_api = (engine == 'api') or (engine == 'auto' and self.config.image_gen.is_configured())
+
+        if not use_api:
+            # 1. 无损扩画布（透明扩展区）；2. 新建独立像素外延层；3. 选中原图区反选得到纯外延区并跨层取样填充
+            commands: list[tuple[str, dict[str, Any]]] = [
+                ('image.canvasSize', {
+                    'width': target_w,
+                    'height': target_h,
+                    'anchor': anchor,
+                    'extensionColor': 'transparent',
+                }),
+                ('layer.new.layer', {'name': '生成式扩图 · 外延修复层'}),
+                ('select.rect', {'x': ox, 'y': oy, 'width': src_w, 'height': src_h, 'ellipse': False}),
+                ('select.inverse', {}),
+                ('edit.contentAwareFill', {
+                    'sampling': 'rectangular',
+                    'sampleAllLayers': True,
+                    'colorAdaptation': 'default',
+                    'rotationAdaptation': 'none',
+                    'scale': False,
+                    'mirror': False,
+                    'output': 'current',
+                }),
+                ('select.deselect', {}),
+            ]
+            exec_res = self.backend.execute_commands(
+                commands,
+                document_path=doc_path,
+                output_path=args.get('output_path'),
+                snapshot_label=f'生成式扩图 {src_w}x{src_h}->{target_w}x{target_h}',
+            )
+            return {
+                'mode': exec_res['mode'],
+                'engine_used': 'content_aware',
+                'output': exec_res.get('output'),
+                'snapshot_id': exec_res.get('snapshot_id'),
+                'original_rect': [ox, oy, src_w, src_h],
+                'expanded_size': [target_w, target_h],
+                'non_destructive': True,
+            }
+
+        # 先扩画布并渲染，再用外部生图编辑 API 对外延区做 outpainting，写回为带外延蒙版的独立智能对象层
+        stage_out = args.get('output_path')
+        expand_res = self.backend.execute_commands(
+            [('image.canvasSize', {
+                'width': target_w,
+                'height': target_h,
+                'anchor': anchor,
+                'extensionColor': 'transparent',
+            })],
+            document_path=doc_path,
+            output_path=stage_out,
+            snapshot_label=f'生成式扩图(API) {src_w}x{src_h}->{target_w}x{target_h}',
+        )
+        working_doc = expand_res.get('output') or doc_path
+        rendered = self.backend.render_preview_png(document_path=working_doc, max_side=max(target_w, target_h))
+        canvas_png = base64.b64decode(rendered['png_base64'])
+        mask_png = build_rect_mask_png(int(rendered['width']), int(rendered['height']), (ox, oy, src_w, src_h), invert=True)
+        [expanded_bytes] = self.model_client.edit_image(
+            canvas_png,
+            mask_png,
+            prompt or 'seamlessly extend the scene background and lighting beyond the original borders',
+            size=f'{rendered["width"]}x{rendered["height"]}',
+            n=1,
+        )
+        gen_dir = agent_home() / 'generated'
+        gen_dir.mkdir(parents=True, exist_ok=True)
+        asset = gen_dir / f'expand-{secrets.token_hex(4)}.png'
+        asset.write_bytes(expanded_bytes)
+        place_commands: list[tuple[str, dict[str, Any]]] = [
+            ('file.placeEmbedded', {
+                'path': str(asset),
+                'center': [target_w / 2.0, target_h / 2.0],
+                'scale': 100.0,
+                'smartObject': True,
+            }),
+            ('select.rect', {'x': ox, 'y': oy, 'width': src_w, 'height': src_h, 'ellipse': False}),
+            ('select.inverse', {}),
+            ('layer.layerMask.revealSelection', {}),
+            ('select.deselect', {}),
+            ('layer.setProps', {'name': '生成式扩图 · AI外延层'}),
+        ]
+        final_res = self.backend.execute_commands(
+            place_commands,
+            document_path=working_doc if doc_path else None,
+            output_path=working_doc if doc_path else None,
+        )
+        return {
+            'mode': final_res['mode'],
+            'engine_used': 'api',
+            'output': final_res.get('output'),
+            'snapshot_id': expand_res.get('snapshot_id'),
+            'original_rect': [ox, oy, src_w, src_h],
+            'expanded_size': [target_w, target_h],
+            'non_destructive': True,
+        }
+
+    def _semantic_matte(self, args: dict[str, Any]) -> dict[str, Any]:
+        target = str(args['target'])
+        refine_radius = float(args.get('refine_radius', 4.0))
+        decontaminate = bool(args.get('decontaminate', False))
+        decontam_amount = float(args.get('decontaminate_amount', 75.0))
+        commands: list[tuple[str, dict[str, Any]]] = []
+        if args.get('layer') is not None:
+            commands.append(('layer.select', {'layer': args['layer']}))
+
+        if target == 'remove_background':
+            params: dict[str, Any] = {'sampleAllLayers': False, 'refine': refine_radius > 0}
+            if args.get('layer') is not None:
+                params['layer'] = args['layer']
+            commands.append(('layer.removeBackground', params))
+        elif target == 'subject':
+            commands.append(('select.subject', {'sampleAllLayers': True, 'mode': 'replace'}))
+            commands.append(('select.refineEdge', {
+                'radius': refine_radius,
+                'smartRadius': refine_radius > 0,
+                'decontaminate': decontaminate,
+                'amount': decontam_amount,
+                'output': 'newLayerWithMask',
+                'sampleAllLayers': False,
+            }))
+            commands.append(('layer.setProps', {'name': '语义主体 · 可编辑蒙版'}))
+        elif target == 'sky':
+            threshold = int(args.get('sky_threshold', 50))
+            commands.append(('select.sky', {'sampleAllLayers': True, 'threshold': threshold, 'softness': 50}))
+            if args.get('replace_sky_path'):
+                sky_asset = Path(args['replace_sky_path']).expanduser().resolve(strict=True)
+                commands.append(('file.placeEmbedded', {'path': str(sky_asset), 'smartObject': True}))
+                commands.append(('layer.layerMask.revealSelection', {}))
+                commands.append(('layer.setProps', {'name': '天空替换 · 可编辑蒙版'}))
+                commands.append(('select.deselect', {}))
+            else:
+                commands.append(('select.refineEdge', {
+                    'radius': refine_radius,
+                    'smartRadius': refine_radius > 0,
+                    'output': 'newLayerWithMask',
+                    'sampleAllLayers': False,
+                }))
+                commands.append(('layer.setProps', {'name': '语义天空 · 可编辑蒙版'}))
+        else:
+            raise ValueError(f'不支持的语义抠图目标：{target}')
+
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=args.get('document_path'),
+            output_path=args.get('output_path'),
+            snapshot_label=f'语义抠图({target})',
+        )
+        return {
+            'mode': exec_res['mode'],
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'target': target,
+            'editable_mask_preserved': True,
+            'steps_executed': len(commands),
+        }
+
+    def _upscale_document(self, args: dict[str, Any]) -> dict[str, Any]:
+        doc_path = args.get('document_path')
+        info = self.backend.inspect(doc_path)
+        src_w, src_h = int(info['width']), int(info['height'])
+
+        if args.get('width') and args.get('height'):
+            target_w, target_h = int(args['width']), int(args['height'])
+        elif args.get('scale'):
+            scale = float(args['scale'])
+            if not 1.0 < scale <= 8.0:
+                raise ValueError('超分辨率放大倍率 scale 需介于 1.0（不含）到 8.0 之间。')
+            target_w = max(1, round(src_w * scale))
+            target_h = max(1, round(src_h * scale))
+        else:
+            target_w, target_h = src_w * 2, src_h * 2
+
+        method = str(args.get('method') or 'preserveDetails')
+        sharpen_amount = float(args.get('sharpen_amount') or 0.0)
+        commands: list[tuple[str, dict[str, Any]]] = [
+            ('image.imageSize', {'width': target_w, 'height': target_h, 'resample': method}),
+        ]
+        if sharpen_amount > 0:
+            commands.append(('filter.sharpen.unsharpMask', {
+                'amount': min(200.0, sharpen_amount),
+                'radius': 1.0,
+                'threshold': 2,
+            }))
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=doc_path,
+            output_path=args.get('output_path'),
+            snapshot_label=f'超分辨率放大 {src_w}x{src_h}->{target_w}x{target_h}',
+        )
+        return {
+            'mode': exec_res['mode'],
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'before_size': [src_w, src_h],
+            'after_size': [target_w, target_h],
+            'method': method,
+        }
+
+    def _smart_relight_and_grade(self, args: dict[str, Any]) -> dict[str, Any]:
+        style = str(args['style'])
+        strength = max(0.1, min(1.0, float(args.get('strength', 1.0))))
+        clip_target = args.get('clip_to_layer')
+        commands: list[tuple[str, dict[str, Any]]] = []
+        if clip_target is not None:
+            commands.append(('layer.select', {'layer': clip_target}))
+
+        layer_specs: list[tuple[str, dict[str, Any]]] = []
+        if style == 'custom':
+            if args.get('custom_lut'):
+                layer_specs.append(('layer.newAdjustmentLayer.colorLookup', {
+                    'name': f'智能光色 · {args["custom_lut"]} LUT',
+                    'lut': str(args['custom_lut']),
+                }))
+            if args.get('custom_exposure') is not None:
+                layer_specs.append(('layer.newAdjustmentLayer.exposure', {
+                    'name': '智能光色 · 自定义曝光',
+                    'exposure': float(args['custom_exposure']),
+                }))
+            if args.get('custom_saturation') is not None:
+                layer_specs.append(('layer.newAdjustmentLayer.hueSaturation', {
+                    'name': '智能光色 · 自定义饱和度',
+                    'saturation': float(args['custom_saturation']),
+                }))
+            if not layer_specs:
+                raise ValueError('style=custom 时至少需要提供 custom_lut、custom_exposure 或 custom_saturation 之一。')
+        else:
+            recipe = GRADING_RECIPES.get(style)
+            if recipe is None:
+                raise ValueError(f'未知的光色风格：{style}')
+            layer_specs = list(recipe['layers'])
+
+        created_names: list[str] = []
+        for cmd_id, base_params in layer_specs:
+            p = dict(base_params)
+            base_op = float(p.get('opacity', 1.0))
+            p['opacity'] = round(max(0.05, min(1.0, base_op * strength)), 3)
+            if clip_target is not None:
+                p['clipToPrevious'] = True
+            commands.append((cmd_id, p))
+            created_names.append(str(p.get('name', cmd_id)))
+
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=args.get('document_path'),
+            output_path=args.get('output_path'),
+            snapshot_label=f'智能光色({style})',
+        )
+        return {
+            'mode': exec_res['mode'],
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'style': style,
+            'strength': strength,
+            'clipped_to': clip_target,
+            'layers_created': created_names,
+            'non_destructive': True,
+        }
+
+    def _manage_brand_kit(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args['action'])
+        if action in ('get', 'list'):
+            return brand_kit.load_brand_store()
+        if action == 'upsert':
+            return brand_kit.upsert_profile(
+                str(args.get('name') or ''),
+                primary_font=args.get('primary_font'),
+                secondary_font=args.get('secondary_font'),
+                colors=args.get('colors'),
+                tone=args.get('tone'),
+                export_sizes=args.get('export_sizes'),
+                rules=args.get('rules'),
+            )
+        if action == 'set_active':
+            return brand_kit.set_active_profile(args.get('name'))
+        if action == 'delete':
+            return brand_kit.delete_profile(str(args.get('name') or ''))
+        raise ValueError(f'未知品牌规范操作：{action}')
 
     def _snapshot_undo(self, args: dict[str, Any]) -> dict[str, Any]:
         action = args.get('action')

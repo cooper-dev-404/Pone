@@ -296,8 +296,13 @@ class OpenAICompatClient:
                     result['pixel_boxes'] = pixel_boxes
         return result
 
-    def generate_image(self, prompt: str, size: str = '1024x1024') -> bytes:
-        """调用 OpenAI 兼容开源生图 API（如硅基流动 FLUX / Qwen-Image）返回 PNG/JPEG 字节。"""
+    def generate_image(self, prompt: str, size: str = '1024x1024', n: int = 1) -> bytes:
+        """调用 OpenAI 兼容开源生图 API（如硅基流动 FLUX / Qwen-Image）返回单张图像字节。"""
+        variants = self.generate_images(prompt, size=size, n=max(1, n))
+        return variants[0]
+
+    def generate_images(self, prompt: str, size: str = '1024x1024', n: int = 1) -> list[bytes]:
+        """调用 OpenAI 兼容开源生图 API 返回多版本候选图字节列表。"""
         ep = self.config.image_gen
         if not ep.is_configured():
             raise ModelAPIError('尚未配置生图模型 API Key（例如硅基流动 FLUX.1-schnell）。')
@@ -306,19 +311,97 @@ class OpenAICompatClient:
             'model': ep.model,
             'prompt': prompt,
             'size': size,
+            'n': max(1, min(4, int(n))),
             'response_format': 'b64_json',
         }
         raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False)
-        items = raw.get('data') or []
-        if not items:
-            raise ModelAPIError('生图接口未返回图像数据。')
-        first = items[0]
-        if first.get('b64_json'):
-            return base64.b64decode(first['b64_json'])
-        if first.get('url'):
-            with urllib.request.urlopen(first['url'], timeout=ep.timeout_sec) as resp:
-                return resp.read()
+        return _decode_image_items(raw, ep.timeout_sec)
+
+    def edit_image(
+        self,
+        image_png: bytes,
+        mask_png: bytes,
+        prompt: str,
+        *,
+        size: str = '1024x1024',
+        n: int = 1,
+        reference_png: bytes | None = None,
+    ) -> list[bytes]:
+        """调用 OpenAI 兼容局部重绘/扩图接口（/v1/images/edits，multipart/form-data）。"""
+        ep = self.config.image_gen
+        if not ep.is_configured():
+            raise ModelAPIError('尚未配置生成式填充/扩图模型 API Key。')
+        url = f'{ep.base_url}/images/edits'
+        boundary = f'----PyixiaBoundary{int(time.time() * 1000)}'
+        fields: list[tuple[str, str]] = [
+            ('model', ep.model),
+            ('prompt', prompt),
+            ('size', size),
+            ('n', str(max(1, min(4, int(n))))),
+            ('response_format', 'b64_json'),
+        ]
+        files: list[tuple[str, str, str, bytes]] = [
+            ('image', 'canvas.png', 'image/png', image_png),
+            ('mask', 'mask.png', 'image/png', mask_png),
+        ]
+        if reference_png is not None:
+            files.append(('reference_image', 'reference.png', 'image/png', reference_png))
+        body = _encode_multipart(boundary, fields, files)
+        headers = {
+            'Content-Type': f'multipart/form-data; boundary={boundary}',
+            'Accept': 'application/json',
+            'User-Agent': 'Pyixia-Agent/0.1',
+        }
+        if ep.api_key:
+            headers['Authorization'] = f'Bearer {ep.api_key}'
+        req = urllib.request.Request(url, data=body, headers=headers, method='POST')
+        try:
+            with urllib.request.urlopen(req, timeout=ep.timeout_sec) as resp:
+                raw = json.loads(resp.read().decode('utf-8'))
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode('utf-8', errors='replace')
+            raise ModelAPIError(f'生图编辑接口 HTTP {err.code}: {detail[:400]}') from err
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            raise ModelAPIError(f'生图编辑网络失败：{err}') from err
+        return _decode_image_items(raw, ep.timeout_sec)
+
+
+def _decode_image_items(raw: dict[str, Any], timeout_sec: int) -> list[bytes]:
+    items = raw.get('data') or []
+    if not items:
+        raise ModelAPIError('生图接口未返回图像数据。')
+    out: list[bytes] = []
+    for item in items:
+        if item.get('b64_json'):
+            out.append(base64.b64decode(item['b64_json']))
+        elif item.get('url'):
+            with urllib.request.urlopen(item['url'], timeout=timeout_sec) as resp:
+                out.append(resp.read())
+    if not out:
         raise ModelAPIError('生图接口返回格式不支持。')
+    return out
+
+
+def _encode_multipart(
+    boundary: str,
+    fields: list[tuple[str, str]],
+    files: list[tuple[str, str, str, bytes]],
+) -> bytes:
+    chunks: list[bytes] = []
+    b_bytes = boundary.encode('ascii')
+    for name, value in fields:
+        chunks.append(b'--' + b_bytes + b'\r\n')
+        chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode('utf-8'))
+        chunks.append(value.encode('utf-8') + b'\r\n')
+    for name, filename, mime, data in files:
+        chunks.append(b'--' + b_bytes + b'\r\n')
+        chunks.append(
+            f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
+            f'Content-Type: {mime}\r\n\r\n'.encode('utf-8')
+        )
+        chunks.append(data + b'\r\n')
+    chunks.append(b'--' + b_bytes + b'--\r\n')
+    return b''.join(chunks)
 
 
 def _try_extract_json(text: str) -> Any:

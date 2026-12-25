@@ -424,7 +424,7 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
             replies = [json.loads(line) for line in mcp_proc.stdout.read().splitlines() if line.strip()]
             by_id = {r['id']: r for r in replies}
             self.assertEqual(by_id[1]['result']['serverInfo']['name'], 'pyixia-design-agent')
-            self.assertEqual(len(by_id[2]['result']['tools']), 20)
+            self.assertEqual(len(by_id[2]['result']['tools']), 26)
             preview_blocks = by_id[3]['result']['content']
             self.assertEqual(preview_blocks[0]['type'], 'image')
             self.assertEqual(preview_blocks[0]['mimeType'], 'image/png')
@@ -479,7 +479,7 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
                 )
                 with urllib.request.urlopen(req_mcp) as resp:
                     mcp_data = json.loads(resp.read().decode('utf-8'))
-                self.assertEqual(len(mcp_data['result']['tools']), 20)
+                self.assertEqual(len(mcp_data['result']['tools']), 26)
 
                 # 通过 /api/chat SSE 跑通多步 DeepSeek + Qwen-VL 真实修图闭环
                 req_chat = urllib.request.Request(
@@ -518,10 +518,187 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
                 http_server.shutdown()
                 http_server.server_close()
 
+    def test_milestone4_generative_fill_expand_and_multivariant(self) -> None:
+        import base64 as _b64
+
+        # 1. 内容识别模式生成式填充（独立修复层 + 选区外像素一致）
+        fill_doc = self.tmp / 'genfill_ca.pcraft'
+        shutil.copy2(PRACTICE / '内容识别填充练习.pcraft', fill_doc)
+        outside_before = self.backend.editor.pixel(fill_doc, 40, 40)
+        res_ca = self.runtime.registry.call('generative_fill', {
+            'document_path': str(fill_doc),
+            'rect': [695, 305, 80, 56],
+            'engine': 'content_aware',
+        })
+        self.assertEqual(res_ca['engine_used'], 'content_aware')
+        self.assertEqual(self.backend.editor.pixel(fill_doc, 40, 40), outside_before)
+
+        # 2. 外部生图编辑 API 多版本模式（/v1/images/edits multipart + 2 个带蒙版可切换版本层）
+        sample_png_b64 = _b64.b64encode((PRACTICE / '精修素材.png').read_bytes()).decode('ascii')
+        received_multipart = {'count': 0, 'has_mask': False}
+
+        class MockEditHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get('Content-Length') or 0)
+                raw = self.rfile.read(length)
+                received_multipart['count'] += 1
+                received_multipart['has_mask'] = b'name="mask"' in raw and b'name="image"' in raw
+                payload = json.dumps({
+                    'data': [{'b64_json': sample_png_b64}, {'b64_json': sample_png_b64}],
+                }).encode('utf-8')
+                self.send_response(HTTPStatus.OK)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), MockEditHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            api_cfg = AgentConfig(
+                image_gen=ModelEndpoint(
+                    base_url=f'http://127.0.0.1:{srv.server_address[1]}/v1',
+                    api_key='sk-img-test',
+                    model='black-forest-labs/FLUX.1-Fill-dev',
+                ),
+            )
+            api_runtime = AgentRuntime(api_cfg, backend=self.backend)
+            api_doc = self.tmp / 'genfill_api.pcraft'
+            shutil.copy2(PRACTICE / '内容识别填充练习.pcraft', api_doc)
+            outside_api_before = self.backend.editor.pixel(api_doc, 40, 40)
+
+            res_api = api_runtime.registry.call('generative_fill', {
+                'document_path': str(api_doc),
+                'rect': [680, 300, 90, 60],
+                'prompt': 'clean woven fabric texture',
+                'variants': 2,
+                'engine': 'api',
+            })
+            self.assertEqual(res_api['engine_used'], 'api')
+            self.assertEqual(len(res_api['variants_created']), 2)
+            self.assertTrue(received_multipart['has_mask'])
+            # 验证 2 个独立带蒙版图层存在且只有版本1默认可见、选区外像素保持逐一一致
+            summary = self.backend.inspect(str(api_doc))
+            by_name = {l['name']: l for l in summary['layers']}
+            self.assertTrue(by_name['生成式填充 · 版本1']['visible'])
+            self.assertTrue(by_name['生成式填充 · 版本1']['hasMask'])
+            self.assertFalse(by_name['生成式填充 · 版本2']['visible'])
+            self.assertTrue(by_name['生成式填充 · 版本2']['hasMask'])
+            self.assertEqual(self.backend.editor.pixel(api_doc, 40, 40), outside_api_before)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 3. 生成式扩图（960x720 -> 1160x720）+ 快照回退恢复原尺寸
+        exp_doc = self.tmp / 'expand.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', exp_doc)
+        res_exp = self.runtime.registry.call('generative_expand', {
+            'document_path': str(exp_doc),
+            'width': 1160,
+            'height': 720,
+            'anchor': 'center',
+            'engine': 'content_aware',
+        })
+        self.assertEqual(res_exp['expanded_size'], [1160, 720])
+        self.assertEqual(res_exp['original_rect'], [100, 0, 960, 720])
+        expanded_info = self.backend.inspect(str(exp_doc))
+        self.assertEqual((expanded_info['width'], expanded_info['height']), (1160, 720))
+        self.assertIn('生成式扩图 · 外延修复层', [l['name'] for l in expanded_info['layers']])
+        # 快照撤销恢复 960x720
+        self.runtime.registry.call('snapshot_undo', {'action': 'undo', 'snapshot_id': res_exp['snapshot_id']})
+        reverted_info = self.backend.inspect(str(exp_doc))
+        self.assertEqual((reverted_info['width'], reverted_info['height']), (960, 720))
+
+    def test_milestone4_matte_upscale_grade_and_brand_kit(self) -> None:
+        # 1. 语义抠图输出带可编辑蒙版的独立层
+        matte_doc = self.tmp / 'matte.pcraft'
+        shutil.copy2(PRACTICE / '半透明边缘练习.pcraft', matte_doc)
+        res_matte = self.runtime.registry.call('semantic_matte', {
+            'document_path': str(matte_doc),
+            'target': 'subject',
+            'refine_radius': 4,
+            'decontaminate': True,
+        })
+        self.assertTrue(res_matte['editable_mask_preserved'])
+        matte_layers = {l['name']: l for l in self.backend.inspect(str(matte_doc))['layers']}
+        self.assertIn('语义主体 · 可编辑蒙版', matte_layers)
+        self.assertTrue(matte_layers['语义主体 · 可编辑蒙版']['hasMask'])
+
+        # 2. 超分辨率放大（2x Preserve Details）+ 撤销回原图
+        up_doc = self.tmp / 'upscale.png'
+        shutil.copy2(PRACTICE / '精修素材.png', up_doc)
+        before_info = self.backend.inspect(str(up_doc))
+        res_up = self.runtime.registry.call('upscale_document', {
+            'document_path': str(up_doc),
+            'scale': 2.0,
+            'method': 'preserveDetails',
+            'sharpen_amount': 35,
+        })
+        self.assertEqual(res_up['after_size'], [before_info['width'] * 2, before_info['height'] * 2])
+        after_up = self.backend.inspect(str(up_doc))
+        self.assertEqual([after_up['width'], after_up['height']], res_up['after_size'])
+        self.runtime.registry.call('snapshot_undo', {'action': 'undo', 'snapshot_id': res_up['snapshot_id']})
+        restored_up = self.backend.inspect(str(up_doc))
+        self.assertEqual([restored_up['width'], restored_up['height']], [before_info['width'], before_info['height']])
+
+        # 3. 智能光色调色（剪贴到商品原图的可回改调整层）
+        grade_doc = self.tmp / 'grade.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', grade_doc)
+        res_grade = self.runtime.registry.call('smart_relight_and_grade', {
+            'document_path': str(grade_doc),
+            'style': 'ecommerce_bright',
+            'clip_to_layer': '商品原图',
+            'strength': 0.8,
+        })
+        self.assertEqual(len(res_grade['layers_created']), 2)
+        grade_layers = {l['name']: l for l in self.backend.inspect(str(grade_doc))['layers']}
+        for lname in res_grade['layers_created']:
+            self.assertIn(lname, grade_layers)
+            self.assertTrue(grade_layers[lname]['clipped'])
+
+        # 4. 品牌规范持久化记忆 + pyixia://brand-kit MCP 资源
+        old_env = os.environ.get('PYIXIA_BRAND_KIT')
+        os.environ['PYIXIA_BRAND_KIT'] = str(self.tmp / 'brand_kit.json')
+        try:
+            saved = self.runtime.registry.call('manage_brand_kit', {
+                'action': 'upsert',
+                'name': '山野咖啡',
+                'primary_font': 'PingFang SC',
+                'colors': ['#2C3E2D', '#D99B52'],
+                'tone': '自然暖调极简',
+                'export_sizes': ['1080x1080', '1080x1350'],
+                'rules': ['主标题不超过8个字'],
+            })
+            self.assertEqual(saved['active_profile'], '山野咖啡')
+            mcp_res = self.runtime.mcp.handle_message({
+                'jsonrpc': '2.0', 'id': 99, 'method': 'resources/read',
+                'params': {'uri': 'pyixia://brand-kit'},
+            })
+            self.assertIn('山野咖啡', mcp_res['result']['contents'][0]['text'])
+            deleted = self.runtime.registry.call('manage_brand_kit', {'action': 'delete', 'name': '山野咖啡'})
+            self.assertEqual(deleted['deleted'], '山野咖啡')
+        finally:
+            if old_env is None:
+                os.environ.pop('PYIXIA_BRAND_KIT', None)
+            else:
+                os.environ['PYIXIA_BRAND_KIT'] = old_env
+
     def test_destructive_approval_gate(self) -> None:
         needs, reason = self.runtime.registry.needs_confirmation('place_generated_layer', {'prompt': 'studio light'})
         self.assertTrue(needs)
         self.assertIn('确认', reason)
+        needs_api_fill, _ = self.runtime.registry.needs_confirmation(
+            'generative_fill', {'rect': [0, 0, 100, 100], 'engine': 'api'},
+        )
+        self.assertTrue(needs_api_fill)
+        needs_ca_fill, _ = self.runtime.registry.needs_confirmation(
+            'generative_fill', {'rect': [0, 0, 100, 100], 'engine': 'content_aware'},
+        )
+        self.assertFalse(needs_ca_fill)
         needs_flat, _ = self.runtime.registry.needs_confirmation(
             'command_batch',
             {'commands': [{'id': 'layer.flattenImage', 'params': {}}]},

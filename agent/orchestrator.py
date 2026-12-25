@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from . import brand_kit
 from .config import AgentConfig
 from .model_client import OpenAICompatClient, UsageStats
 from .tools_registry import DesignToolRegistry
@@ -119,16 +120,19 @@ class AgentOrchestrator:
             session.active_document = str(ctx['document_path'])
 
         user_content = user_message.strip()
+        ctx_lines = []
         if ctx:
-            ctx_lines = []
             if ctx.get('document_path'):
                 ctx_lines.append(f'当前文档：{ctx["document_path"]}')
             if ctx.get('selected_layer'):
                 ctx_lines.append(f'当前选中图层：{ctx["selected_layer"]}')
             if ctx.get('has_selection'):
                 ctx_lines.append('当前画布存在选区')
-            if ctx_lines:
-                user_content = f'[画布上下文：{"；".join(ctx_lines)}]\n{user_content}'
+        brand_summary = brand_kit.active_brand_summary()
+        if brand_summary:
+            ctx_lines.append(f'品牌规范：{brand_summary}')
+        if ctx_lines:
+            user_content = f'[画布上下文：{"；".join(ctx_lines)}]\n{user_content}'
 
         session.messages.append({'role': 'user', 'content': user_content})
         session.updated_at = time.time()
@@ -189,6 +193,8 @@ class AgentOrchestrator:
                         'adjust_layer_color', 'replace_smart_object', 'set_layer_props',
                         'apply_preset_action', 'retouch_region', 'command_batch', 'check_fonts',
                         'check_links', 'package_links', 'place_generated_layer',
+                        'generative_fill', 'generative_expand', 'semantic_matte',
+                        'upscale_document', 'smart_relight_and_grade',
                     }
                     and not self.registry.backend.is_bridge
                 ):

@@ -74,7 +74,7 @@
 
 ## 4. 统一工具清单（MCP 与内置助手共享）
 
-按「感知 → 原子编辑 → 业务流水线 → 安全回滚」四类组织，共 19 个高频强 Schema 工具 + 1 个全量命令检索入口：
+按「感知 → 原子编辑 → 视觉与生成式非破坏能力 → 批量交付 → 安全与品牌记忆」五类组织，共 **26 个**高频强 Schema 工具：
 
 ### A. 感知与诊断（只读，低风险）
 | 工具名 | 说明 |
@@ -98,19 +98,29 @@
 | `apply_preset_action` | 执行 [`actions.json`](../app/profile/actions.json) 预设动作（如「当前选区 · 填充到新层」「细化并去边色 · 蒙版副本」） |
 | `retouch_region` | 对指定像素矩形或选区执行内容识别填充/移除，**强制输出到独立修复图层**并校验选区外像素不被破坏 |
 | `command_batch` | 受控逃生舱：在安全白名单校验下批量执行 `photocraft` 命令序列（单次最多 64 步） |
-| `place_generated_layer` | （可选，高风险需确认）调用外部低价生图 API 生成素材/背景，作为**独立可编辑智能对象/图层**置入画布 |
 
-### C. 批量交付与交接流水线
+### C. 视觉与生成式非破坏能力（里程碑 4 · 对齐 PS-62 / PS-63）
+| 工具名 | 说明 |
+| --- | --- |
+| `generative_fill` | 生成式填充与多版本切换：支持外部 `/v1/images/edits` 局部重绘（1~3 个带蒙版可切换版本层、参考图约束），未配置生图 API 时自动退回独立层内容识别填充，选区外像素逐一保持不变 |
+| `generative_expand` | 生成式扩图：按目标宽高与锚点扩展画布，保留原图完整不动，仅对新增外延区域生成/填充独立扩展层 |
+| `semantic_matte` | 语义主体抠图、去背景与天空蒙版/替换：输出带可编辑灰阶蒙版的独立图层，支持智能边缘半径与去边色 |
+| `upscale_document` | 高保真超分辨率放大：默认 Preserve Details 2.0 重采样 + 可选轻度细节锐化，前置快照支持一键回退原图 |
+| `smart_relight_and_grade` | 智能光色与风格调色：提供电商通透提亮、暖调胶片、冷灰棚拍、低光提暗保亮、青橙氛围或自定义光色，全部落地为可剪贴、可调透明度的真实调整层 |
+| `place_generated_layer` | 调用外部低价生图 API 生成素材/背景，作为**独立可编辑智能对象/图层**置入画布（需人工确认） |
+
+### D. 批量交付与交接流水线
 | 工具名 | 说明 |
 | --- | --- |
 | `batch_export` | 调用 [`batch_export.py`](../tools/batch_export.py) 批量导出多尺寸图、画板、标记图层或切片，自动核验像素尺寸与 sRGB ICC |
 | `template_batch` | 调用 [`template_batch.py`](../tools/template_batch.py) 按 CSV 或内联表格数据批量套版，输出可编辑 `.pcraft` 与成品图，并汇报溢出告警 |
 | `package_links` | 调用 [`link_handoff.py`](../tools/link_handoff.py) 执行重链并生成可搬移的 `.pcraft + Links` 交接包 |
 
-### D. 快照、撤销与安全（事务护栏）
+### E. 快照、撤销与品牌规范记忆
 | 工具名 | 说明 |
 | --- | --- |
 | `snapshot_undo` | 列出或回退到本次会话中任意一步修改前的快照（Headless 恢复 `.pcraft` 快照副本；Bridge 触发 `history.undo` / 快照还原） |
+| `manage_brand_kit` | 管理品牌视觉规范（主/辅字体、色板、调性、渠道尺寸、文案规范），并同步暴露为 `pyixia://brand-kit` MCP 资源，在后续会话自动遵循 |
 
 ---
 
@@ -120,44 +130,45 @@
    - `P一下.app` 启动后在工作台状态目录（macOS：`~/Library/Application Support/Layerlight Workbench/control.json`，Linux：`~/.local/share/layerlight-workbench/control.json`）写入 `0600` 权限 JSON：`{"pid": ..., "host": "127.0.0.1", "port": ..., "token": "<64-hex>", "version": "0.23.1"}`。
    - `agent/bridge.py` 按 PhotoCraft `crates/automation/src/security.rs` 规范实现 **HMAC-SHA256 双向挑战握手（`auth.challenge` → 校验 `serverProof` → `auth {proof}`）**，Token 永不明文传输。
 2. **写操作安全分级**：
-   - `safe`（只读/预览/诊断）：自动执行；
+   - `safe`（只读/预览/诊断/品牌规范管理）：自动执行；
    - `editable_write`（改副本/新建独立层/非破坏编辑）：执行前自动打快照，允许一键回退；
-   - `confirm_required`（覆盖源文件、拼合/栅格化、调用外部计费生图 API）：在交互模式下暂停并返回 `approval_id`，待用户在 `P一下.app` 面板点击「确认」后继续执行。
+   - `confirm_required`（覆盖源文件、拼合/栅格化、调用外部计费生图/重绘 API）：在交互模式下暂停并返回 `approval_id`，待用户在 `P一下.app` 面板点击「确认」后继续执行。
 3. **对外 MCP 接入方式**：
-   - **Stdio**：`python3 -m agent mcp`（或 `bash app/P一下-MCP.command`），自动探测运行中的 `P一下.app` 决定走 Bridge 还是 Headless。
+   - **Stdio**：`/Applications/P一下.app/Contents/MacOS/pyixia-mcp` 或 `python3 -m agent mcp`（`bash app/P一下-MCP.command`），自动探测运行中的 `P一下.app` 决定走 Bridge 还是 Headless。
    - **Streamable HTTP**：`python3 -m agent serve` 启动本地守护进程，监听 `http://127.0.0.1:18421/mcp`（需要 `Authorization: Bearer <token>`），同时在同端口提供给 `P一下.app` 内置面板使用的 `/api/*` 对话接口。
 
 ---
 
-## 6. 仓库目录与里程碑规划
+## 6. 仓库目录与里程碑状态
 
 ```text
 Pone/
 ├── agent/                          # 智能体与统一 MCP 核心（纯 Python 标准库）
 │   ├── __init__.py
 │   ├── __main__.py                 # CLI: mcp / serve / chat / doctor / mcp-config
-│   ├── config.py                   # 多模型配置、低价预设、费用估算与持久化
+│   ├── brand_kit.py                # 品牌视觉规范与持久化设计记忆
 │   ├── bridge.py                   # PhotoCraft Control Protocol (HMAC-SHA256) 客户端
+│   ├── config.py                   # 多模型配置、低价预设、费用估算与持久化
+│   ├── daemon.py                   # 本地服务（供 P一下.app 面板 + /mcp + 调试页）
 │   ├── engine_backend.py           # Bridge + Headless 双模引擎与快照撤销管理
-│   ├── model_client.py             # OpenAI 兼容客户端（DeepSeek 缓存 + VLM + 生图）
-│   ├── tools_registry.py           # 20 个全能设计工具 + 硬校验逻辑
-│   ├── orchestrator.py             # See→Plan→Act→Verify 编排循环、审批与 SSE 事件
 │   ├── mcp_server.py               # MCP JSON-RPC 2.0 (stdio + Streamable HTTP)
-│   └── daemon.py                   # 本地服务（供 P一下.app 面板 + /mcp + 调试页）
+│   ├── milestone4_ops.py           # 纯标准库 PNG 蒙版编码、扩图锚点与光色配方
+│   ├── model_client.py             # OpenAI 兼容客户端（DeepSeek 缓存 + VLM + 生图/重绘）
+│   ├── orchestrator.py             # See→Plan→Act→Verify 编排循环、审批与 SSE 事件
+│   └── tools_registry.py           # 26 个全能设计工具 + 硬校验逻辑
 ├── app/
-│   ├── P一下-MCP.command            # Mac/外部智能体一键 MCP stdio 入口
-│   ├── P一下-助手.command           # 启动本地助手服务并在浏览器/面板打开
-│   └── editor-ui-agent/            # Milestone 3: 嵌入 codex/editor-ui 的 Rust/egui 面板蓝图与代码
-│       ├── README.md
-│       └── agent_panel.rs
+│   ├── P一下-MCP.command            # 外部智能体一键 MCP stdio 入口
+│   ├── P一下-助手.command           # 启动本地助手服务并在浏览器打开控制台
+│   ├── editor-ui/                  # Mac 打包脚本与含原生 AI 助手面板的 0.23.1 补丁
+│   └── editor-ui-agent/            # 原生 egui 面板与 Control 自启动源码可读副本
 ├── docs/
 │   └── agent-architecture.md       # 本文档
 └── tests/
-    └── test_agent.py               # 真实引擎（Headless + TCP Bridge + MCP + 编排）集成测试
+    └── test_agent.py               # 真实引擎（Headless + TCP Bridge + MCP + 里程碑 1~4）集成测试
 ```
 
-### 里程碑状态
-- **里程碑 1（本次落地）**：统一 MCP 服务（Bridge + Headless 双模）+ 全量 P一下 业务工具封装 + 真实引擎集成测试。
-- **里程碑 2（本次落地）**：DeepSeek 主脑 + 低价开源 VLM 视觉工具路由 + `See → Plan → Act → Verify` 编排、审批门禁、会话快照与本地 HTTP/SSE 守护进程（附带可视化调试台）。
-- **里程碑 3（提供即插即用面板模块，待在 `codex/editor-ui` 上合入 Mac 编译实测）**：`P一下.app` 原生 egui `AI 助手` Dock 面板（`app/editor-ui-agent/agent_panel.rs`）与自启动集成。
-- **里程碑 4（按需扩展）**：接入更多开源分割/生图模型（SAM2/BiRefNet CoreML 本地抠图、FLUX/Qwen-Image 局部重绘）并对照 [`photoshop-coverage.md`](photoshop-coverage.md) 第四阶段逐项验收。
+### 里程碑完成情况
+- **里程碑 1（工程通过）**：统一 MCP 服务（Bridge + Headless 双模）+ 全量 P一下 业务工具封装 + 真实引擎集成测试。
+- **里程碑 2（工程通过）**：DeepSeek 主脑 + 低价开源 VLM 视觉工具路由 + `See → Plan → Act → Verify` 编排、审批门禁、会话快照与本地 HTTP/SSE 守护进程。
+- **里程碑 3（工程与 Rust 编译通过，待 Mac 实机补验）**：原生 egui「AI 助手」面板与 Control Server 自启动已合入 `app/editor-ui/photocraft-0.23.1.patch` 与 `build-macos.sh`。
+- **里程碑 4（工程通过）**：生成式填充与多版本切换、生成式扩图、语义主体/天空抠图与去边色、高保真超分辨率、智能光色可回改调整层与品牌规范记忆全部通过真实引擎回归。
