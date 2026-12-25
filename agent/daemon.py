@@ -40,12 +40,16 @@ button.danger { background:#3a1f22; border-color:var(--err); color:#ffb3ae; }
 .row { display:flex; gap:8px; align-items:center; }
 .badge { display:inline-block; padding:2px 8px; border-radius:99px; font-size:12px; border:1px solid var(--line); }
 .badge.ok { border-color:var(--ok); color:var(--ok); }
+.badge.err { border-color:var(--err); color:var(--err); }
+#engineBanner { display:none; padding:10px 18px; background:#3a1f22; border-bottom:1px solid var(--err); color:#ffd2ce; font-size:13px; }
 #log { flex:1; overflow:auto; padding:18px; display:flex; flex-direction:column; gap:12px; }
 .msg { max-width:860px; padding:12px 14px; border-radius:12px; border:1px solid var(--line); white-space:pre-wrap; word-break:break-word; }
 .msg.user { align-self:flex-end; background:#1c2d42; border-color:#2d4a6e; }
 .msg.assistant { align-self:flex-start; background:var(--panel); }
 .msg.tool { align-self:flex-start; background:#171c22; font-size:12px; color:var(--muted); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
 .composer { border-top:1px solid var(--line); padding:14px 18px; background:var(--panel); display:flex; flex-direction:column; gap:8px; }
+.chips { display:flex; gap:6px; flex-wrap:wrap; }
+.chips button { font-size:12px; padding:3px 9px; }
 pre { margin:6px 0 0; overflow:auto; font-size:12px; background:#111418; padding:8px; border-radius:8px; }
 </style>
 </head>
@@ -58,7 +62,7 @@ pre { margin:6px 0 0; overflow:auto; font-size:12px; background:#111418; padding
   <div class="card">
     <h2>低成本开源模型配置</h2>
     <label>供应商预设</label>
-    <select id="preset"></select>
+    <select id="preset" onchange="onPresetChange()"></select>
     <label>主脑模型（DeepSeek 等）</label>
     <input id="plannerModel" placeholder="deepseek-chat">
     <label>主脑 API Key</label>
@@ -83,21 +87,42 @@ pre { margin:6px 0 0; overflow:auto; font-size:12px; background:#111418; padding
   </div>
 </aside>
 <main>
+  <div id="engineBanner"></div>
   <div id="log"></div>
   <div class="composer">
-    <div class="row">
-      <input id="docPath" placeholder="可选：稿件路径（未连桌面画布时填写，如 examples/practice/产品合成.psd）">
+    <div class="chips">
+      <button onclick="setDoc('examples/practice/产品合成.psd')">示例：产品合成.psd</button>
+      <button onclick="setDoc('examples/practice/内容识别填充练习.pcraft')">示例：去杂物练习.pcraft</button>
+      <button onclick="setDoc('examples/templates/商品上新模板.pcraft')">示例：上新模板.pcraft</button>
     </div>
     <div class="row">
-      <textarea id="prompt" rows="2" placeholder="输入设计需求，例如：把标题改成「夏日焕新」，主体提亮一点，检查不溢出后导出多尺寸图"></textarea>
+      <input id="docPath" placeholder="可选：稿件路径（未连桌面画布时填写，支持 ~/Desktop/... 或 examples/practice/产品合成.psd）">
+    </div>
+    <div class="row">
+      <textarea id="prompt" rows="2" placeholder="输入设计需求（⌘/Ctrl+Enter 发送），例如：把标题改成「周末上新」，给商品提亮一点"></textarea>
       <button class="primary" style="height:56px;min-width:86px" onclick="send()">发送</button>
     </div>
   </div>
 </main>
 <script>
 const TOKEN = __TOKEN_JSON__;
+const PRESET_MODELS = {
+  deepseek: ['deepseek-chat', 'Qwen/Qwen2.5-VL-72B-Instruct'],
+  siliconflow: ['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen2.5-VL-72B-Instruct'],
+  dashscope: ['deepseek-v3', 'qwen-vl-plus'],
+  openrouter: ['deepseek/deepseek-chat-v3-0324', 'qwen/qwen2.5-vl-72b-instruct'],
+  ollama: ['qwen2.5:14b', 'qwen2.5vl:7b']
+};
 let sessionId = null;
 const headers = () => ({ 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN });
+function setDoc(p) { document.getElementById('docPath').value = p; }
+function onPresetChange() {
+  const m = PRESET_MODELS[document.getElementById('preset').value];
+  if (m) {
+    document.getElementById('plannerModel').value = m[0];
+    document.getElementById('visionModel').value = m[1];
+  }
+}
 function addMsg(cls, text) {
   const el = document.createElement('div');
   el.className = 'msg ' + cls;
@@ -113,8 +138,21 @@ async function refresh() {
     fetch('/api/mcp-config', { headers: headers() }).then(r => r.json()),
   ]);
   const b = document.getElementById('modeBadge');
-  b.textContent = st.mode === 'bridge' ? 'Bridge 实时画布' : 'Headless 无头引擎';
-  b.className = 'badge ok';
+  const banner = document.getElementById('engineBanner');
+  if (st.mode === 'bridge') {
+    b.textContent = 'Bridge 实时画布';
+    b.className = 'badge ok';
+    banner.style.display = 'none';
+  } else if (st.cli_available) {
+    b.textContent = 'Headless 无头引擎';
+    b.className = 'badge ok';
+    banner.style.display = 'none';
+  } else {
+    b.textContent = '未找到引擎 CLI';
+    b.className = 'badge err';
+    banner.style.display = 'block';
+    banner.textContent = '⚠ 尚未检测到 PhotoCraft 0.23.1 引擎（cli_available=false）。请先在终端执行：bash app/P一下.command --version（或 bash app/editor-ui/build-macos.sh --install）安装运行时后刷新本页。';
+  }
   const sel = document.getElementById('preset');
   sel.innerHTML = Object.entries(cfg.presets).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
   sel.value = cfg.provider_preset;
@@ -144,14 +182,18 @@ async function copyMcp() {
   await navigator.clipboard.writeText(document.getElementById('mcpBox').textContent);
   addMsg('tool', '已复制 MCP 配置到剪贴板。');
 }
+document.getElementById('prompt').addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); send(); }
+});
 async function send() {
   const input = document.getElementById('prompt');
   const text = input.value.trim();
   if (!text) return;
   input.value = '';
   addMsg('user', text);
-  const assistantEl = addMsg('assistant', '思考中…');
-  let buffer = '';
+  let currentEl = addMsg('assistant', '思考中…');
+  let currentBuf = '';
+  let anyReply = false;
   const resp = await fetch('/api/chat', {
     method: 'POST',
     headers: headers(),
@@ -177,14 +219,27 @@ async function send() {
       if (!dataStr) continue;
       const data = JSON.parse(dataStr);
       if (ev === 'session') sessionId = data.session_id;
-      if (ev === 'delta' && data.kind === 'content') { buffer += data.text; assistantEl.textContent = buffer; }
-      if (ev === 'tool_call') addMsg('tool', '▶ 调用工具 ' + data.tool + ' ' + JSON.stringify(data.arguments));
-      if (ev === 'tool_result') addMsg('tool', (data.ok ? '✓ ' : '✗ ') + data.tool + ' ' + JSON.stringify(data.result));
+      if (ev === 'delta' && data.kind === 'content') {
+        if (!currentEl) { currentEl = addMsg('assistant', ''); currentBuf = ''; }
+        currentBuf += data.text;
+        currentEl.textContent = currentBuf;
+        anyReply = true;
+      }
+      if (ev === 'tool_call') {
+        if (currentEl && !currentBuf) currentEl.remove();
+        currentEl = null; currentBuf = '';
+        addMsg('tool', '▶ 调用工具 ' + data.tool + ' ' + JSON.stringify(data.arguments));
+      }
+      if (ev === 'tool_result') {
+        currentEl = null; currentBuf = '';
+        addMsg('tool', (data.ok ? '✓ ' : '✗ ') + data.tool + ' ' + JSON.stringify(data.result));
+      }
       if (ev === 'usage') {
         document.getElementById('usageBox').textContent =
           `输入 ${data.prompt_tokens}（缓存命中 ${Math.round(data.cache_hit_rate*100)}%）· 输出 ${data.completion_tokens} · 估算 ¥${data.estimated_cost_cny}`;
       }
       if (ev === 'approval_required') {
+        currentEl = null; currentBuf = '';
         const card = addMsg('tool', '⚠ 需要确认：' + data.reason + '\\n');
         const okBtn = document.createElement('button'); okBtn.className = 'primary'; okBtn.textContent = '确认执行';
         const noBtn = document.createElement('button'); noBtn.className = 'danger'; noBtn.textContent = '取消';
@@ -192,8 +247,14 @@ async function send() {
         noBtn.onclick = () => fetch('/api/approve', { method:'POST', headers:headers(), body:JSON.stringify({ approval_id:data.approval_id, approved:false }) });
         card.appendChild(okBtn); card.appendChild(noBtn);
       }
-      if (ev === 'done' && !buffer) assistantEl.textContent = data.reply || '完成';
-      if (ev === 'error') assistantEl.textContent = '出错：' + data.message;
+      if (ev === 'done') {
+        if (currentEl && !currentBuf) { currentEl.textContent = data.reply || '完成'; }
+        else if (!anyReply && data.reply) { addMsg('assistant', data.reply); }
+      }
+      if (ev === 'error') {
+        if (currentEl && !currentBuf) currentEl.textContent = '出错：' + data.message;
+        else addMsg('assistant', '出错：' + data.message);
+      }
     }
   }
 }

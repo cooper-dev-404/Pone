@@ -12,7 +12,7 @@ import tempfile
 from typing import Any, Callable
 
 from . import brand_kit
-from .config import AgentConfig, TOOLS_DIR, agent_home
+from .config import AgentConfig, TOOLS_DIR, agent_home, resolve_user_path
 from .engine_backend import BATCH_RECIPE_JSON, EngineBackend
 from .milestone4_ops import GRADING_RECIPES, build_rect_mask_png, compute_anchor_origin
 from .model_client import OpenAICompatClient, UsageStats
@@ -737,7 +737,7 @@ class DesignToolRegistry:
         return self.backend.search_commands(str(args.get('query', '')), int(args.get('limit', 15)))
 
     def _check_fonts(self, args: dict[str, Any]) -> dict[str, Any]:
-        src = Path(args['document_path']).expanduser().resolve(strict=True)
+        src = resolve_user_path(args['document_path'], must_exist=True)
         total, affected, unlocated = font_check.inspect_fonts(self.backend.editor, src)
         return {
             'document': str(src),
@@ -756,7 +756,7 @@ class DesignToolRegistry:
         }
 
     def _check_links(self, args: dict[str, Any]) -> dict[str, Any]:
-        src = Path(args['document_path']).expanduser().resolve(strict=True)
+        src = resolve_user_path(args['document_path'], must_exist=True)
         assets = link_handoff.inspect_links(self.backend.editor, src)
         broken = [item for item in assets if item['issue']]
         return {
@@ -854,7 +854,7 @@ class DesignToolRegistry:
         }
 
     def _replace_smart_object(self, args: dict[str, Any]) -> dict[str, Any]:
-        replacement = Path(args['replacement_path']).expanduser().resolve(strict=True)
+        replacement = resolve_user_path(args['replacement_path'], must_exist=True)
         layer = args['layer']
         commands = [
             ('layer.select', {'layer': layer}),
@@ -991,10 +991,10 @@ class DesignToolRegistry:
         }
 
     def _batch_export(self, args: dict[str, Any]) -> dict[str, Any]:
-        sources = batch_export.sources_from([Path(p) for p in args['sources']])
-        recipe = Path(args.get('recipe_path') or BATCH_RECIPE_JSON).expanduser().resolve(strict=True)
+        sources = batch_export.sources_from([resolve_user_path(p, must_exist=True) for p in args['sources']])
+        recipe = resolve_user_path(args.get('recipe_path') or BATCH_RECIPE_JSON, must_exist=True)
         variants, formats = batch_export.load_recipe(recipe)
-        out_dir = Path(args.get('output_dir') or (batch_export.state_path() / 'Exports')).expanduser()
+        out_dir = resolve_user_path(args['output_dir'], must_exist=False) if args.get('output_dir') else (batch_export.state_path() / 'Exports')
         mode = str(args.get('mode') or 'document')
         scales = batch_export.asset_scales(args['scales']) if args.get('scales') else (1, 2)
         prefix = str(args.get('prefix') or '')
@@ -1006,14 +1006,14 @@ class DesignToolRegistry:
         return {'delivery_dir': str(final), 'manifest': manifest}
 
     def _template_batch(self, args: dict[str, Any]) -> dict[str, Any]:
-        template = Path(args['template_path']).expanduser().resolve(strict=True)
-        recipe = Path(args.get('recipe_path') or BATCH_RECIPE_JSON).expanduser().resolve(strict=True)
+        template = resolve_user_path(args['template_path'], must_exist=True)
+        recipe = resolve_user_path(args.get('recipe_path') or BATCH_RECIPE_JSON, must_exist=True)
         _, formats = batch_export.load_recipe(recipe)
-        out_dir = Path(args.get('output_dir') or (batch_export.state_path() / 'Exports')).expanduser()
+        out_dir = resolve_user_path(args['output_dir'], must_exist=False) if args.get('output_dir') else (batch_export.state_path() / 'Exports')
         fit = str(args.get('fit') or 'contain')
 
         if args.get('csv_path'):
-            csv_path = Path(args['csv_path']).expanduser().resolve(strict=True)
+            csv_path = resolve_user_path(args['csv_path'], must_exist=True)
             final, warnings = template_batch.deliver(self.backend.editor, template, csv_path, out_dir, formats, fit)
         elif args.get('rows'):
             rows = args['rows']
@@ -1035,10 +1035,10 @@ class DesignToolRegistry:
         return {'delivery_dir': str(final), 'warnings_count': warnings, 'manifest': manifest}
 
     def _package_links(self, args: dict[str, Any]) -> dict[str, Any]:
-        src = Path(args['document_path']).expanduser().resolve(strict=True)
-        out_dir = Path(args.get('output_dir') or (batch_export.state_path() / 'Packages')).expanduser()
+        src = resolve_user_path(args['document_path'], must_exist=True)
+        out_dir = resolve_user_path(args['output_dir'], must_exist=False) if args.get('output_dir') else (batch_export.state_path() / 'Packages')
         relinks = [
-            (int(item['layer_id']), str(Path(item['file_path']).expanduser().resolve(strict=True)))
+            (int(item['layer_id']), str(resolve_user_path(item['file_path'], must_exist=True)))
             for item in (args.get('relinks') or [])
         ]
         final = link_handoff.package(self.backend.editor, src, out_dir, relinks)
@@ -1126,7 +1126,7 @@ class DesignToolRegistry:
         mask_png = build_rect_mask_png(int(rendered['width']), int(rendered['height']), (x, y, w, h), invert=False)
         ref_png = None
         if args.get('reference_image_path'):
-            ref_png = Path(args['reference_image_path']).expanduser().resolve(strict=True).read_bytes()
+            ref_png = resolve_user_path(args['reference_image_path'], must_exist=True).read_bytes()
 
         images = self.model_client.edit_image(
             canvas_png,
@@ -1315,7 +1315,7 @@ class DesignToolRegistry:
             threshold = int(args.get('sky_threshold', 50))
             commands.append(('select.sky', {'sampleAllLayers': True, 'threshold': threshold, 'softness': 50}))
             if args.get('replace_sky_path'):
-                sky_asset = Path(args['replace_sky_path']).expanduser().resolve(strict=True)
+                sky_asset = resolve_user_path(args['replace_sky_path'], must_exist=True)
                 commands.append(('file.placeEmbedded', {'path': str(sky_asset), 'smartObject': True}))
                 commands.append(('layer.layerMask.revealSelection', {}))
                 commands.append(('layer.setProps', {'name': '天空替换 · 可编辑蒙版'}))

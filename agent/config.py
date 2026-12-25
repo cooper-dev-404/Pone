@@ -161,6 +161,65 @@ class AgentConfig:
         }
 
 
+def real_user_home() -> Path:
+    """获取操作系统真实用户主目录（即使在 IDE/代理壳里 $HOME 被重定向到子目录也能找到真实 Desktop 与 Library）。"""
+    try:
+        import pwd  # POSIX only
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+        if pw_dir:
+            return Path(pw_dir)
+    except Exception:
+        pass
+    return Path.home()
+
+
+def candidate_state_dirs() -> list[Path]:
+    dirs: list[Path] = [state_path()]
+    real_home = real_user_home()
+    if sys.platform == 'darwin':
+        real_state = real_home / 'Library' / 'Application Support' / 'Layerlight Workbench'
+    else:
+        real_state = real_home / '.local' / 'share' / 'layerlight-workbench'
+    if real_state not in dirs:
+        dirs.append(real_state)
+    return dirs
+
+
+def resolve_user_path(raw: str | Path, *, must_exist: bool = True) -> Path:
+    """智能解析用户输入的路径，兼容被重定向的 $HOME（`~/`）与仓库相对路径。"""
+    text = str(raw).strip()
+    candidates: list[Path] = []
+
+    if text == '~' or text.startswith('~/'):
+        rel = text[2:] if text.startswith('~/') else ''
+        # 优先真实系统主目录（如 /Users/<user>/Desktop），再回退当前 $HOME
+        real_p = real_user_home() / rel if rel else real_user_home()
+        env_p = Path(text).expanduser()
+        candidates.append(real_p)
+        if env_p != real_p:
+            candidates.append(env_p)
+    else:
+        p = Path(text).expanduser()
+        candidates.append(p)
+        if not p.is_absolute():
+            repo_p = REPO_ROOT / p
+            if repo_p != p:
+                candidates.append(repo_p)
+
+    for cand in candidates:
+        try:
+            if cand.exists():
+                return cand.resolve(strict=True)
+        except OSError:
+            continue
+
+    if not must_exist:
+        return candidates[0].resolve()
+
+    tried = '、'.join(str(c) for c in candidates)
+    raise FileNotFoundError(f'找不到文件：{text}（已检查：{tried}）。请确认文件存在或直接粘贴完整绝对路径，不要反复猜测路径。')
+
+
 def agent_home() -> Path:
     return state_path() / 'Agent'
 
@@ -180,22 +239,27 @@ def control_info_path() -> Path:
 
 
 def find_photocraft_cli() -> Path | None:
-    """按优先级查找固定版本的 photocraft-cli（兼容 macOS 与 Linux）。"""
+    """按优先级查找固定版本的 photocraft-cli（兼容 macOS、Linux 与 $HOME 被重定向的终端）。"""
     env_cli = os.environ.get('LAYERLIGHT_CLI')
     if env_cli:
-        candidate = Path(env_cli).expanduser().resolve()
-        if candidate.is_file():
+        candidate = resolve_user_path(env_cli, must_exist=False)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
 
-    runtimes = state_path() / 'runtimes' / ENGINE_VERSION
-    candidates = [
-        runtimes / 'PhotoCraft.app' / 'Contents' / 'MacOS' / 'photocraft-cli',
+    candidates: list[Path] = [
         Path('/Applications/P一下.app/Contents/MacOS/photocraft-cli'),
-        state_path() / 'Editor Preview' / 'P一下.app' / 'Contents' / 'MacOS' / 'photocraft-cli',
-        runtimes / f'photocraft-{ENGINE_VERSION}-linux-x86_64' / 'bin' / 'photocraft-cli',
-        runtimes / f'photocraft-{ENGINE_VERSION}-linux-aarch64' / 'bin' / 'photocraft-cli',
-        runtimes / 'bin' / 'photocraft-cli',
+        Path('/Applications/PhotoCraft.app/Contents/MacOS/photocraft-cli'),
     ]
+    for st in candidate_state_dirs():
+        runtimes = st / 'runtimes' / ENGINE_VERSION
+        candidates.extend([
+            runtimes / 'PhotoCraft.app' / 'Contents' / 'MacOS' / 'photocraft-cli',
+            st / 'Editor Preview' / 'P一下.app' / 'Contents' / 'MacOS' / 'photocraft-cli',
+            runtimes / f'photocraft-{ENGINE_VERSION}-linux-x86_64' / 'bin' / 'photocraft-cli',
+            runtimes / f'photocraft-{ENGINE_VERSION}-linux-aarch64' / 'bin' / 'photocraft-cli',
+            runtimes / 'bin' / 'photocraft-cli',
+        ])
+
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.resolve()

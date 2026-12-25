@@ -707,6 +707,36 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         needs_safe, _ = self.runtime.registry.needs_confirmation('doc_summary', {})
         self.assertFalse(needs_safe)
 
+    def test_overridden_home_path_and_cli_discovery(self) -> None:
+        from agent.config import real_user_home, resolve_user_path
+
+        # 模拟终端/IDE 重定向 $HOME 到沙盒目录（如 /Users/xxx/.gemini/users/user1）
+        real_home = real_user_home()
+        probe = real_home / f'.pyixia-home-probe-{secrets.token_hex(4)}'
+        probe.write_text('ok', encoding='utf-8')
+        old_home = os.environ.get('HOME')
+        old_cli = os.environ.get('LAYERLIGHT_CLI')
+        try:
+            os.environ['HOME'] = str(self.tmp / 'fake-sandbox-home')
+            os.environ.pop('LAYERLIGHT_CLI', None)
+            resolved = resolve_user_path(f'~/{probe.name}', must_exist=True)
+            self.assertEqual(resolved, probe.resolve())
+            # 即使 $HOME 被重定向，依然能从真实系统主目录找到已安装的 PhotoCraft CLI
+            found_cli = find_photocraft_cli()
+            self.assertIsNotNone(found_cli)
+            self.assertTrue(found_cli.is_file())
+            # 仓库相对路径也能在任意 cwd 下被定位
+            repo_rel = resolve_user_path('examples/practice/产品合成.psd', must_exist=True)
+            self.assertEqual(repo_rel, (PRACTICE / '产品合成.psd').resolve())
+        finally:
+            probe.unlink(missing_ok=True)
+            if old_home is None:
+                os.environ.pop('HOME', None)
+            else:
+                os.environ['HOME'] = old_home
+            if old_cli is not None:
+                os.environ['LAYERLIGHT_CLI'] = old_cli
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

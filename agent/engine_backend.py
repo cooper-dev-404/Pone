@@ -17,7 +17,7 @@ from typing import Any
 import zipfile
 
 from .bridge import BridgeClient, BridgeError, discover_live_bridge
-from .config import REPO_ROOT, TOOLS_DIR, agent_home, find_photocraft_cli
+from .config import REPO_ROOT, TOOLS_DIR, agent_home, find_photocraft_cli, resolve_user_path
 
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
@@ -200,18 +200,24 @@ class EngineBackend:
 
     def status(self) -> dict[str, Any]:
         bridge_live = self.is_bridge
+        if self._cli_binary is None or not self._cli_binary.is_file():
+            self._cli_binary = find_photocraft_cli()
+        cli_ok = bool(self._cli_binary and self._cli_binary.is_file())
         info: dict[str, Any] = {
             'mode': 'bridge' if bridge_live else 'headless',
+            'engine_ready': bool(bridge_live or cli_ok),
             'bridge': self._bridge_meta if bridge_live else None,
             'cli_path': str(self._cli_binary) if self._cli_binary else None,
-            'cli_available': bool(self._cli_binary and self._cli_binary.is_file()),
+            'cli_available': cli_ok,
             'snapshots_count': len(self._snapshots),
         }
-        if info['cli_available']:
+        if cli_ok:
             try:
                 info['engine_version'] = self.editor.version
             except Exception as err:
                 info['cli_error'] = str(err)
+                info['cli_available'] = False
+                info['engine_ready'] = bridge_live
         if bridge_live and self._bridge is not None:
             try:
                 info['open_documents'] = self._bridge.call('session.list', {})
@@ -228,7 +234,7 @@ class EngineBackend:
             return summarize_document_info(raw)
         if not document_path:
             raise ValueError('当前未连接到运行中的 P一下 桌面画布，请提供 document_path（.pcraft / .psd / 图片路径）。')
-        path = Path(document_path).expanduser().resolve(strict=True)
+        path = resolve_user_path(document_path, must_exist=True)
         raw = self.editor.info(path)
         return summarize_document_info(raw, str(path))
 
@@ -268,7 +274,7 @@ class EngineBackend:
 
         if not document_path:
             raise ValueError('请提供要渲染预览的 document_path，或先启动 P一下 桌面版。')
-        source = Path(document_path).expanduser().resolve(strict=True)
+        source = resolve_user_path(document_path, must_exist=True)
         info = self.editor.info(source)
         src_w, src_h = int(info['width']), int(info['height'])
         steps: list[tuple[str, dict[str, Any]]] = []
@@ -322,7 +328,7 @@ class EngineBackend:
 
         if not document_path:
             raise ValueError('创建快照需要提供 document_path。')
-        src = Path(document_path).expanduser().resolve(strict=True)
+        src = resolve_user_path(document_path, must_exist=True)
         backup = self._snapshot_dir / f'{snap_id}-{component(src.stem)}{src.suffix}'
         shutil.copy2(src, backup)
         record = SnapshotRecord(
@@ -419,9 +425,9 @@ class EngineBackend:
 
         if not document_path:
             raise ValueError('当前未连接到运行中的 P一下 桌面画布，请提供 document_path。')
-        src = Path(document_path).expanduser().resolve(strict=True)
+        src = resolve_user_path(document_path, must_exist=True)
         if output_path:
-            out = Path(output_path).expanduser().resolve()
+            out = resolve_user_path(output_path, must_exist=False)
             out.parent.mkdir(parents=True, exist_ok=True)
         else:
             # 默认非破坏：在同目录输出可编辑工作副本或安全覆写（先快照）

@@ -20,7 +20,7 @@ import threading
 import time
 from typing import Any
 
-from .config import control_info_path
+from .config import candidate_state_dirs, control_info_path
 
 
 MAX_LINE_BYTES = 1 << 20  # 1 MiB
@@ -187,20 +187,23 @@ def discover_live_bridge(info_path: Path | None = None) -> tuple[BridgeClient, d
             except Exception:
                 pass
 
-    # 2. 读取 P一下.app 写入的 control.json
-    target = info_path or control_info_path()
-    if not target.is_file():
-        return None
-    try:
-        meta = json.loads(target.read_text(encoding='utf-8'))
-        host = str(meta.get('host', '127.0.0.1'))
-        port = int(meta['port'])
-        token = str(meta.get('token', '')).strip()
-        if not token and meta.get('token_file'):
-            token = Path(meta['token_file']).expanduser().read_text(encoding='utf-8').strip()
-        client = BridgeClient(host, port, token)
-        if client.ping():
-            return client, {'source': str(target), 'address': client.address, 'pid': meta.get('pid')}
-    except Exception:
-        return None
+    # 2. 读取 P一下.app 写入的 control.json（同时兼容 $HOME 与真实系统主目录）
+    targets = [info_path] if info_path is not None else [control_info_path(), *(d / 'control.json' for d in candidate_state_dirs())]
+    seen: set[Path] = set()
+    for target in targets:
+        if target in seen or not target.is_file():
+            continue
+        seen.add(target)
+        try:
+            meta = json.loads(target.read_text(encoding='utf-8'))
+            host = str(meta.get('host', '127.0.0.1'))
+            port = int(meta['port'])
+            token = str(meta.get('token', '')).strip()
+            if not token and meta.get('token_file'):
+                token = Path(meta['token_file']).expanduser().read_text(encoding='utf-8').strip()
+            client = BridgeClient(host, port, token)
+            if client.ping():
+                return client, {'source': str(target), 'address': client.address, 'pid': meta.get('pid')}
+        except Exception:
+            continue
     return None
