@@ -737,6 +737,39 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
             if old_cli is not None:
                 os.environ['LAYERLIGHT_CLI'] = old_cli
 
+    def test_ssl_context_and_proxy_cert_handling(self) -> None:
+        import ssl
+        import urllib.error
+        from agent.config import load_config
+        from agent.model_client import _build_ssl_context, _format_network_error, _load_pem_blocks_safely
+
+        ctx_verified = _build_ssl_context(verify=True)
+        self.assertEqual(ctx_verified.verify_mode, ssl.CERT_REQUIRED)
+        ctx_unverified = _build_ssl_context(verify=False)
+        self.assertEqual(ctx_unverified.verify_mode, ssl.CERT_NONE)
+
+        # 含异常证书块时应安全跳过，不崩溃
+        bad_pem = '-----BEGIN CERTIFICATE-----\nINVALID\n-----END CERTIFICATE-----\n'
+        self.assertEqual(_load_pem_blocks_safely(ctx_verified, bad_pem), 0)
+
+        # 证书校验失败错误文案应给出可操作指引
+        ssl_err = urllib.error.URLError(ssl.SSLCertVerificationError(1, 'self-signed certificate in certificate chain'))
+        msg = _format_network_error('模型网络请求失败', ssl_err)
+        self.assertIn('钥匙串', msg)
+        self.assertIn('ssl_verify', msg)
+
+        # 环境变量可覆盖 ssl_verify
+        old_v = os.environ.get('PYIXIA_SSL_VERIFY')
+        try:
+            os.environ['PYIXIA_SSL_VERIFY'] = '0'
+            cfg = load_config(self.tmp / 'nonexistent-ssl-cfg.json')
+            self.assertFalse(cfg.ssl_verify)
+        finally:
+            if old_v is None:
+                os.environ.pop('PYIXIA_SSL_VERIFY', None)
+            else:
+                os.environ['PYIXIA_SSL_VERIFY'] = old_v
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

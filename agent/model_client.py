@@ -4,6 +4,11 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 import json
+from pathlib import Path
+import re
+import ssl
+import subprocess
+import sys
 import time
 from typing import Any, Callable
 import urllib.error
@@ -14,6 +19,110 @@ from .config import AgentConfig, ModelEndpoint, estimate_cost_cny
 
 class ModelAPIError(RuntimeError):
     """上游模型 API 调用异常。"""
+
+
+_PEM_BLOCK_RE = re.compile(
+    r'-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----',
+    re.ASCII,
+)
+_SSL_CONTEXT_CACHE: dict[tuple[bool, str], ssl.SSLContext] = {}
+
+
+def _load_pem_blocks_safely(ctx: ssl.SSLContext, pem_text: str) -> int:
+    """将 PEM 证书块载入 SSLContext；若整批载入遇个别异常证书则逐张回退。"""
+    blocks = list(dict.fromkeys(_PEM_BLOCK_RE.findall(pem_text)))
+    if not blocks:
+        return 0
+    combined = '\n'.join(blocks) + '\n'
+    try:
+        ctx.load_verify_locations(cadata=combined)
+        return len(blocks)
+    except ssl.SSLError:
+        loaded = 0
+        for block in blocks:
+            try:
+                ctx.load_verify_locations(cadata=block + '\n')
+                loaded += 1
+            except ssl.SSLError:
+                continue
+        return loaded
+
+
+def _load_macos_keychain_certs(ctx: ssl.SSLContext) -> int:
+    """在 macOS 上自动导入系统根证书与用户钥匙串中的受信任证书（兼容代理/VPN/企业根证书）。"""
+    if sys.platform != 'darwin':
+        return 0
+    security_bin = '/usr/bin/security'
+    if not Path(security_bin).is_file():
+        return 0
+    commands = [
+        [security_bin, 'find-certificate', '-a', '-p', '/System/Library/Keychains/SystemRootCertificates.keychain'],
+        [security_bin, 'find-certificate', '-a', '-p', '/Library/Keychains/System.keychain'],
+        [security_bin, 'find-certificate', '-a', '-p'],
+    ]
+    pem_parts: list[str] = []
+    for cmd in commands:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+            if proc.returncode == 0 and proc.stdout:
+                pem_parts.append(proc.stdout)
+        except Exception:
+            continue
+    if not pem_parts:
+        return 0
+    return _load_pem_blocks_safely(ctx, '\n'.join(pem_parts))
+
+
+def _build_ssl_context(verify: bool = True, ca_bundle: str = '') -> ssl.SSLContext:
+    """构造带缓存的 SSLContext：默认信任系统/certifi/macOS 钥匙串根证书。"""
+    key = (bool(verify), str(ca_bundle or '').strip())
+    cached = _SSL_CONTEXT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    if not verify:
+        ctx = ssl._create_unverified_context()
+        _SSL_CONTEXT_CACHE[key] = ctx
+        return ctx
+
+    ca_path = str(ca_bundle or '').strip()
+    if ca_path and Path(ca_path).expanduser().is_file():
+        ctx = ssl.create_default_context(cafile=str(Path(ca_path).expanduser()))
+    else:
+        ctx = ssl.create_default_context()
+
+    # 若环境装有 certifi（例如 Anaconda / Homebrew Python），补充载入其 CA 集合
+    try:
+        import certifi  # type: ignore[import-not-found]
+        certifi_path = certifi.where()
+        if certifi_path and Path(certifi_path).is_file():
+            ctx.load_verify_locations(cafile=certifi_path)
+    except Exception:
+        pass
+
+    # macOS 钥匙串（含代理/VPN/企业自签名根证书）
+    _load_macos_keychain_certs(ctx)
+
+    _SSL_CONTEXT_CACHE[key] = ctx
+    return ctx
+
+
+def _is_ssl_cert_error(err: BaseException) -> bool:
+    if isinstance(err, ssl.SSLCertVerificationError):
+        return True
+    reason = getattr(err, 'reason', None)
+    return isinstance(reason, ssl.SSLCertVerificationError)
+
+
+def _format_network_error(prefix: str, err: BaseException) -> str:
+    if _is_ssl_cert_error(err):
+        return (
+            f'{prefix}（HTTPS 证书校验失败，常见于本机代理/VPN 的自签名根证书未被 Python 信任）：{err}。'
+            '请将代理根证书在 macOS「钥匙串访问」中设为「始终信任」，'
+            '或在 Agent/config.json 中填写 "ca_bundle"（代理根证书 .pem 路径），'
+            '或临时设置 "ssl_verify": false 后重启 P一下。'
+        )
+    return f'{prefix}：{err}'
 
 
 @dataclass
@@ -71,6 +180,7 @@ def _http_post_json(
     payload: dict[str, Any],
     timeout: int,
     stream: bool = False,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> Any:
     headers = {
         'Content-Type': 'application/json',
@@ -85,7 +195,7 @@ def _http_post_json(
     last_error: Exception | None = None
     for attempt in range(3):
         try:
-            resp = urllib.request.urlopen(req, timeout=timeout)
+            resp = urllib.request.urlopen(req, timeout=timeout, context=ssl_context)
             if stream:
                 return resp
             body = resp.read().decode('utf-8')
@@ -99,7 +209,9 @@ def _http_post_json(
                 continue
             raise last_error from err
         except (urllib.error.URLError, TimeoutError, OSError) as err:
-            last_error = ModelAPIError(f'模型网络请求失败：{err}')
+            last_error = ModelAPIError(_format_network_error('模型网络请求失败', err))
+            if _is_ssl_cert_error(err):
+                raise last_error from err
             if attempt < 2:
                 time.sleep(0.8 * (attempt + 1))
                 continue
@@ -112,6 +224,12 @@ class OpenAICompatClient:
 
     def __init__(self, config: AgentConfig):
         self.config = config
+
+    def _ssl_context(self) -> ssl.SSLContext:
+        return _build_ssl_context(
+            verify=getattr(self.config, 'ssl_verify', True),
+            ca_bundle=getattr(self.config, 'ca_bundle', ''),
+        )
 
     def chat(
         self,
@@ -140,13 +258,14 @@ class OpenAICompatClient:
             payload['tools'] = tools
             payload['tool_choice'] = 'auto'
 
+        ssl_ctx = self._ssl_context()
         if on_delta is None:
-            raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False)
+            raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False, ssl_context=ssl_ctx)
             return self._parse_non_stream(raw, ep.model)
 
         payload['stream'] = True
         payload['stream_options'] = {'include_usage': True}
-        resp = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=True)
+        resp = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=True, ssl_context=ssl_ctx)
         try:
             return self._parse_stream(resp, ep.model, on_delta)
         finally:
@@ -314,8 +433,9 @@ class OpenAICompatClient:
             'n': max(1, min(4, int(n))),
             'response_format': 'b64_json',
         }
-        raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False)
-        return _decode_image_items(raw, ep.timeout_sec)
+        ssl_ctx = self._ssl_context()
+        raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False, ssl_context=ssl_ctx)
+        return _decode_image_items(raw, ep.timeout_sec, ssl_context=ssl_ctx)
 
     def edit_image(
         self,
@@ -355,18 +475,23 @@ class OpenAICompatClient:
         if ep.api_key:
             headers['Authorization'] = f'Bearer {ep.api_key}'
         req = urllib.request.Request(url, data=body, headers=headers, method='POST')
+        ssl_ctx = self._ssl_context()
         try:
-            with urllib.request.urlopen(req, timeout=ep.timeout_sec) as resp:
+            with urllib.request.urlopen(req, timeout=ep.timeout_sec, context=ssl_ctx) as resp:
                 raw = json.loads(resp.read().decode('utf-8'))
         except urllib.error.HTTPError as err:
             detail = err.read().decode('utf-8', errors='replace')
             raise ModelAPIError(f'生图编辑接口 HTTP {err.code}: {detail[:400]}') from err
         except (urllib.error.URLError, TimeoutError, OSError) as err:
-            raise ModelAPIError(f'生图编辑网络失败：{err}') from err
-        return _decode_image_items(raw, ep.timeout_sec)
+            raise ModelAPIError(_format_network_error('生图编辑网络失败', err)) from err
+        return _decode_image_items(raw, ep.timeout_sec, ssl_context=ssl_ctx)
 
 
-def _decode_image_items(raw: dict[str, Any], timeout_sec: int) -> list[bytes]:
+def _decode_image_items(
+    raw: dict[str, Any],
+    timeout_sec: int,
+    ssl_context: ssl.SSLContext | None = None,
+) -> list[bytes]:
     items = raw.get('data') or []
     if not items:
         raise ModelAPIError('生图接口未返回图像数据。')
@@ -375,7 +500,7 @@ def _decode_image_items(raw: dict[str, Any], timeout_sec: int) -> list[bytes]:
         if item.get('b64_json'):
             out.append(base64.b64decode(item['b64_json']))
         elif item.get('url'):
-            with urllib.request.urlopen(item['url'], timeout=timeout_sec) as resp:
+            with urllib.request.urlopen(item['url'], timeout=timeout_sec, context=ssl_context) as resp:
                 out.append(resp.read())
     if not out:
         raise ModelAPIError('生图接口返回格式不支持。')

@@ -139,6 +139,8 @@ class AgentConfig:
     preview_max_side: int = 1024
     require_approval_for_destructive: bool = True
     allow_external_mcp: bool = True
+    ssl_verify: bool = True
+    ca_bundle: str = ''
     workspace_roots: list[str] = field(default_factory=list)
 
     def to_storage_dict(self) -> dict[str, Any]:
@@ -156,6 +158,8 @@ class AgentConfig:
             'preview_max_side': self.preview_max_side,
             'require_approval_for_destructive': self.require_approval_for_destructive,
             'allow_external_mcp': self.allow_external_mcp,
+            'ssl_verify': self.ssl_verify,
+            'ca_bundle': self.ca_bundle,
             'workspace_roots': self.workspace_roots,
             'presets': {k: v['label'] for k, v in PROVIDER_PRESETS.items()},
         }
@@ -324,11 +328,27 @@ def load_config(path: Path | None = None) -> AgentConfig:
                 raw.get('require_approval_for_destructive', cfg.require_approval_for_destructive)
             )
             cfg.allow_external_mcp = bool(raw.get('allow_external_mcp', cfg.allow_external_mcp))
+            cfg.ssl_verify = bool(raw.get('ssl_verify', cfg.ssl_verify))
+            if isinstance(raw.get('ca_bundle'), str):
+                cfg.ca_bundle = raw['ca_bundle'].strip()
             roots = raw.get('workspace_roots', [])
             if isinstance(roots, list):
                 cfg.workspace_roots = [str(item) for item in roots if isinstance(item, str)]
 
     # 环境变量覆盖（方便 CI、终端或用户用系统环境变量注入 Key）
+    if os.environ.get('PYIXIA_SSL_VERIFY') is not None:
+        raw_verify = os.environ['PYIXIA_SSL_VERIFY'].strip().lower()
+        if raw_verify in ('0', 'false', 'no', 'off'):
+            cfg.ssl_verify = False
+        elif raw_verify in ('1', 'true', 'yes', 'on'):
+            cfg.ssl_verify = True
+    ca_env = (
+        os.environ.get('PYIXIA_CA_BUNDLE')
+        or os.environ.get('SSL_CERT_FILE')
+        or os.environ.get('REQUESTS_CA_BUNDLE')
+    )
+    if ca_env and not cfg.ca_bundle:
+        cfg.ca_bundle = ca_env.strip()
     if os.environ.get('PYIXIA_PLANNER_BASE_URL'):
         cfg.planner.base_url = os.environ['PYIXIA_PLANNER_BASE_URL'].strip().rstrip('/')
     if os.environ.get('PYIXIA_PLANNER_MODEL'):

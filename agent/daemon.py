@@ -294,6 +294,10 @@ class AgentRuntime:
             self.config.allow_external_mcp = bool(patch['allow_external_mcp'])
         if 'require_approval_for_destructive' in patch:
             self.config.require_approval_for_destructive = bool(patch['require_approval_for_destructive'])
+        if 'ssl_verify' in patch:
+            self.config.ssl_verify = bool(patch['ssl_verify'])
+        if 'ca_bundle' in patch and patch['ca_bundle'] is not None:
+            self.config.ca_bundle = str(patch['ca_bundle']).strip()
         if 'max_steps_per_turn' in patch:
             self.config.max_steps_per_turn = max(1, min(32, int(patch['max_steps_per_turn'])))
         save_config(self.config)

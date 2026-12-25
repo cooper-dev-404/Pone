@@ -22,6 +22,9 @@
     "automaticallyCheckUpdates": false,
     "autoShowHomeScreen": true
   },
+  "integrations": {
+    "allowAgentControl": true
+  },
   "toolOptions": {
     "sample_all": {
       "remove": true
