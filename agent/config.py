@@ -1,0 +1,322 @@
+"""配置管理、低价开源模型供应商预设与 Token 成本估算。"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+from typing import Any
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = REPO_ROOT / 'tools'
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from batch_export import state_path  # noqa: E402
+from editor import VERSION as ENGINE_VERSION  # noqa: E402
+
+
+# 每百万 Token 参考单价（人民币元），仅用于面板实时估算提示。
+PRICING_CNY_PER_M: dict[str, dict[str, float]] = {
+    'deepseek-chat': {'input': 2.0, 'cache_hit': 0.5, 'output': 8.0},
+    'deepseek-reasoner': {'input': 4.0, 'cache_hit': 1.0, 'output': 16.0},
+    'deepseek-ai/DeepSeek-V3': {'input': 2.0, 'cache_hit': 0.5, 'output': 8.0},
+    'deepseek-ai/DeepSeek-R1': {'input': 4.0, 'cache_hit': 1.0, 'output': 16.0},
+    'deepseek-v3': {'input': 2.0, 'cache_hit': 0.5, 'output': 8.0},
+    'Qwen/Qwen2.5-VL-72B-Instruct': {'input': 4.0, 'cache_hit': 4.0, 'output': 4.0},
+    'qwen-vl-plus': {'input': 1.5, 'cache_hit': 1.5, 'output': 4.5},
+    'qwen2.5-vl-72b-instruct': {'input': 4.0, 'cache_hit': 4.0, 'output': 4.0},
+    'glm-4v-flash': {'input': 0.0, 'cache_hit': 0.0, 'output': 0.0},
+}
+
+
+PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    'deepseek': {
+        'label': 'DeepSeek 官方（主脑极低价 + 可选独立视觉）',
+        'planner_base_url': 'https://api.deepseek.com/v1',
+        'planner_model': 'deepseek-chat',
+        'reasoner_model': 'deepseek-reasoner',
+        'vision_base_url': 'https://api.siliconflow.cn/v1',
+        'vision_model': 'Qwen/Qwen2.5-VL-72B-Instruct',
+        'image_base_url': 'https://api.siliconflow.cn/v1',
+        'image_model': 'black-forest-labs/FLUX.1-schnell',
+    },
+    'siliconflow': {
+        'label': '硅基流动 SiliconFlow（单 Key 同时调用 DeepSeek + Qwen-VL + FLUX）',
+        'planner_base_url': 'https://api.siliconflow.cn/v1',
+        'planner_model': 'deepseek-ai/DeepSeek-V3',
+        'reasoner_model': 'deepseek-ai/DeepSeek-R1',
+        'vision_base_url': 'https://api.siliconflow.cn/v1',
+        'vision_model': 'Qwen/Qwen2.5-VL-72B-Instruct',
+        'image_base_url': 'https://api.siliconflow.cn/v1',
+        'image_model': 'black-forest-labs/FLUX.1-schnell',
+    },
+    'dashscope': {
+        'label': '阿里云百炼 DashScope（DeepSeek-V3 + Qwen-VL-Plus）',
+        'planner_base_url': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        'planner_model': 'deepseek-v3',
+        'reasoner_model': 'deepseek-r1',
+        'vision_base_url': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        'vision_model': 'qwen-vl-plus',
+        'image_base_url': '',
+        'image_model': '',
+    },
+    'openrouter': {
+        'label': 'OpenRouter（全球聚合）',
+        'planner_base_url': 'https://openrouter.ai/api/v1',
+        'planner_model': 'deepseek/deepseek-chat-v3-0324',
+        'reasoner_model': 'deepseek/deepseek-r1',
+        'vision_base_url': 'https://openrouter.ai/api/v1',
+        'vision_model': 'qwen/qwen2.5-vl-72b-instruct',
+        'image_base_url': '',
+        'image_model': '',
+    },
+    'ollama': {
+        'label': '本机 Ollama（零 API 费用离线运行）',
+        'planner_base_url': 'http://127.0.0.1:11434/v1',
+        'planner_model': 'qwen2.5:14b',
+        'reasoner_model': 'deepseek-r1:14b',
+        'vision_base_url': 'http://127.0.0.1:11434/v1',
+        'vision_model': 'qwen2.5vl:7b',
+        'image_base_url': '',
+        'image_model': '',
+    },
+}
+
+
+@dataclass
+class ModelEndpoint:
+    base_url: str = ''
+    api_key: str = ''
+    model: str = ''
+    timeout_sec: int = 90
+
+    def is_configured(self) -> bool:
+        if not self.base_url or not self.model:
+            return False
+        if self.base_url.startswith(('http://127.0.0.1', 'http://localhost')):
+            return True
+        return bool(self.api_key)
+
+    def public_dict(self) -> dict[str, Any]:
+        masked = ''
+        if self.api_key:
+            masked = self.api_key[:4] + '…' + self.api_key[-4:] if len(self.api_key) > 10 else '****'
+        return {
+            'base_url': self.base_url,
+            'model': self.model,
+            'has_api_key': bool(self.api_key),
+            'api_key_preview': masked,
+            'timeout_sec': self.timeout_sec,
+        }
+
+
+@dataclass
+class AgentConfig:
+    provider_preset: str = 'deepseek'
+    planner: ModelEndpoint = field(default_factory=lambda: ModelEndpoint(
+        base_url='https://api.deepseek.com/v1',
+        api_key='',
+        model='deepseek-chat',
+    ))
+    vision: ModelEndpoint = field(default_factory=lambda: ModelEndpoint(
+        base_url='https://api.siliconflow.cn/v1',
+        api_key='',
+        model='Qwen/Qwen2.5-VL-72B-Instruct',
+    ))
+    image_gen: ModelEndpoint = field(default_factory=lambda: ModelEndpoint(
+        base_url='https://api.siliconflow.cn/v1',
+        api_key='',
+        model='black-forest-labs/FLUX.1-schnell',
+    ))
+    daemon_host: str = '127.0.0.1'
+    daemon_port: int = 18421
+    daemon_token: str = ''
+    max_steps_per_turn: int = 12
+    preview_max_side: int = 1024
+    require_approval_for_destructive: bool = True
+    allow_external_mcp: bool = True
+    workspace_roots: list[str] = field(default_factory=list)
+
+    def to_storage_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            'provider_preset': self.provider_preset,
+            'planner': self.planner.public_dict(),
+            'vision': self.vision.public_dict(),
+            'image_gen': self.image_gen.public_dict(),
+            'daemon_host': self.daemon_host,
+            'daemon_port': self.daemon_port,
+            'max_steps_per_turn': self.max_steps_per_turn,
+            'preview_max_side': self.preview_max_side,
+            'require_approval_for_destructive': self.require_approval_for_destructive,
+            'allow_external_mcp': self.allow_external_mcp,
+            'workspace_roots': self.workspace_roots,
+            'presets': {k: v['label'] for k, v in PROVIDER_PRESETS.items()},
+        }
+
+
+def agent_home() -> Path:
+    return state_path() / 'Agent'
+
+
+def config_path() -> Path:
+    override = os.environ.get('PYIXIA_AGENT_CONFIG')
+    if override:
+        return Path(override).expanduser()
+    return agent_home() / 'config.json'
+
+
+def control_info_path() -> Path:
+    override = os.environ.get('PYIXIA_CONTROL_INFO')
+    if override:
+        return Path(override).expanduser()
+    return state_path() / 'control.json'
+
+
+def find_photocraft_cli() -> Path | None:
+    """按优先级查找固定版本的 photocraft-cli（兼容 macOS 与 Linux）。"""
+    env_cli = os.environ.get('LAYERLIGHT_CLI')
+    if env_cli:
+        candidate = Path(env_cli).expanduser().resolve()
+        if candidate.is_file():
+            return candidate
+
+    runtimes = state_path() / 'runtimes' / ENGINE_VERSION
+    candidates = [
+        runtimes / 'PhotoCraft.app' / 'Contents' / 'MacOS' / 'photocraft-cli',
+        Path('/Applications/P一下.app/Contents/MacOS/photocraft-cli'),
+        state_path() / 'Editor Preview' / 'P一下.app' / 'Contents' / 'MacOS' / 'photocraft-cli',
+        runtimes / f'photocraft-{ENGINE_VERSION}-linux-x86_64' / 'bin' / 'photocraft-cli',
+        runtimes / f'photocraft-{ENGINE_VERSION}-linux-aarch64' / 'bin' / 'photocraft-cli',
+        runtimes / 'bin' / 'photocraft-cli',
+    ]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate.resolve()
+    return None
+
+
+def estimate_cost_cny(model: str, prompt_tokens: int, cache_hit_tokens: int, completion_tokens: int) -> float:
+    rates = PRICING_CNY_PER_M.get(model)
+    if not rates:
+        rates = {'input': 2.0, 'cache_hit': 0.5, 'output': 8.0}
+    uncached = max(0, prompt_tokens - cache_hit_tokens)
+    cost = (
+        uncached * rates['input']
+        + cache_hit_tokens * rates['cache_hit']
+        + completion_tokens * rates['output']
+    ) / 1_000_000.0
+    return round(cost, 6)
+
+
+def _endpoint_from_dict(raw: dict[str, Any], default: ModelEndpoint) -> ModelEndpoint:
+    return ModelEndpoint(
+        base_url=str(raw.get('base_url', default.base_url)).strip().rstrip('/'),
+        api_key=str(raw.get('api_key', default.api_key)).strip(),
+        model=str(raw.get('model', default.model)).strip(),
+        timeout_sec=int(raw.get('timeout_sec', default.timeout_sec)),
+    )
+
+
+def apply_preset(cfg: AgentConfig, preset_id: str) -> AgentConfig:
+    preset = PROVIDER_PRESETS.get(preset_id)
+    if not preset:
+        raise ValueError(f'未知的模型供应商预设：{preset_id}')
+    cfg.provider_preset = preset_id
+    cfg.planner.base_url = preset['planner_base_url']
+    cfg.planner.model = preset['planner_model']
+    cfg.vision.base_url = preset['vision_base_url']
+    cfg.vision.model = preset['vision_model']
+    cfg.image_gen.base_url = preset['image_base_url']
+    cfg.image_gen.model = preset['image_model']
+    return cfg
+
+
+def load_config(path: Path | None = None) -> AgentConfig:
+    target = path or config_path()
+    cfg = AgentConfig()
+    if target.is_file():
+        raw = json.loads(target.read_text(encoding='utf-8'))
+        if isinstance(raw, dict):
+            cfg.provider_preset = str(raw.get('provider_preset', cfg.provider_preset))
+            if isinstance(raw.get('planner'), dict):
+                cfg.planner = _endpoint_from_dict(raw['planner'], cfg.planner)
+            if isinstance(raw.get('vision'), dict):
+                cfg.vision = _endpoint_from_dict(raw['vision'], cfg.vision)
+            if isinstance(raw.get('image_gen'), dict):
+                cfg.image_gen = _endpoint_from_dict(raw['image_gen'], cfg.image_gen)
+            cfg.daemon_host = str(raw.get('daemon_host', cfg.daemon_host))
+            cfg.daemon_port = int(raw.get('daemon_port', cfg.daemon_port))
+            cfg.daemon_token = str(raw.get('daemon_token', cfg.daemon_token))
+            cfg.max_steps_per_turn = max(1, min(32, int(raw.get('max_steps_per_turn', cfg.max_steps_per_turn))))
+            cfg.preview_max_side = max(256, min(2048, int(raw.get('preview_max_side', cfg.preview_max_side))))
+            cfg.require_approval_for_destructive = bool(
+                raw.get('require_approval_for_destructive', cfg.require_approval_for_destructive)
+            )
+            cfg.allow_external_mcp = bool(raw.get('allow_external_mcp', cfg.allow_external_mcp))
+            roots = raw.get('workspace_roots', [])
+            if isinstance(roots, list):
+                cfg.workspace_roots = [str(item) for item in roots if isinstance(item, str)]
+
+    # 环境变量覆盖（方便 CI、终端或用户用系统环境变量注入 Key）
+    if os.environ.get('PYIXIA_PLANNER_BASE_URL'):
+        cfg.planner.base_url = os.environ['PYIXIA_PLANNER_BASE_URL'].strip().rstrip('/')
+    if os.environ.get('PYIXIA_PLANNER_MODEL'):
+        cfg.planner.model = os.environ['PYIXIA_PLANNER_MODEL'].strip()
+    if os.environ.get('PYIXIA_PLANNER_API_KEY') or os.environ.get('DEEPSEEK_API_KEY'):
+        cfg.planner.api_key = (
+            os.environ.get('PYIXIA_PLANNER_API_KEY') or os.environ.get('DEEPSEEK_API_KEY') or ''
+        ).strip()
+
+    if os.environ.get('PYIXIA_VISION_BASE_URL'):
+        cfg.vision.base_url = os.environ['PYIXIA_VISION_BASE_URL'].strip().rstrip('/')
+    if os.environ.get('PYIXIA_VISION_MODEL'):
+        cfg.vision.model = os.environ['PYIXIA_VISION_MODEL'].strip()
+    if os.environ.get('PYIXIA_VISION_API_KEY') or os.environ.get('SILICONFLOW_API_KEY') or os.environ.get('DASHSCOPE_API_KEY'):
+        cfg.vision.api_key = (
+            os.environ.get('PYIXIA_VISION_API_KEY')
+            or os.environ.get('SILICONFLOW_API_KEY')
+            or os.environ.get('DASHSCOPE_API_KEY')
+            or ''
+        ).strip()
+
+    if os.environ.get('PYIXIA_IMAGE_BASE_URL'):
+        cfg.image_gen.base_url = os.environ['PYIXIA_IMAGE_BASE_URL'].strip().rstrip('/')
+    if os.environ.get('PYIXIA_IMAGE_MODEL'):
+        cfg.image_gen.model = os.environ['PYIXIA_IMAGE_MODEL'].strip()
+    if os.environ.get('PYIXIA_IMAGE_API_KEY') or os.environ.get('SILICONFLOW_API_KEY'):
+        cfg.image_gen.api_key = (
+            os.environ.get('PYIXIA_IMAGE_API_KEY') or os.environ.get('SILICONFLOW_API_KEY') or ''
+        ).strip()
+
+    # 若视觉/生图同属一个供应商且未单独设 Key，则自动复用 planner Key
+    if not cfg.vision.api_key and cfg.vision.base_url == cfg.planner.base_url and cfg.planner.api_key:
+        cfg.vision.api_key = cfg.planner.api_key
+    if not cfg.image_gen.api_key and cfg.image_gen.base_url == cfg.planner.base_url and cfg.planner.api_key:
+        cfg.image_gen.api_key = cfg.planner.api_key
+
+    if not cfg.daemon_token:
+        cfg.daemon_token = secrets.token_hex(32)
+    return cfg
+
+
+def save_config(cfg: AgentConfig, path: Path | None = None) -> Path:
+    target = path or config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not cfg.daemon_token:
+        cfg.daemon_token = secrets.token_hex(32)
+    payload = json.dumps(cfg.to_storage_dict(), ensure_ascii=False, indent=2) + '\n'
+    temp = target.with_suffix('.tmp')
+    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload.encode('utf-8'))
+    finally:
+        os.close(fd)
+    temp.replace(target)
+    return target

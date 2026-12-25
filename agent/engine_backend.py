@@ -1,0 +1,526 @@
+"""P一下 双模引擎后端（实时 Bridge + 无头 Headless）与会话快照管理。"""
+from __future__ import annotations
+
+import base64
+import csv
+from dataclasses import dataclass
+from datetime import datetime
+import json
+from pathlib import Path
+import shutil
+import struct
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+import zipfile
+
+from .bridge import BridgeClient, BridgeError, discover_live_bridge
+from .config import REPO_ROOT, TOOLS_DIR, agent_home, find_photocraft_cli
+
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from batch_export import SRGB, component, resized  # noqa: E402
+from editor import Editor  # noqa: E402
+
+
+COVERAGE_CSV = REPO_ROOT / 'docs' / 'photoshop-coverage.csv'
+ACTIONS_JSON = REPO_ROOT / 'app' / 'profile' / 'actions.json'
+BATCH_RECIPE_JSON = REPO_ROOT / 'tools' / 'batch_recipe.json'
+
+
+@dataclass
+class SnapshotRecord:
+    snapshot_id: str
+    created_at: str
+    label: str
+    mode: str  # 'bridge' or 'headless'
+    source_path: str
+    backup_path: str | None = None
+    history_steps: int = 1
+
+
+def compact_layer_tree(layers: list[dict[str, Any]], max_depth: int = 8) -> list[dict[str, Any]]:
+    """将 PhotoCraft 原始图层树压缩为高信息密度、省 Token 的结构化摘要。"""
+    def _walk(items: list[dict[str, Any]], depth: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for layer in items:
+            node: dict[str, Any] = {
+                'id': layer.get('id'),
+                'name': layer.get('name', ''),
+                'kind': layer.get('kind', ''),
+                'visible': bool(layer.get('visible', True)),
+            }
+            if layer.get('selected'):
+                node['selected'] = True
+            if layer.get('opacity') is not None and layer.get('opacity') != 1.0:
+                node['opacity'] = round(float(layer['opacity']), 3)
+            blend = layer.get('blend')
+            if blend and blend != 'Normal':
+                node['blend'] = blend
+            if layer.get('clipped'):
+                node['clipped'] = True
+            if layer.get('hasMask'):
+                node['hasMask'] = True
+            if layer.get('artboard'):
+                node['artboard'] = layer['artboard']
+            if layer.get('bounds'):
+                node['bounds'] = layer['bounds']
+            if layer.get('text'):
+                text_info = layer['text']
+                node['text'] = {
+                    'content': text_info.get('text', ''),
+                    'fonts': sorted({
+                        run.get('style', {}).get('font_family', '')
+                        for run in text_info.get('runs', [])
+                        if run.get('style', {}).get('font_family')
+                    }),
+                }
+            if layer.get('adjustment'):
+                adj = layer['adjustment']
+                node['adjustment'] = {
+                    'kind': adj.get('kind') or adj.get('type'),
+                    'params': adj.get('params'),
+                }
+            if layer.get('smartSource'):
+                node['smartSource'] = layer['smartSource']
+            children = layer.get('children') or []
+            if children and depth < max_depth:
+                node['children'] = _walk(children, depth + 1)
+            elif children:
+                node['children_count'] = len(children)
+            out.append(node)
+        return out
+
+    return _walk(layers, 0)
+
+
+def summarize_document_info(raw_info: dict[str, Any], document_path: str | None = None) -> dict[str, Any]:
+    """统一标准化 Bridge 和 Headless 返回的文档摘要。"""
+    layers = raw_info.get('layers', [])
+    summary: dict[str, Any] = {
+        'document': document_path or raw_info.get('name') or raw_info.get('path') or '(当前画布)',
+        'width': raw_info.get('width'),
+        'height': raw_info.get('height'),
+        'depth': raw_info.get('depth'),
+        'mode': raw_info.get('mode'),
+        'selected_layers': raw_info.get('selectedLayers', []),
+        'has_selection': bool(raw_info.get('selection') or raw_info.get('hasSelection')),
+        'selection': raw_info.get('selection'),
+        'warnings': raw_info.get('warnings', []),
+        'layers': compact_layer_tree(layers),
+    }
+    if document_path and Path(document_path).suffix.lower() == '.pcraft' and Path(document_path).is_file():
+        try:
+            with zipfile.ZipFile(document_path) as archive:
+                manifest = json.loads(archive.read('manifest.json'))
+            slots = _extract_template_slot_names(manifest.get('document', {}).get('layers', []))
+            if slots:
+                summary['template_slots'] = slots
+        except Exception:
+            pass
+    return summary
+
+
+def _extract_template_slot_names(layers: list[dict[str, Any]]) -> list[str]:
+    found: list[str] = []
+
+    def _visit(items: list[dict[str, Any]]) -> None:
+        for item in items:
+            name = str(item.get('name', ''))
+            if name.startswith('{{') and name.endswith('}}') and len(name) > 4:
+                if name not in found:
+                    found.append(name)
+            content = item.get('content') or {}
+            _visit(content.get('children', []))
+
+    _visit(layers)
+    return found
+
+
+def _png_dimensions(raw_png: bytes) -> tuple[int | None, int | None]:
+    if len(raw_png) >= 24 and raw_png[:8] == b'\x89PNG\r\n\x1a\n' and raw_png[12:16] == b'IHDR':
+        w, h = struct.unpack('>II', raw_png[16:24])
+        return int(w), int(h)
+    return None, None
+
+
+class EngineBackend:
+    """统一封装 Bridge 实时桌面模式与 Headless 无头模式。"""
+
+    def __init__(
+        self,
+        cli_binary: Path | None = None,
+        bridge: BridgeClient | None = None,
+        bridge_meta: dict[str, Any] | None = None,
+        snapshot_dir: Path | None = None,
+    ):
+        self._cli_binary = cli_binary or find_photocraft_cli()
+        self._editor: Editor | None = None
+        self._bridge = bridge
+        self._bridge_meta = bridge_meta or {}
+        self._lock = threading.Lock()
+        self._snapshot_dir = snapshot_dir or (agent_home() / 'snapshots')
+        self._snapshot_dir.mkdir(parents=True, exist_ok=True)
+        self._snapshots: list[SnapshotRecord] = []
+        self._command_cache: list[dict[str, Any]] | None = None
+        self._coverage_cache: list[dict[str, str]] | None = None
+
+    def refresh_bridge(self) -> bool:
+        with self._lock:
+            if self._bridge is not None and self._bridge.ping():
+                return True
+            self._bridge = None
+            self._bridge_meta = {}
+            found = discover_live_bridge()
+            if found:
+                self._bridge, self._bridge_meta = found
+                return True
+            return False
+
+    @property
+    def is_bridge(self) -> bool:
+        if self._bridge is not None and self._bridge.ping():
+            return True
+        return self.refresh_bridge()
+
+    @property
+    def editor(self) -> Editor:
+        if self._editor is None:
+            if self._cli_binary is None:
+                self._cli_binary = find_photocraft_cli()
+            if self._cli_binary is None or not self._cli_binary.is_file():
+                raise RuntimeError(
+                    '未找到 PhotoCraft 0.23.1 CLI。请先运行 app/P一下.command 安装运行时，或设置 LAYERLIGHT_CLI。'
+                )
+            self._editor = Editor(self._cli_binary)
+        return self._editor
+
+    def status(self) -> dict[str, Any]:
+        bridge_live = self.is_bridge
+        info: dict[str, Any] = {
+            'mode': 'bridge' if bridge_live else 'headless',
+            'bridge': self._bridge_meta if bridge_live else None,
+            'cli_path': str(self._cli_binary) if self._cli_binary else None,
+            'cli_available': bool(self._cli_binary and self._cli_binary.is_file()),
+            'snapshots_count': len(self._snapshots),
+        }
+        if info['cli_available']:
+            try:
+                info['engine_version'] = self.editor.version
+            except Exception as err:
+                info['cli_error'] = str(err)
+        if bridge_live and self._bridge is not None:
+            try:
+                info['open_documents'] = self._bridge.call('session.list', {})
+            except Exception as err:
+                info['bridge_warning'] = str(err)
+        return info
+
+    # ------------------------------------------------------------------
+    # 文档感知与预览渲染
+    # ------------------------------------------------------------------
+    def inspect(self, document_path: str | None = None) -> dict[str, Any]:
+        if document_path is None and self.is_bridge and self._bridge is not None:
+            raw = self._bridge.call('doc.inspect', {})
+            return summarize_document_info(raw)
+        if not document_path:
+            raise ValueError('当前未连接到运行中的 P一下 桌面画布，请提供 document_path（.pcraft / .psd / 图片路径）。')
+        path = Path(document_path).expanduser().resolve(strict=True)
+        raw = self.editor.info(path)
+        return summarize_document_info(raw, str(path))
+
+    def render_preview_png(
+        self,
+        document_path: str | None = None,
+        max_side: int = 1024,
+        region: tuple[int, int, int, int] | None = None,
+    ) -> dict[str, Any]:
+        """渲染有界尺寸 PNG，返回 base64、像素尺寸和临时文件路径。"""
+        max_side = max(128, min(2048, int(max_side)))
+        if document_path is None and self.is_bridge and self._bridge is not None and region is None:
+            # 优先使用 Bridge 的实时画布渲染（Headless serve 支持 doc.render；桌面 App 支持 ui.screenshot 或 doc.render）
+            last_err: Exception | str = '未返回图像数据'
+            for method_name, params, mode_name in (
+                ('doc.render', {'maxSide': max_side}, 'bridge'),
+                ('ui.screenshot', {}, 'bridge_screenshot'),
+            ):
+                try:
+                    res = self._bridge.call(method_name, params)
+                except BridgeError as err:
+                    last_err = err
+                    continue
+                if isinstance(res, dict):
+                    b64 = res.get('base64') or res.get('pngBase64') or res.get('data')
+                    if isinstance(b64, str) and b64:
+                        raw_png = base64.b64decode(b64)
+                        w, h = _png_dimensions(raw_png)
+                        return {
+                            'mode': mode_name,
+                            'width': res.get('width') or w,
+                            'height': res.get('height') or h,
+                            'bytes': len(raw_png),
+                            'png_base64': b64,
+                        }
+            raise RuntimeError(f'无法从实时画布渲染预览图：{last_err}')
+
+        if not document_path:
+            raise ValueError('请提供要渲染预览的 document_path，或先启动 P一下 桌面版。')
+        source = Path(document_path).expanduser().resolve(strict=True)
+        info = self.editor.info(source)
+        src_w, src_h = int(info['width']), int(info['height'])
+        steps: list[tuple[str, dict[str, Any]]] = []
+        target_w, target_h = src_w, src_h
+        if region is not None:
+            rx, ry, rw, rh = region
+            steps.append(('image.crop', {'x': rx, 'y': ry, 'width': rw, 'height': rh}))
+            target_w, target_h = rw, rh
+        if max(target_w, target_h) > max_side:
+            scale = max_side / float(max(target_w, target_h))
+            out_w = max(1, round(target_w * scale))
+            out_h = max(1, round(target_h * scale))
+            steps.extend(resized(target_w, target_h, out_w, out_h, 'contain'))
+            target_w, target_h = out_w, out_h
+        steps.append(SRGB)
+
+        with tempfile.TemporaryDirectory(prefix='pyixia-preview-') as tmp:
+            out_png = Path(tmp) / 'preview.png'
+            self.editor.edit(source, steps, out_png, options=['--metadata', 'none'])
+            raw_png = out_png.read_bytes()
+        return {
+            'mode': 'headless',
+            'source': str(source),
+            'source_size': [src_w, src_h],
+            'width': target_w,
+            'height': target_h,
+            'bytes': len(raw_png),
+            'png_base64': base64.b64encode(raw_png).decode('ascii'),
+        }
+
+    # ------------------------------------------------------------------
+    # 命令执行与安全快照
+    # ------------------------------------------------------------------
+    def create_snapshot(self, label: str, document_path: str | None = None) -> SnapshotRecord:
+        stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+        snap_id = f'snap-{stamp}-{int(time.time() * 1000) % 10000:04d}'
+        if document_path is None and self.is_bridge and self._bridge is not None:
+            try:
+                self._bridge.call('engine.execute', {'command': 'history.newSnapshot', 'params': {'name': f'AI前：{label}'}})
+            except Exception:
+                pass
+            record = SnapshotRecord(
+                snapshot_id=snap_id,
+                created_at=stamp,
+                label=label,
+                mode='bridge',
+                source_path='(live-canvas)',
+            )
+            self._snapshots.append(record)
+            return record
+
+        if not document_path:
+            raise ValueError('创建快照需要提供 document_path。')
+        src = Path(document_path).expanduser().resolve(strict=True)
+        backup = self._snapshot_dir / f'{snap_id}-{component(src.stem)}{src.suffix}'
+        shutil.copy2(src, backup)
+        record = SnapshotRecord(
+            snapshot_id=snap_id,
+            created_at=stamp,
+            label=label,
+            mode='headless',
+            source_path=str(src),
+            backup_path=str(backup),
+        )
+        self._snapshots.append(record)
+        return record
+
+    def list_snapshots(self) -> list[dict[str, Any]]:
+        return [
+            {
+                'snapshot_id': s.snapshot_id,
+                'created_at': s.created_at,
+                'label': s.label,
+                'mode': s.mode,
+                'source_path': s.source_path,
+                'backup_path': s.backup_path,
+            }
+            for s in self._snapshots
+        ]
+
+    def undo_snapshot(self, snapshot_id: str | None = None) -> dict[str, Any]:
+        if not self._snapshots:
+            if self.is_bridge and self._bridge is not None:
+                res = self._bridge.call('engine.execute', {'command': 'history.undo', 'params': {}})
+                return {'restored': True, 'mode': 'bridge', 'result': res}
+            raise ValueError('当前会话没有可回退的快照。')
+        target: SnapshotRecord | None = None
+        if snapshot_id:
+            for item in reversed(self._snapshots):
+                if item.snapshot_id == snapshot_id:
+                    target = item
+                    break
+            if target is None:
+                raise ValueError(f'未找到快照：{snapshot_id}')
+        else:
+            target = self._snapshots[-1]
+
+        if target.mode == 'bridge' and self.is_bridge and self._bridge is not None:
+            steps = max(1, target.history_steps)
+            for _ in range(steps):
+                try:
+                    self._bridge.call('engine.execute', {'command': 'history.undo', 'params': {}})
+                except BridgeError:
+                    break
+            return {'restored': True, 'mode': 'bridge', 'snapshot_id': target.snapshot_id, 'label': target.label}
+
+        if not target.backup_path or not Path(target.backup_path).is_file():
+            raise RuntimeError(f'快照备份文件不存在：{target.backup_path}')
+        dest = Path(target.source_path)
+        temp = dest.with_name(f'.restore-{dest.name}')
+        shutil.copy2(target.backup_path, temp)
+        temp.replace(dest)
+        return {
+            'restored': True,
+            'mode': 'headless',
+            'snapshot_id': target.snapshot_id,
+            'label': target.label,
+            'restored_path': str(dest),
+        }
+
+    def execute_commands(
+        self,
+        commands: list[tuple[str, dict[str, Any]]],
+        document_path: str | None = None,
+        output_path: str | None = None,
+        snapshot_label: str | None = None,
+    ) -> dict[str, Any]:
+        """在 Bridge 实时画布或 Headless 稿件上事务化执行命令列表。"""
+        if not commands:
+            raise ValueError('commands 不能为空。')
+
+        if document_path is None and self.is_bridge and self._bridge is not None:
+            snap = self.create_snapshot(snapshot_label or commands[0][0]) if snapshot_label else None
+            steps = [{'method': 'engine.execute', 'params': {'command': cmd, 'params': params}} for cmd, params in commands]
+            res = self._bridge.call('batch', {'steps': steps})
+            step_results = res.get('results', []) if isinstance(res, dict) else []
+            if isinstance(res, dict) and res.get('failed'):
+                errors = [item.get('error') for item in step_results if isinstance(item, dict) and not item.get('ok', True)]
+                raise RuntimeError(f'实时画布批处理失败：{errors[0] if errors else res}')
+            if snap is not None:
+                # 仅统计实际改变文档状态的命令步数
+                snap.history_steps = sum(1 for cmd, _ in commands if not cmd.endswith('.info') and cmd != 'layer.select') or 1
+            return {
+                'mode': 'bridge',
+                'snapshot_id': snap.snapshot_id if snap else None,
+                'results': step_results,
+            }
+
+        if not document_path:
+            raise ValueError('当前未连接到运行中的 P一下 桌面画布，请提供 document_path。')
+        src = Path(document_path).expanduser().resolve(strict=True)
+        if output_path:
+            out = Path(output_path).expanduser().resolve()
+            out.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            # 默认非破坏：在同目录输出可编辑工作副本或安全覆写（先快照）
+            out = src
+
+        snap = None
+        if out == src:
+            snap = self.create_snapshot(snapshot_label or commands[0][0], str(src))
+
+        with tempfile.TemporaryDirectory(prefix='.pyixia-edit-', dir=out.parent) as tmp:
+            staged = Path(tmp) / f'staged{out.suffix or ".pcraft"}'
+            results = self.editor.edit(src, commands, staged)
+            staged.replace(out)
+
+        return {
+            'mode': 'headless',
+            'source': str(src),
+            'output': str(out),
+            'snapshot_id': snap.snapshot_id if snap else None,
+            'results': results,
+        }
+
+    # ------------------------------------------------------------------
+    # 命令与能力检索（融合引擎 1,009 命令 + 中文验收矩阵）
+    # ------------------------------------------------------------------
+    def _load_coverage_rows(self) -> list[dict[str, str]]:
+        if self._coverage_cache is None:
+            rows: list[dict[str, str]] = []
+            if COVERAGE_CSV.is_file():
+                with COVERAGE_CSV.open(encoding='utf-8-sig', newline='') as fh:
+                    for row in csv.DictReader(fh):
+                        rows.append({k: (v or '').strip() for k, v in row.items() if k})
+            self._coverage_cache = rows
+        return self._coverage_cache
+
+    def _load_engine_commands(self) -> list[dict[str, Any]]:
+        if self._command_cache is None:
+            if self.is_bridge and self._bridge is not None:
+                try:
+                    raw = self._bridge.call('engine.commands', {})
+                    if isinstance(raw, list):
+                        self._command_cache = raw
+                        return self._command_cache
+                except Exception:
+                    pass
+            try:
+                raw_text = self.editor.call('commands', '--json')
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, list):
+                    self._command_cache = parsed
+                    return self._command_cache
+            except Exception:
+                self._command_cache = []
+        return self._command_cache or []
+
+    def search_commands(self, query: str, limit: int = 20) -> dict[str, Any]:
+        needle = query.strip().lower()
+        limit = max(1, min(50, int(limit)))
+
+        coverage_hits: list[dict[str, str]] = []
+        for row in self._load_coverage_rows():
+            blob = ' '.join(row.values()).lower()
+            if not needle or needle in blob:
+                coverage_hits.append({
+                    'ps_id': row.get('编号', ''),
+                    'area': row.get('工作区', ''),
+                    'feature': row.get('需求', ''),
+                    'commands': row.get('候选命令', ''),
+                    'status': row.get('PhotoCraft证据', ''),
+                })
+                if len(coverage_hits) >= limit:
+                    break
+
+        engine_hits: list[dict[str, Any]] = []
+        for item in self._load_engine_commands():
+            cid = str(item.get('id', ''))
+            label = str(item.get('label', ''))
+            menu = ' > '.join(item.get('menu', []) or [])
+            blob = f'{cid} {label} {menu}'.lower()
+            if not needle or needle in blob:
+                engine_hits.append({
+                    'id': cid,
+                    'label': label,
+                    'menu': menu,
+                    'params': item.get('params'),
+                })
+                if len(engine_hits) >= limit:
+                    break
+
+        return {
+            'query': query,
+            'chinese_capabilities': coverage_hits,
+            'engine_commands': engine_hits,
+        }
+
+    def list_presets(self) -> dict[str, Any]:
+        actions = json.loads(ACTIONS_JSON.read_text(encoding='utf-8')) if ACTIONS_JSON.is_file() else {'actions': []}
+        recipe = json.loads(BATCH_RECIPE_JSON.read_text(encoding='utf-8')) if BATCH_RECIPE_JSON.is_file() else {}
+        return {
+            'actions': actions.get('actions', []),
+            'batch_recipe': recipe,
+        }
