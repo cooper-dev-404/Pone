@@ -238,6 +238,7 @@ class OpenAICompatClient:
         endpoint: ModelEndpoint | None = None,
         temperature: float = 0.2,
         on_delta: Callable[[str, str], None] | None = None,
+        cancel_event: Any | None = None,
     ) -> ChatTurnResult:
         ep = endpoint or self.config.planner
         if not ep.is_configured():
@@ -267,7 +268,7 @@ class OpenAICompatClient:
         payload['stream_options'] = {'include_usage': True}
         resp = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=True, ssl_context=ssl_ctx)
         try:
-            return self._parse_stream(resp, ep.model, on_delta)
+            return self._parse_stream(resp, ep.model, on_delta, cancel_event=cancel_event)
         finally:
             resp.close()
 
@@ -291,6 +292,7 @@ class OpenAICompatClient:
         resp: Any,
         model: str,
         on_delta: Callable[[str, str], None],
+        cancel_event: Any | None = None,
     ) -> ChatTurnResult:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -300,6 +302,9 @@ class OpenAICompatClient:
         resolved_model = model
 
         for raw_line in resp:
+            if cancel_event is not None and cancel_event.is_set():
+                finish_reason = 'cancelled'
+                break
             line = raw_line.decode('utf-8', errors='replace').strip()
             if not line or not line.startswith('data:'):
                 continue

@@ -1,15 +1,18 @@
 """P一下 本地守护进程：同时服务内嵌 AI 助手面板（/api/*）、外部 MCP（/mcp）与可视化控制台（/）。"""
 from __future__ import annotations
 
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import queue
+import sys
 import threading
 from typing import Any
 from urllib.parse import urlparse
 
-from .config import AgentConfig, PROVIDER_PRESETS, apply_preset, save_config
+from . import brand_kit
+from .config import AgentConfig, PROVIDER_PRESETS, apply_planner_mode, apply_preset, daemon_log_path, save_config
 from .engine_backend import EngineBackend
 from .mcp_server import PyixiaMcpServer, generate_mcp_client_config
 from .model_client import OpenAICompatClient
@@ -265,6 +268,38 @@ refresh();
 """
 
 
+_LOG_LOCK = threading.Lock()
+MAX_LOG_BYTES = 512 * 1024
+
+
+def append_daemon_log(level: str, message: str) -> None:
+    """将守护进程关键事件与错误写入 Agent/daemon.log（自动截断上限 512 KiB）。"""
+    path = daemon_log_path()
+    stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    line = f'[{stamp}] [{level}] {message}\n'
+    with _LOG_LOCK:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_file() and path.stat().st_size > MAX_LOG_BYTES:
+                tail = path.read_bytes()[-MAX_LOG_BYTES // 2:]
+                path.write_bytes(tail)
+            with path.open('a', encoding='utf-8') as fh:
+                fh.write(line)
+        except Exception:
+            pass
+
+
+def read_daemon_log_tail(max_lines: int = 80) -> str:
+    path = daemon_log_path()
+    if not path.is_file():
+        return '(尚无诊断日志)'
+    try:
+        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+        return '\n'.join(lines[-max(1, min(300, max_lines)):])
+    except Exception as err:
+        return f'(读取日志失败：{err})'
+
+
 class AgentRuntime:
     """聚合后端、模型客户端、工具箱、编排器与 MCP 服务的统一运行时。"""
 
@@ -275,11 +310,15 @@ class AgentRuntime:
         self.registry = DesignToolRegistry(self.backend, self.model_client, config)
         self.orchestrator = AgentOrchestrator(config, self.registry, self.model_client)
         self.mcp = PyixiaMcpServer(self.registry, config)
+        append_daemon_log('INFO', f'runtime initialized (python={sys.executable}, preset={config.provider_preset}, mode={config.planner_mode})')
 
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         preset = patch.get('provider_preset')
         if isinstance(preset, str) and preset in PROVIDER_PRESETS and preset != self.config.provider_preset:
             apply_preset(self.config, preset)
+        planner_mode = patch.get('planner_mode')
+        if isinstance(planner_mode, str) and planner_mode.strip():
+            apply_planner_mode(self.config, planner_mode)
         for section in ('planner', 'vision', 'image_gen'):
             sub = patch.get(section)
             if isinstance(sub, dict):
@@ -294,6 +333,8 @@ class AgentRuntime:
             self.config.allow_external_mcp = bool(patch['allow_external_mcp'])
         if 'require_approval_for_destructive' in patch:
             self.config.require_approval_for_destructive = bool(patch['require_approval_for_destructive'])
+        if 'compact_tool_schemas' in patch:
+            self.config.compact_tool_schemas = bool(patch['compact_tool_schemas'])
         if 'ssl_verify' in patch:
             self.config.ssl_verify = bool(patch['ssl_verify'])
         if 'ca_bundle' in patch and patch['ca_bundle'] is not None:
@@ -301,6 +342,7 @@ class AgentRuntime:
         if 'max_steps_per_turn' in patch:
             self.config.max_steps_per_turn = max(1, min(32, int(patch['max_steps_per_turn'])))
         save_config(self.config)
+        append_daemon_log('INFO', f'config updated (preset={self.config.provider_preset}, mode={self.config.planner_mode}, model={self.config.planner.model})')
         return self.config.to_public_dict()
 
 
@@ -370,6 +412,24 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
             if path == '/api/sessions':
                 self._send_json(HTTPStatus.OK, {'sessions': runtime.orchestrator.list_sessions()})
                 return
+            if path == '/api/sessions/latest':
+                latest = runtime.orchestrator.latest_session()
+                self._send_json(HTTPStatus.OK, latest or {'session_id': None, 'ui_items': [], 'usage': {}})
+                return
+            if path == '/api/brand-kit':
+                self._send_json(HTTPStatus.OK, brand_kit.load_brand_kits())
+                return
+            if path == '/api/diagnostics':
+                self._send_json(HTTPStatus.OK, {
+                    'python': sys.executable,
+                    'python_version': sys.version.split()[0],
+                    'platform': sys.platform,
+                    'log_path': str(daemon_log_path()),
+                    'log_tail': read_daemon_log_tail(80),
+                    'status': runtime.backend.status(),
+                    'config': runtime.config.to_public_dict(),
+                })
+                return
             if path == '/api/tools':
                 self._send_json(HTTPStatus.OK, {'tools': runtime.registry.mcp_tools()})
                 return
@@ -403,6 +463,38 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
                 try:
                     updated = runtime.update_config(body)
                     self._send_json(HTTPStatus.OK, updated)
+                except Exception as err:
+                    append_daemon_log('ERROR', f'/api/config failed: {err}')
+                    self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(err)})
+                return
+
+            if path == '/api/sessions/new':
+                self._send_json(HTTPStatus.OK, runtime.orchestrator.new_session())
+                return
+
+            if path == '/api/chat/cancel':
+                res = runtime.orchestrator.cancel_session(body.get('session_id'))
+                append_daemon_log('INFO', f'chat cancelled: {res}')
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == '/api/variant':
+                try:
+                    res = runtime.registry.switch_variant_layers(
+                        variants=list(body.get('variants') or []),
+                        active=str(body.get('active') or ''),
+                        document_path=body.get('document_path'),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                except Exception as err:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(err)})
+                return
+
+            if path == '/api/brand-kit':
+                try:
+                    action = str(body.get('action') or 'upsert')
+                    res = runtime.registry.call('manage_brand_kit', {**body, 'action': action})
+                    self._send_json(HTTPStatus.OK, res)
                 except Exception as err:
                     self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(err)})
                 return
@@ -463,6 +555,7 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
                         auto_approve=bool(body.get('auto_approve', False)),
                     )
                 except Exception as err:
+                    append_daemon_log('ERROR', f'/api/chat error: {err}')
                     events.put(('error', {'message': str(err)}))
                 finally:
                     events.put(None)

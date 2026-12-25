@@ -1,4 +1,4 @@
-//! P一下 内置 Control Server 自动发现文件（`control.json`）与随包 AI 守护进程生命周期管理。
+//! P一下 内置 Control Server 自动发现文件（`control.json`）、受限沙盒 workspace 授权与随包 AI 守护进程生命周期管理。
 
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -39,6 +39,28 @@ fn state_dir() -> Option<PathBuf> {
     }
 }
 
+fn agent_workspace_dir() -> Option<PathBuf> {
+    let dir = state_dir()?.join("Agent").join("workspace");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn daemon_log_file() -> Option<std::fs::File> {
+    let path = state_dir()?.join("Agent").join("daemon.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+    }
+}
+
 fn control_info_path() -> Option<PathBuf> {
     if let Ok(override_path) = std::env::var("PYIXIA_CONTROL_INFO")
         && !override_path.trim().is_empty()
@@ -68,7 +90,7 @@ fn write_private_file(path: &Path, content: &str) -> std::io::Result<()> {
 }
 
 /// 若未显式开启 `--control` 且用户允许智能体控制，则自动绑定本机随机空闲端口，
-/// 让内置「AI 助手」与外部 MCP 智能体都能实时驱动当前画布。
+/// 并授予仅限 `Agent/workspace` 沙盒目录的读写权限，让内置「AI 助手」与外部 MCP 智能体都能安全实时驱动当前画布。
 pub fn ensure_control_listener(
     existing: Option<(TcpListener, String, photocraft_automation::workspace::AuthorizedWorkspace)>,
     allow_agent_control: bool,
@@ -76,6 +98,7 @@ pub fn ensure_control_listener(
     if !allow_agent_control || std::env::var("PYIXIA_DISABLE_AGENT").ok().as_deref() == Some("1") {
         return (existing, None);
     }
+    let ws_dir = agent_workspace_dir();
     let (listener, token, workspace) = match existing {
         Some(ctrl) => ctrl,
         None => {
@@ -85,7 +108,10 @@ pub fn ensure_control_listener(
             let Ok(token) = photocraft_automation::security::generate_token() else {
                 return (None, None);
             };
-            let workspace = photocraft_automation::workspace::AuthorizedWorkspace::default();
+            let workspace = ws_dir
+                .as_deref()
+                .and_then(|dir| photocraft_automation::workspace::AuthorizedWorkspace::new(Some(dir), Some(dir)).ok())
+                .unwrap_or_default();
             (listener, token, workspace)
         }
     };
@@ -99,6 +125,7 @@ pub fn ensure_control_listener(
             "host": "127.0.0.1",
             "port": addr.port(),
             "token": token,
+            "workspace_dir": ws_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
             "version": "0.23.1",
         });
         if let Ok(text) = serde_json::to_string_pretty(&payload)
@@ -171,7 +198,7 @@ fn find_python3() -> PathBuf {
     PathBuf::from("python3")
 }
 
-/// 若本机助手服务尚未运行且能找到随包 `agent/` 模块，则在后台自动启动。
+/// 若本机助手服务尚未运行且能找到随包 `agent/` 模块，则在后台自动启动并将 stderr 落盘到 `Agent/daemon.log`。
 pub fn start_bundled_daemon(control_file: Option<PathBuf>) -> AgentLifecycle {
     if std::env::var("PYIXIA_DISABLE_AGENT").ok().as_deref() == Some("1") {
         return AgentLifecycle { control_file, daemon: None };
@@ -189,13 +216,14 @@ pub fn start_bundled_daemon(control_file: Option<PathBuf>) -> AgentLifecycle {
         return AgentLifecycle { control_file, daemon: None };
     };
 
+    let stderr_io = daemon_log_file().map_or_else(Stdio::null, Stdio::from);
     let mut cmd = Command::new(find_python3());
     cmd.args(["-m", "agent", "serve", "--port", &port.to_string()])
         .current_dir(&agent_root)
         .env("PYTHONPATH", &agent_root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr_io);
     if let Some(ctrl) = &control_file {
         cmd.env("PYIXIA_CONTROL_INFO", ctrl);
     }

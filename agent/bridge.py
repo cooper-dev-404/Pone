@@ -213,7 +213,12 @@ def discover_live_bridge(info_path: Path | None = None) -> tuple[BridgeClient, d
                 token = Path(meta['token_file']).expanduser().read_text(encoding='utf-8').strip()
             client = BridgeClient(host, port, token)
             if client.ping():
-                return client, {'source': str(target), 'address': client.address, 'pid': meta.get('pid')}
+                return client, {
+                    'source': str(target),
+                    'address': client.address,
+                    'pid': meta.get('pid'),
+                    'workspace_dir': meta.get('workspace_dir'),
+                }
         except Exception:
             continue
     return None

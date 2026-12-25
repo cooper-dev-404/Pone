@@ -40,6 +40,7 @@ class SnapshotRecord:
     source_path: str
     backup_path: str | None = None
     history_steps: int = 1
+    engine_snapshot_id: Any = None
 
 
 def compact_layer_tree(layers: list[dict[str, Any]], max_depth: int = 8) -> list[dict[str, Any]]:
@@ -100,6 +101,7 @@ def compact_layer_tree(layers: list[dict[str, Any]], max_depth: int = 8) -> list
 def summarize_document_info(raw_info: dict[str, Any], document_path: str | None = None) -> dict[str, Any]:
     """统一标准化 Bridge 和 Headless 返回的文档摘要。"""
     layers = raw_info.get('layers', [])
+    sel_bounds = raw_info.get('selectionBounds') or raw_info.get('selection')
     summary: dict[str, Any] = {
         'document': document_path or raw_info.get('name') or raw_info.get('path') or '(当前画布)',
         'width': raw_info.get('width'),
@@ -107,8 +109,9 @@ def summarize_document_info(raw_info: dict[str, Any], document_path: str | None 
         'depth': raw_info.get('depth'),
         'mode': raw_info.get('mode'),
         'selected_layers': raw_info.get('selectedLayers', []),
-        'has_selection': bool(raw_info.get('selection') or raw_info.get('hasSelection')),
-        'selection': raw_info.get('selection'),
+        'has_selection': bool(sel_bounds or raw_info.get('hasSelection')),
+        'selection': sel_bounds,
+        'selection_bounds': sel_bounds,
         'warnings': raw_info.get('warnings', []),
         'layers': compact_layer_tree(layers),
     }
@@ -295,45 +298,156 @@ class EngineBackend:
         raw = self.editor.info(path)
         return summarize_document_info(raw, str(path))
 
+    def bridge_workspace_dir(self) -> Path | None:
+        raw = self._bridge_meta.get('workspace_dir') if isinstance(self._bridge_meta, dict) else None
+        if isinstance(raw, str) and raw.strip():
+            p = Path(raw).expanduser()
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+        return None
+
+    def export_live_canvas_copy(self, suffix: str = '.pcraft') -> Path | None:
+        """从实时桌面画布无损导出当前状态副本（含未保存修改）到受限沙盒 workspace 目录。"""
+        if not self.is_bridge or self._bridge is None or self._bridge.kind != 'desktop':
+            return None
+        ws = self.bridge_workspace_dir()
+        if ws is None:
+            return None
+        stamp = f'{int(time.time() * 1000)}-{threading.get_ident()}'
+        out = ws / f'live-sync-{stamp}{suffix}'
+        try:
+            self._bridge.call('engine.execute', {
+                'command': 'file.saveACopy',
+                'params': {
+                    'path': str(out),
+                    'layers': suffix.lower() != '.png',
+                    'overwrite': True,
+                },
+            })
+            if out.is_file() and out.stat().st_size > 0:
+                return out
+        except Exception:
+            out.unlink(missing_ok=True)
+        return None
+
+    def materialize_document_path(self, document_path: str | None = None) -> tuple[Path, bool]:
+        """为需要磁盘文件的工具（批量出图/字体检查/断链检查）提供最新文档路径；若实时画布有未保存改动则自动导出临时同步副本。"""
+        if self._should_use_bridge(document_path) and self._bridge is not None and self._bridge.kind == 'desktop':
+            live_meta: dict[str, Any] = {}
+            try:
+                ui_state = self._bridge.call('ui.inspect', {})
+                if isinstance(ui_state, dict):
+                    sess = ui_state.get('session') or {}
+                    docs = sess.get('documents') or []
+                    active_idx = sess.get('active')
+                    if isinstance(active_idx, int) and 0 <= active_idx < len(docs):
+                        live_meta = docs[active_idx]
+            except Exception:
+                live_meta = {}
+            is_dirty = bool(live_meta.get('dirty'))
+            live_path = str(live_meta.get('path') or '').strip()
+            if is_dirty or not live_path:
+                exported = self.export_live_canvas_copy('.pcraft')
+                if exported is not None:
+                    return exported, True
+            if live_path and Path(live_path).expanduser().is_file():
+                return Path(live_path).expanduser().resolve(), False
+        if not document_path:
+            raise ValueError('当前未连接到运行中的 P一下 桌面画布或画布尚未保存，请提供 document_path。')
+        return resolve_user_path(document_path, must_exist=True), False
+
+    def active_selection_bounds(self, document_path: str | None = None) -> list[int] | None:
+        try:
+            info = self.inspect(document_path)
+            bounds = info.get('selection_bounds') or info.get('selection')
+            if isinstance(bounds, list) and len(bounds) == 4:
+                return [int(v) for v in bounds]
+        except Exception:
+            pass
+        return None
+
     def render_preview_png(
         self,
         document_path: str | None = None,
         max_side: int = 1024,
         region: tuple[int, int, int, int] | None = None,
     ) -> dict[str, Any]:
-        """渲染有界尺寸 PNG，返回 base64、像素尺寸和临时文件路径。"""
+        """渲染纯净画布有界尺寸 PNG（无菜单/面板干扰，确保 VLM 像素坐标精准）。"""
         max_side = max(128, min(2048, int(max_side)))
-        if self._should_use_bridge(document_path) and self._bridge is not None and region is None:
-            # 桌面版支持 ui.screenshot；无头 serve 支持 doc.render
-            methods = (
-                (('ui.screenshot', {'focus': False}, 'bridge_screenshot'),)
-                if self._bridge.kind == 'desktop'
-                else (('doc.render', {'maxSide': max_side}, 'bridge'), ('ui.screenshot', {'focus': False}, 'bridge_screenshot'))
-            )
-            last_err: Exception | str = '未返回图像数据'
-            for method_name, params, mode_name in methods:
-                try:
-                    res = self._bridge.call(method_name, params)
-                except BridgeError as err:
-                    last_err = err
-                    continue
-                if isinstance(res, dict):
-                    b64 = res.get('base64') or res.get('pngBase64') or res.get('data')
-                    if isinstance(b64, str) and b64:
-                        raw_png = base64.b64decode(b64)
-                        w, h = _png_dimensions(raw_png)
-                        return {
-                            'mode': mode_name,
-                            'width': res.get('width') or w,
-                            'height': res.get('height') or h,
-                            'bytes': len(raw_png),
-                            'png_base64': b64,
-                        }
-            raise RuntimeError(f'无法从实时画布渲染预览图：{last_err}')
+        if self._should_use_bridge(document_path) and self._bridge is not None:
+            # 桌面版优先通过受限沙盒 file.saveACopy 导出纯净画布 PNG（避免 ui.screenshot 含工具栏导致坐标偏移）
+            if self._bridge.kind == 'desktop':
+                live_png = self.export_live_canvas_copy('.png')
+                if live_png is not None:
+                    try:
+                        return self._render_from_disk_file(live_png, max_side=max_side, region=region, mode_name='bridge_canvas')
+                    finally:
+                        live_png.unlink(missing_ok=True)
+                # 若尚未重建带 workspace 授权的 App，且画布已保存到磁盘且干净，优先用本地 CLI 渲染纯净画布
+                if region is None:
+                    active_doc = self._bridge_active_doc() or {}
+                    saved_path = str(active_doc.get('path') or '').strip()
+                    if saved_path and Path(saved_path).expanduser().is_file():
+                        try:
+                            return self._render_from_disk_file(Path(saved_path).expanduser(), max_side=max_side, region=None, mode_name='bridge_disk_clean')
+                        except Exception:
+                            pass
+            if region is None:
+                methods = (
+                    (('ui.screenshot', {'focus': False}, 'bridge_screenshot'),)
+                    if self._bridge.kind == 'desktop'
+                    else (('doc.render', {'maxSide': max_side}, 'bridge'), ('ui.screenshot', {'focus': False}, 'bridge_screenshot'))
+                )
+                last_err: Exception | str = '未返回图像数据'
+                for method_name, params, mode_name in methods:
+                    try:
+                        res = self._bridge.call(method_name, params)
+                    except BridgeError as err:
+                        last_err = err
+                        continue
+                    if isinstance(res, dict):
+                        b64 = res.get('base64') or res.get('pngBase64') or res.get('data')
+                        if isinstance(b64, str) and b64:
+                            raw_png = base64.b64decode(b64)
+                            w, h = _png_dimensions(raw_png)
+                            return {
+                                'mode': mode_name,
+                                'width': res.get('width') or w,
+                                'height': res.get('height') or h,
+                                'bytes': len(raw_png),
+                                'png_base64': b64,
+                                'includes_ui_chrome': mode_name == 'bridge_screenshot',
+                            }
+                raise RuntimeError(f'无法从实时画布渲染预览图：{last_err}')
 
         if not document_path:
             raise ValueError('请提供要渲染预览的 document_path，或先启动 P一下 桌面版。')
         source = resolve_user_path(document_path, must_exist=True)
+        return self._render_from_disk_file(source, max_side=max_side, region=region, mode_name='headless')
+
+    def _render_from_disk_file(
+        self,
+        source: Path,
+        *,
+        max_side: int,
+        region: tuple[int, int, int, int] | None,
+        mode_name: str,
+    ) -> dict[str, Any]:
+        # 若本身已是纯净 PNG 且无需裁剪/缩放，直接读取以节省一次 CLI 启动开销
+        if source.suffix.lower() == '.png' and region is None:
+            raw_direct = source.read_bytes()
+            dw, dh = _png_dimensions(raw_direct)
+            if dw and dh and max(dw, dh) <= max_side:
+                return {
+                    'mode': mode_name,
+                    'source': str(source),
+                    'source_size': [dw, dh],
+                    'width': dw,
+                    'height': dh,
+                    'bytes': len(raw_direct),
+                    'png_base64': base64.b64encode(raw_direct).decode('ascii'),
+                    'includes_ui_chrome': False,
+                }
         info = self.editor.info(source)
         src_w, src_h = int(info['width']), int(info['height'])
         steps: list[tuple[str, dict[str, Any]]] = []
@@ -355,13 +469,14 @@ class EngineBackend:
             self.editor.edit(source, steps, out_png, options=['--metadata', 'none'])
             raw_png = out_png.read_bytes()
         return {
-            'mode': 'headless',
+            'mode': mode_name,
             'source': str(source),
             'source_size': [src_w, src_h],
             'width': target_w,
             'height': target_h,
             'bytes': len(raw_png),
             'png_base64': base64.b64encode(raw_png).decode('ascii'),
+            'includes_ui_chrome': False,
         }
 
     # ------------------------------------------------------------------
@@ -371,8 +486,14 @@ class EngineBackend:
         stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
         snap_id = f'snap-{stamp}-{int(time.time() * 1000) % 10000:04d}'
         if self._should_use_bridge(document_path) and self._bridge is not None:
+            engine_snap_id: Any = None
             try:
-                self._bridge.call('engine.execute', {'command': 'history.newSnapshot', 'params': {'name': f'AI前：{label}'}})
+                snap_res = self._bridge.call('engine.execute', {
+                    'command': 'history.newSnapshot',
+                    'params': {'name': f'AI前：{label}'},
+                })
+                if isinstance(snap_res, dict) and snap_res.get('snapshot') is not None:
+                    engine_snap_id = snap_res['snapshot']
             except Exception:
                 pass
             record = SnapshotRecord(
@@ -381,6 +502,7 @@ class EngineBackend:
                 label=label,
                 mode='bridge',
                 source_path=document_path or '(live-canvas)',
+                engine_snapshot_id=engine_snap_id,
             )
             self._snapshots.append(record)
             return record
@@ -410,6 +532,7 @@ class EngineBackend:
                 'mode': s.mode,
                 'source_path': s.source_path,
                 'backup_path': s.backup_path,
+                'engine_snapshot_id': s.engine_snapshot_id,
             }
             for s in self._snapshots
         ]
@@ -432,12 +555,32 @@ class EngineBackend:
             target = self._snapshots[-1]
 
         if target.mode == 'bridge' and self.is_bridge and self._bridge is not None:
+            # 优先使用 PhotoCraft 命名快照原子回退整轮多步修改（history.selectSnapshot），失败再回退 history.undo
+            if target.engine_snapshot_id is not None:
+                try:
+                    self._bridge.call('engine.execute', {
+                        'command': 'history.selectSnapshot',
+                        'params': {'snapshot': target.engine_snapshot_id},
+                    })
+                    if target in self._snapshots:
+                        self._snapshots.remove(target)
+                    return {
+                        'restored': True,
+                        'mode': 'bridge',
+                        'atomic_snapshot': True,
+                        'snapshot_id': target.snapshot_id,
+                        'label': target.label,
+                    }
+                except Exception:
+                    pass
             steps = max(1, target.history_steps)
             for _ in range(steps):
                 try:
                     self._bridge.call('engine.execute', {'command': 'history.undo', 'params': {}})
                 except BridgeError:
                     break
+            if target in self._snapshots:
+                self._snapshots.remove(target)
             return {'restored': True, 'mode': 'bridge', 'snapshot_id': target.snapshot_id, 'label': target.label}
 
         if not target.backup_path or not Path(target.backup_path).is_file():

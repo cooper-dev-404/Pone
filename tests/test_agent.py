@@ -981,6 +981,211 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
             stop_flag.set()
             srv_sock.close()
 
+    def test_phase2_selection_clean_preview_atomic_undo_persistence_and_cancel(self) -> None:
+        """验证阶段 2 全部优化：画布选区复用、纯净画布预览、原子快照撤销、精简 Schema、旧轮次折叠、会话持久化、取消与诊断日志。"""
+        import socket
+        import threading
+        import urllib.request
+        from agent.bridge import BridgeClient, handshake_proof
+        from agent.config import apply_planner_mode
+        from agent.daemon import AgentRuntime, build_http_server
+        from agent.milestone4_ops import build_rect_mask_png
+        from agent.orchestrator import _fold_old_tool_messages
+
+        # 1. 验证精简 Schema 显著减少工具定义字符数，且保留全部工具名与核心必填项
+        full_tools = self.runtime.registry.openai_tools(compact=False)
+        compact_tools = self.runtime.registry.openai_tools(compact=True)
+        self.assertEqual(len(full_tools), len(compact_tools))
+        self.assertLess(len(json.dumps(compact_tools, ensure_ascii=False)), len(json.dumps(full_tools, ensure_ascii=False)) * 0.82)
+
+        # 2. 验证多轮旧工具返回折叠（仅折叠 2 轮之前的超长 tool 返回，保留 system 与最近 2 轮完整）
+        msgs = [
+            {'role': 'system', 'content': 'STATIC'},
+            {'role': 'user', 'content': 'u1'},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': '{"layers": "' + ('X' * 900) + '"}'},
+            {'role': 'user', 'content': 'u2'},
+            {'role': 'tool', 'tool_call_id': 'c2', 'content': '{"layers": "' + ('Y' * 900) + '"}'},
+            {'role': 'user', 'content': 'u3'},
+            {'role': 'tool', 'tool_call_id': 'c3', 'content': '{"layers": "' + ('Z' * 900) + '"}'},
+        ]
+        folded_n = _fold_old_tool_messages(msgs, keep_recent_user_turns=2)
+        self.assertEqual(folded_n, 1)
+        self.assertIn('"folded": true', msgs[2]['content'])
+        self.assertNotIn('"folded": true', msgs[4]['content'])
+        self.assertNotIn('"folded": true', msgs[6]['content'])
+
+        # 3. 验证极速/深度模式切换
+        cfg_mode = AgentConfig()
+        apply_planner_mode(cfg_mode, 'deep')
+        self.assertEqual(cfg_mode.planner_mode, 'deep')
+        self.assertEqual(cfg_mode.planner.model, 'deepseek-reasoner')
+        apply_planner_mode(cfg_mode, 'fast')
+        self.assertEqual(cfg_mode.planner_mode, 'fast')
+        self.assertEqual(cfg_mode.planner.model, 'deepseek-chat')
+
+        # 4. 验证桌面 Bridge：选区复用（不覆盖套索选区）、纯净画布 PNG 预览（无工具栏）、未保存画布自动同步、原子快照撤销
+        ws_dir = self.tmp / 'agent-workspace'
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        token = secrets.token_hex(32)
+        sample_png = build_rect_mask_png(320, 240, (10, 10, 40, 40))
+        executed_cmds: list[tuple[str, dict]] = []
+
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv_sock.bind(('127.0.0.1', 0))
+        srv_sock.listen(8)
+        srv_port = srv_sock.getsockname()[1]
+        stop_flag = threading.Event()
+
+        def handle_conn(conn: socket.socket) -> None:
+            with conn:
+                reader = conn.makefile('rb')
+                authed = False
+                cn = sn = ''
+                while not stop_flag.is_set():
+                    line = reader.readline()
+                    if not line:
+                        break
+                    msg = json.loads(line.decode('utf-8'))
+                    req_id, method, params = msg.get('id'), msg.get('method'), msg.get('params') or {}
+                    if not authed:
+                        if method == 'auth.challenge':
+                            cn = str(params['clientNonce'])
+                            sn = secrets.token_hex(32)
+                            reply = {'id': req_id, 'result': {'serverNonce': sn, 'serverProof': handshake_proof(token, 'server', cn, sn)}}
+                        elif method == 'auth' and params.get('proof') == handshake_proof(token, 'client', cn, sn):
+                            authed = True
+                            reply = {'id': req_id, 'result': {'authenticated': True}}
+                        else:
+                            reply = {'id': req_id, 'ok': False, 'error': 'auth failed'}
+                    elif method == 'ui.inspect':
+                        reply = {
+                            'id': req_id, 'ok': True,
+                            'result': {
+                                'session': {'active': 0, 'documents': [{'index': 0, 'name': '未保存草稿.pcraft', 'path': None, 'width': 320, 'height': 240, 'dirty': True, 'revision': 3}]},
+                                'document': {
+                                    'name': '未保存草稿.pcraft', 'path': None, 'width': 320, 'height': 240, 'mode': 'Rgb', 'depth': 8,
+                                    'selectedLayers': [1], 'hasSelection': True, 'selectionBounds': [30, 40, 80, 60],
+                                    'layers': [{'id': 1, 'name': '主图', 'kind': 'pixel', 'visible': True, 'selected': True}],
+                                },
+                            },
+                        }
+                    elif method == 'engine.execute':
+                        cmd = str(params.get('command'))
+                        cp = params.get('params') or {}
+                        executed_cmds.append((cmd, cp))
+                        if cmd == 'history.newSnapshot':
+                            reply = {'id': req_id, 'ok': True, 'result': {'snapshot': 42, 'name': cp.get('name')}}
+                        elif cmd == 'history.selectSnapshot':
+                            reply = {'id': req_id, 'ok': True, 'result': {'snapshot': cp.get('snapshot'), 'restored': True}}
+                        elif cmd == 'file.saveACopy':
+                            out_p = Path(str(cp['path']))
+                            if out_p.suffix.lower() == '.png':
+                                out_p.write_bytes(sample_png)
+                            else:
+                                shutil.copy2(TEMPLATES / '商品上新模板.pcraft', out_p)
+                            reply = {'id': req_id, 'ok': True, 'result': {'path': str(out_p)}}
+                        else:
+                            reply = {'id': req_id, 'ok': True, 'result': {}}
+                    else:
+                        reply = {'id': req_id, 'ok': False, 'error': f'unknown method {method}'}
+                    conn.sendall((json.dumps(reply, ensure_ascii=False) + '\n').encode('utf-8'))
+
+        def accept_loop() -> None:
+            srv_sock.settimeout(0.2)
+            while not stop_flag.is_set():
+                try:
+                    c, _ = srv_sock.accept()
+                    threading.Thread(target=handle_conn, args=(c,), daemon=True).start()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+
+        threading.Thread(target=accept_loop, daemon=True).start()
+        old_sess_env = os.environ.get('PYIXIA_SESSIONS_DIR')
+        old_log_env = os.environ.get('PYIXIA_DAEMON_LOG')
+        os.environ['PYIXIA_SESSIONS_DIR'] = str(self.tmp / 'sessions')
+        os.environ['PYIXIA_DAEMON_LOG'] = str(self.tmp / 'daemon.log')
+        try:
+            client = BridgeClient('127.0.0.1', srv_port, token)
+            self.assertTrue(client.ping())
+            backend = EngineBackend(
+                cli_binary=self.cli,
+                bridge=client,
+                bridge_meta={'address': client.address, 'workspace_dir': str(ws_dir)},
+                snapshot_dir=self.tmp / 'snaps-p2',
+            )
+            cfg = AgentConfig(daemon_token='p2-tok')
+            rt = AgentRuntime(cfg, backend=backend)
+
+            # A. 纯净画布预览图走 bridge_canvas（不含工具栏）
+            preview = backend.render_preview_png(None, max_side=512)
+            self.assertEqual(preview['mode'], 'bridge_canvas')
+            self.assertFalse(preview['includes_ui_chrome'])
+            self.assertEqual((preview['width'], preview['height']), (320, 240))
+
+            # B. retouch_region 省略 rect 直接复用画布当前选区（不应覆盖调用 select.rect）
+            executed_cmds.clear()
+            retouch = rt.registry.call('retouch_region', {})
+            self.assertTrue(retouch['used_canvas_selection'])
+            self.assertEqual(retouch['rect'], [30, 40, 80, 60])
+            cmd_names = [c for c, _ in executed_cmds]
+            self.assertNotIn('select.rect', cmd_names)
+            self.assertIn('edit.contentAwareFill', cmd_names)
+
+            # C. 原子快照撤销应直接调用 history.selectSnapshot(42)
+            undo_res = backend.undo_snapshot(retouch['snapshot_id'])
+            self.assertTrue(undo_res.get('atomic_snapshot'))
+            self.assertIn(('history.selectSnapshot', {'snapshot': 42}), executed_cmds)
+
+            # D. 未保存画布也能直接 check_fonts（自动通过 file.saveACopy 同步临时副本）
+            font_res = rt.registry.call('check_fonts', {})
+            self.assertTrue(font_res['synced_from_live_canvas'])
+            self.assertGreaterEqual(font_res['total_text_layers'], 1)
+
+            # E. HTTP 端点：/api/variant、/api/sessions/new、/api/sessions/latest、/api/diagnostics、/api/chat/cancel
+            srv = build_http_server(rt, host='127.0.0.1', port=0)
+            dport = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                hdrs = {'Content-Type': 'application/json', 'Authorization': 'Bearer p2-tok'}
+                def req_json(method: str, path: str, body: dict | None = None) -> dict:
+                    data = json.dumps(body).encode('utf-8') if body is not None else None
+                    r = urllib.request.Request(f'http://127.0.0.1:{dport}{path}', data=data, headers=hdrs, method=method)
+                    with urllib.request.urlopen(r, timeout=10) as resp:
+                        return json.loads(resp.read().decode('utf-8'))
+
+                var_res = req_json('POST', '/api/variant', {'variants': ['版本1', '版本2'], 'active': '版本2'})
+                self.assertEqual(var_res['active_variant'], '版本2')
+
+                new_sess = req_json('POST', '/api/sessions/new', {})
+                self.assertTrue(new_sess['session_id'].startswith('sess-'))
+                latest = req_json('GET', '/api/sessions/latest')
+                self.assertEqual(latest['session_id'], new_sess['session_id'])
+
+                diag = req_json('GET', '/api/diagnostics')
+                self.assertIn('runtime initialized', diag['log_tail'])
+                self.assertEqual(diag['status']['mode'], 'bridge')
+
+                cancel_res = req_json('POST', '/api/chat/cancel', {'session_id': new_sess['session_id']})
+                self.assertIn('cancelled', cancel_res)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+            client.close()
+        finally:
+            stop_flag.set()
+            srv_sock.close()
+            if old_sess_env is None:
+                os.environ.pop('PYIXIA_SESSIONS_DIR', None)
+            else:
+                os.environ['PYIXIA_SESSIONS_DIR'] = old_sess_env
+            if old_log_env is None:
+                os.environ.pop('PYIXIA_DAEMON_LOG', None)
+            else:
+                os.environ['PYIXIA_DAEMON_LOG'] = old_log_env
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

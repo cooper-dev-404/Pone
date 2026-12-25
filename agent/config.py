@@ -117,6 +117,7 @@ class ModelEndpoint:
 @dataclass
 class AgentConfig:
     provider_preset: str = 'deepseek'
+    planner_mode: str = 'fast'  # 'fast' (deepseek-chat) or 'deep' (deepseek-reasoner)
     planner: ModelEndpoint = field(default_factory=lambda: ModelEndpoint(
         base_url='https://api.deepseek.com/v1',
         api_key='',
@@ -139,6 +140,7 @@ class AgentConfig:
     preview_max_side: int = 1024
     require_approval_for_destructive: bool = True
     allow_external_mcp: bool = True
+    compact_tool_schemas: bool = True
     ssl_verify: bool = True
     ca_bundle: str = ''
     workspace_roots: list[str] = field(default_factory=list)
@@ -149,6 +151,7 @@ class AgentConfig:
     def to_public_dict(self) -> dict[str, Any]:
         return {
             'provider_preset': self.provider_preset,
+            'planner_mode': self.planner_mode,
             'planner': self.planner.public_dict(),
             'vision': self.vision.public_dict(),
             'image_gen': self.image_gen.public_dict(),
@@ -158,6 +161,7 @@ class AgentConfig:
             'preview_max_side': self.preview_max_side,
             'require_approval_for_destructive': self.require_approval_for_destructive,
             'allow_external_mcp': self.allow_external_mcp,
+            'compact_tool_schemas': self.compact_tool_schemas,
             'ssl_verify': self.ssl_verify,
             'ca_bundle': self.ca_bundle,
             'workspace_roots': self.workspace_roots,
@@ -226,6 +230,20 @@ def resolve_user_path(raw: str | Path, *, must_exist: bool = True) -> Path:
 
 def agent_home() -> Path:
     return state_path() / 'Agent'
+
+
+def sessions_dir() -> Path:
+    override = os.environ.get('PYIXIA_SESSIONS_DIR')
+    if override:
+        return Path(override).expanduser()
+    return agent_home() / 'sessions'
+
+
+def daemon_log_path() -> Path:
+    override = os.environ.get('PYIXIA_DAEMON_LOG')
+    if override:
+        return Path(override).expanduser()
+    return agent_home() / 'daemon.log'
 
 
 def config_path() -> Path:
@@ -298,11 +316,22 @@ def apply_preset(cfg: AgentConfig, preset_id: str) -> AgentConfig:
         raise ValueError(f'未知的模型供应商预设：{preset_id}')
     cfg.provider_preset = preset_id
     cfg.planner.base_url = preset['planner_base_url']
-    cfg.planner.model = preset['planner_model']
+    cfg.planner.model = preset['reasoner_model'] if cfg.planner_mode == 'deep' else preset['planner_model']
     cfg.vision.base_url = preset['vision_base_url']
     cfg.vision.model = preset['vision_model']
     cfg.image_gen.base_url = preset['image_base_url']
     cfg.image_gen.model = preset['image_model']
+    return cfg
+
+
+def apply_planner_mode(cfg: AgentConfig, mode: str) -> AgentConfig:
+    clean = 'deep' if str(mode).strip().lower() in ('deep', 'reasoner', 'think') else 'fast'
+    cfg.planner_mode = clean
+    preset = PROVIDER_PRESETS.get(cfg.provider_preset)
+    if preset:
+        target_model = preset['reasoner_model'] if clean == 'deep' else preset['planner_model']
+        if target_model:
+            cfg.planner.model = target_model
     return cfg
 
 
@@ -313,6 +342,7 @@ def load_config(path: Path | None = None) -> AgentConfig:
         raw = json.loads(target.read_text(encoding='utf-8'))
         if isinstance(raw, dict):
             cfg.provider_preset = str(raw.get('provider_preset', cfg.provider_preset))
+            cfg.planner_mode = 'deep' if str(raw.get('planner_mode', cfg.planner_mode)) == 'deep' else 'fast'
             if isinstance(raw.get('planner'), dict):
                 cfg.planner = _endpoint_from_dict(raw['planner'], cfg.planner)
             if isinstance(raw.get('vision'), dict):
@@ -328,6 +358,7 @@ def load_config(path: Path | None = None) -> AgentConfig:
                 raw.get('require_approval_for_destructive', cfg.require_approval_for_destructive)
             )
             cfg.allow_external_mcp = bool(raw.get('allow_external_mcp', cfg.allow_external_mcp))
+            cfg.compact_tool_schemas = bool(raw.get('compact_tool_schemas', cfg.compact_tool_schemas))
             cfg.ssl_verify = bool(raw.get('ssl_verify', cfg.ssl_verify))
             if isinstance(raw.get('ca_bundle'), str):
                 cfg.ca_bundle = raw['ca_bundle'].strip()

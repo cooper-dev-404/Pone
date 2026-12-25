@@ -57,19 +57,66 @@ class ToolSpec:
             'inputSchema': self.input_schema,
         }
 
-    def to_openai_tool(self) -> dict[str, Any]:
+    def to_openai_tool(self, compact: bool = False) -> dict[str, Any]:
+        desc = self.description
+        schema = self.input_schema
+        if compact:
+            # 保留核心短说明并精简参数描述，节省约 35%~45% 固定工具 Schema Token
+            desc = desc.split('。', 1)[0].split('；', 1)[0]
+            if len(desc) > 52:
+                desc = desc[:52]
+            schema = _compact_json_schema(schema)
         return {
             'type': 'function',
             'function': {
                 'name': self.name,
-                'description': self.description,
-                'parameters': self.input_schema,
+                'description': desc,
+                'parameters': schema,
             },
         }
 
 
+_SELF_EXPLANATORY_PARAMS = frozenset({
+    'document_path', 'output_path', 'output_dir', 'layer', 'text', 'font', 'size', 'color',
+    'width', 'height', 'visible', 'opacity', 'blend', 'name', 'prompt', 'anchor', 'scale',
+    'style', 'engine', 'mode', 'prefix', 'scales', 'sources', 'csv_path', 'template_path',
+    'recipe_path', 'replacement_path', 'reference_image_path', 'query', 'limit', 'max_side',
+    'question', 'locate_boxes', 'ellipse', 'feather', 'color_adaptation', 'label', 'action',
+    'action_name', 'snapshot_id', 'variants', 'strength', 'clip_to_layer', 'create_kind',
+    'target', 'refine_radius', 'decontaminate', 'method', 'sharpen_amount', 'primary_font',
+    'colors', 'tone', 'export_sizes', 'rules', 'layer_name', 'selection_channel', 'fit',
+})
+
+
+def _compact_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """裁剪冗长字段描述，保留完整类型、枚举、必填项与非直观参数短提示以大幅节省 Token。"""
+    out: dict[str, Any] = {}
+    for k, v in schema.items():
+        if k == 'additionalProperties':
+            continue
+        if k == 'properties' and isinstance(v, dict):
+            props: dict[str, Any] = {}
+            for pk, pv in v.items():
+                if isinstance(pv, dict):
+                    item = {ik: iv for ik, iv in pv.items() if ik != 'description'}
+                    if pk not in _SELF_EXPLANATORY_PARAMS and 'enum' not in item:
+                        pdesc = pv.get('description')
+                        if isinstance(pdesc, str) and pdesc:
+                            short = pdesc.split('；', 1)[0].split('。', 1)[0]
+                            if len(short) > 28:
+                                short = short[:28]
+                            item['description'] = short
+                    props[pk] = item
+                else:
+                    props[pk] = pv
+            out[k] = props
+        else:
+            out[k] = v
+    return out
+
+
 class DesignToolRegistry:
-    """统一管理 P一下 的 20 个核心设计工具，提供 MCP 与 OpenAI Function Calling 双视图。"""
+    """统一管理 P一下 的 26 个核心设计工具，提供 MCP 与 OpenAI Function Calling 双视图。"""
 
     def __init__(
         self,
@@ -90,11 +137,40 @@ class DesignToolRegistry:
     def get(self, name: str) -> ToolSpec | None:
         return self._tools.get(name)
 
-    def openai_tools(self) -> list[dict[str, Any]]:
-        return [spec.to_openai_tool() for spec in self.list_specs()]
+    def openai_tools(
+        self,
+        *,
+        compact: bool = False,
+        include_vision: bool = True,
+        include_image_gen: bool = True,
+    ) -> list[dict[str, Any]]:
+        specs = self.list_specs()
+        if not include_vision:
+            specs = [s for s in specs if s.name != 'canvas_observe']
+        if not include_image_gen:
+            specs = [s for s in specs if s.name != 'place_generated_layer']
+        return [spec.to_openai_tool(compact=compact) for spec in specs]
 
     def mcp_tools(self) -> list[dict[str, Any]]:
         return [spec.to_mcp_tool() for spec in self.list_specs()]
+
+    def switch_variant_layers(
+        self,
+        variants: list[str],
+        active: str,
+        document_path: str | None = None,
+    ) -> dict[str, Any]:
+        """一键切换多版本候选图层的可见性（只显示 active，隐藏其余版本）。"""
+        clean = [str(v).strip() for v in variants if str(v).strip()]
+        if not clean or active not in clean:
+            raise ValueError('无效的候选版本列表或目标版本名称。')
+        commands = [('layer.setProps', {'layer': name, 'visible': name == active}) for name in clean]
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=document_path,
+            snapshot_label=f'切换候选版本：{active}',
+        )
+        return {'mode': exec_res['mode'], 'active_variant': active, 'variants': clean}
 
     def needs_confirmation(self, name: str, args: dict[str, Any]) -> tuple[bool, str]:
         spec = self.get(name)
@@ -232,9 +308,8 @@ class DesignToolRegistry:
             input_schema={
                 'type': 'object',
                 'properties': {
-                    'document_path': {'type': 'string', 'description': '设计稿文件路径。'},
+                    'document_path': {'type': 'string', 'description': '设计稿文件路径；实时画布模式可省略。'},
                 },
-                'required': ['document_path'],
                 'additionalProperties': False,
             },
             risk='safe',
@@ -247,9 +322,8 @@ class DesignToolRegistry:
             input_schema={
                 'type': 'object',
                 'properties': {
-                    'document_path': {'type': 'string', 'description': '设计稿文件路径。'},
+                    'document_path': {'type': 'string', 'description': '设计稿文件路径；实时画布模式可省略。'},
                 },
-                'required': ['document_path'],
                 'additionalProperties': False,
             },
             risk='safe',
@@ -370,7 +444,7 @@ class DesignToolRegistry:
 
         self._add(ToolSpec(
             name='retouch_region',
-            description='移除杂物/瑕疵：在指定像素矩形或椭圆区域建立选区并执行内容识别填充，强制输出到独立修复图层，不破坏原图。',
+            description='移除杂物/瑕疵：在指定像素矩形或椭圆区域（或直接复用当前画布选区）执行内容识别填充，强制输出到独立修复图层，不破坏原图。',
             input_schema={
                 'type': 'object',
                 'properties': {
@@ -381,13 +455,12 @@ class DesignToolRegistry:
                         'items': {'type': 'integer'},
                         'minItems': 4,
                         'maxItems': 4,
-                        'description': '待修复区域 [x, y, width, height]。',
+                        'description': '待修复区域 [x, y, width, height]；若当前画布已有选区可省略以直接复用选区。',
                     },
                     'ellipse': {'type': 'boolean', 'description': '是否使用椭圆选区（默认 true，边缘更自然）。'},
                     'feather': {'type': 'number', 'description': '选区羽化像素（默认 2）。'},
                     'color_adaptation': {'type': 'string', 'enum': ['none', 'default', 'high', 'veryHigh']},
                 },
-                'required': ['rect'],
                 'additionalProperties': False,
             },
             risk='editable_write',
@@ -430,14 +503,13 @@ class DesignToolRegistry:
             input_schema={
                 'type': 'object',
                 'properties': {
-                    'sources': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1, 'description': '输入设计稿路径列表。'},
+                    'sources': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1, 'description': '输入设计稿路径列表；实时画布模式可省略以直接导出当前画布。'},
                     'output_dir': {'type': 'string', 'description': '输出父目录（每次自动新建带时间戳的交付文件夹）。'},
                     'mode': {'type': 'string', 'enum': ['document', 'layers', 'slices', 'assets']},
                     'scales': {'type': 'string', 'description': '素材倍率（用于 layers/slices/assets），如 "1,2"。'},
                     'prefix': {'type': 'string', 'description': '素材文件名前缀。'},
                     'recipe_path': {'type': 'string', 'description': '自定义尺寸预设 JSON 路径，默认使用 tools/batch_recipe.json。'},
                 },
-                'required': ['sources'],
                 'additionalProperties': False,
             },
             risk='editable_write',
@@ -517,7 +589,7 @@ class DesignToolRegistry:
 
         self._add(ToolSpec(
             name='generative_fill',
-            description='生成式填充与多版本切换（PS-62）：在指定矩形区域生成内容或移除杂物，支持参考图约束与多版本（1~3个可切换独立图层）；选区外像素逐一保持不变。未配置生图 API 时自动退回非破坏内容识别填充。',
+            description='生成式填充与多版本切换（PS-62）：在指定矩形区域（或直接复用当前画布选区）生成内容或移除杂物，支持参考图约束与多版本（1~3个可切换独立图层）；选区外像素逐一保持不变。未配置生图 API 时自动退回非破坏内容识别填充。',
             input_schema={
                 'type': 'object',
                 'properties': {
@@ -528,7 +600,7 @@ class DesignToolRegistry:
                         'items': {'type': 'integer'},
                         'minItems': 4,
                         'maxItems': 4,
-                        'description': '目标填充区域 [x, y, width, height]。',
+                        'description': '目标填充区域 [x, y, width, height]；若当前画布已有选区可省略以直接复用选区。',
                     },
                     'prompt': {'type': 'string', 'description': '填充提示词；留空表示自然移除并补全背景。'},
                     'variants': {'type': 'integer', 'description': '生成候选版本数量（1~3，默认 1），多版本以可切换独立图层保存。'},
@@ -536,7 +608,6 @@ class DesignToolRegistry:
                     'feather': {'type': 'number', 'description': '选区蒙版羽化像素（默认 2）。'},
                     'engine': {'type': 'string', 'enum': ['auto', 'api', 'content_aware'], 'description': 'auto 优先外部生图编辑 API，未配置则用内置内容识别填充。'},
                 },
-                'required': ['rect'],
                 'additionalProperties': False,
             },
             risk='editable_write',
@@ -737,10 +808,15 @@ class DesignToolRegistry:
         return self.backend.search_commands(str(args.get('query', '')), int(args.get('limit', 15)))
 
     def _check_fonts(self, args: dict[str, Any]) -> dict[str, Any]:
-        src = resolve_user_path(args['document_path'], must_exist=True)
-        total, affected, unlocated = font_check.inspect_fonts(self.backend.editor, src)
+        src, is_temp = self.backend.materialize_document_path(args.get('document_path'))
+        try:
+            total, affected, unlocated = font_check.inspect_fonts(self.backend.editor, src)
+        finally:
+            if is_temp:
+                src.unlink(missing_ok=True)
         return {
-            'document': str(src),
+            'document': args.get('document_path') or ('(实时画布)' if is_temp else str(src)),
+            'synced_from_live_canvas': is_temp,
             'total_text_layers': total,
             'missing_count': len(affected),
             'affected_layers': [
@@ -756,11 +832,16 @@ class DesignToolRegistry:
         }
 
     def _check_links(self, args: dict[str, Any]) -> dict[str, Any]:
-        src = resolve_user_path(args['document_path'], must_exist=True)
-        assets = link_handoff.inspect_links(self.backend.editor, src)
+        src, is_temp = self.backend.materialize_document_path(args.get('document_path'))
+        try:
+            assets = link_handoff.inspect_links(self.backend.editor, src)
+        finally:
+            if is_temp:
+                src.unlink(missing_ok=True)
         broken = [item for item in assets if item['issue']]
         return {
-            'document': str(src),
+            'document': args.get('document_path') or ('(实时画布)' if is_temp else str(src)),
+            'synced_from_live_canvas': is_temp,
             'source_count': len(assets),
             'broken_count': len(broken),
             'assets': assets,
@@ -933,16 +1014,31 @@ class DesignToolRegistry:
         }
 
     def _retouch_region(self, args: dict[str, Any]) -> dict[str, Any]:
-        x, y, w, h = [int(v) for v in args['rect']]
-        if w <= 0 or h <= 0:
-            raise ValueError('rect 宽高必须大于 0。')
+        doc_path = args.get('document_path')
+        raw_rect = args.get('rect')
+        use_existing_selection = False
+        rect_list: list[int] | None = None
+        if raw_rect is not None:
+            x, y, w, h = [int(v) for v in raw_rect]
+            if w <= 0 or h <= 0:
+                raise ValueError('rect 宽高必须大于 0。')
+            rect_list = [x, y, w, h]
+        else:
+            sel = self.backend.active_selection_bounds(doc_path)
+            if sel is None:
+                raise ValueError('未提供 rect 且当前画布无选区。请在画布上先框选/套索目标区域，或传入 rect [x, y, width, height]。')
+            use_existing_selection = True
+            rect_list = sel
+
         ellipse = bool(args.get('ellipse', True))
         feather = float(args.get('feather', 2.0))
         color_adapt = str(args.get('color_adaptation', 'default'))
         commands: list[tuple[str, dict[str, Any]]] = [
             ('layer.new.layer', {'name': '内容识别修复层'}),
-            ('select.rect', {'x': x, 'y': y, 'width': w, 'height': h, 'ellipse': ellipse}),
         ]
+        if not use_existing_selection and rect_list is not None:
+            x, y, w, h = rect_list
+            commands.append(('select.rect', {'x': x, 'y': y, 'width': w, 'height': h, 'ellipse': ellipse}))
         if feather > 0:
             commands.append(('select.modify.feather', {'radius': feather}))
         commands.append(('edit.contentAwareFill', {
@@ -955,17 +1051,19 @@ class DesignToolRegistry:
             'output': 'current',
         }))
         commands.append(('select.deselect', {}))
+        label_area = '当前选区' if use_existing_selection else f'({rect_list[0]},{rect_list[1]},{rect_list[2]}x{rect_list[3]})'
         exec_res = self.backend.execute_commands(
             commands,
-            document_path=args.get('document_path'),
+            document_path=doc_path,
             output_path=args.get('output_path'),
-            snapshot_label=f'内容识别修复 ({x},{y},{w}x{h})',
+            snapshot_label=f'内容识别修复 {label_area}',
         )
         return {
             'mode': exec_res['mode'],
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
-            'rect': [x, y, w, h],
+            'rect': rect_list,
+            'used_canvas_selection': use_existing_selection,
             'non_destructive_new_layer': True,
         }
 
@@ -994,19 +1092,44 @@ class DesignToolRegistry:
         }
 
     def _batch_export(self, args: dict[str, Any]) -> dict[str, Any]:
-        sources = batch_export.sources_from([resolve_user_path(p, must_exist=True) for p in args['sources']])
-        recipe = resolve_user_path(args.get('recipe_path') or BATCH_RECIPE_JSON, must_exist=True)
-        variants, formats = batch_export.load_recipe(recipe)
-        out_dir = resolve_user_path(args['output_dir'], must_exist=False) if args.get('output_dir') else (batch_export.state_path() / 'Exports')
-        mode = str(args.get('mode') or 'document')
-        scales = batch_export.asset_scales(args['scales']) if args.get('scales') else (1, 2)
-        prefix = str(args.get('prefix') or '')
-        final = batch_export.deliver(
-            self.backend.editor, sources, variants, formats, out_dir,
-            mode=mode, scales=scales, prefix=prefix,
-        )
-        manifest = json.loads((final / '交付清单.json').read_text(encoding='utf-8'))
-        return {'delivery_dir': str(final), 'manifest': manifest}
+        raw_sources = args.get('sources') or []
+        temp_files: list[Path] = []
+        resolved_inputs: list[Path] = []
+        if not raw_sources:
+            src, is_temp = self.backend.materialize_document_path(None)
+            resolved_inputs.append(src)
+            if is_temp:
+                temp_files.append(src)
+        else:
+            for item in raw_sources:
+                if self.backend._should_use_bridge(str(item)):
+                    src, is_temp = self.backend.materialize_document_path(str(item))
+                    resolved_inputs.append(src)
+                    if is_temp:
+                        temp_files.append(src)
+                else:
+                    resolved_inputs.append(resolve_user_path(item, must_exist=True))
+        try:
+            sources = batch_export.sources_from(resolved_inputs)
+            recipe = resolve_user_path(args.get('recipe_path') or BATCH_RECIPE_JSON, must_exist=True)
+            variants, formats = batch_export.load_recipe(recipe)
+            out_dir = resolve_user_path(args['output_dir'], must_exist=False) if args.get('output_dir') else (batch_export.state_path() / 'Exports')
+            mode = str(args.get('mode') or 'document')
+            scales = batch_export.asset_scales(args['scales']) if args.get('scales') else (1, 2)
+            prefix = str(args.get('prefix') or '')
+            final = batch_export.deliver(
+                self.backend.editor, sources, variants, formats, out_dir,
+                mode=mode, scales=scales, prefix=prefix,
+            )
+            manifest = json.loads((final / '交付清单.json').read_text(encoding='utf-8'))
+            return {
+                'delivery_dir': str(final),
+                'synced_from_live_canvas': bool(temp_files),
+                'manifest': manifest,
+            }
+        finally:
+            for tf in temp_files:
+                tf.unlink(missing_ok=True)
 
     def _template_batch(self, args: dict[str, Any]) -> dict[str, Any]:
         template = resolve_user_path(args['template_path'], must_exist=True)
@@ -1054,7 +1177,7 @@ class DesignToolRegistry:
         layer_name = str(args.get('layer_name') or 'AI生成素材')
         scale = float(args.get('scale', 100.0))
         img_bytes = self.model_client.generate_image(prompt, size=size)
-        gen_dir = agent_home() / 'generated'
+        gen_dir = self.backend.bridge_workspace_dir() or (agent_home() / 'generated')
         gen_dir.mkdir(parents=True, exist_ok=True)
         asset_path = gen_dir / f'{batch_export.component(layer_name)}-{abs(hash(prompt)) % 100000:05d}.png'
         asset_path.write_bytes(img_bytes)
@@ -1077,22 +1200,33 @@ class DesignToolRegistry:
         }
 
     def _generative_fill(self, args: dict[str, Any]) -> dict[str, Any]:
-        x, y, w, h = [int(v) for v in args['rect']]
-        if w <= 0 or h <= 0:
-            raise ValueError('rect 宽高必须大于 0。')
+        doc_path = args.get('document_path')
+        raw_rect = args.get('rect')
+        use_existing_selection = False
+        if raw_rect is not None:
+            x, y, w, h = [int(v) for v in raw_rect]
+            if w <= 0 or h <= 0:
+                raise ValueError('rect 宽高必须大于 0。')
+        else:
+            sel = self.backend.active_selection_bounds(doc_path)
+            if sel is None:
+                raise ValueError('未提供 rect 且当前画布无选区。请在画布上先框选/套索区域，或传入 rect [x, y, width, height]。')
+            x, y, w, h = sel
+            use_existing_selection = True
+
         prompt = str(args.get('prompt') or '').strip()
         variants = max(1, min(3, int(args.get('variants') or 1)))
         feather = float(args.get('feather', 2.0))
         engine = str(args.get('engine') or 'auto')
-        doc_path = args.get('document_path')
         use_api = (engine == 'api') or (engine == 'auto' and self.config.image_gen.is_configured())
 
         if not use_api:
             # 非破坏退回：先新建独立空白像素层，再跨可见层取样填充（兼容当前选中文字/调整/智能对象层）
             commands: list[tuple[str, dict[str, Any]]] = [
                 ('layer.new.layer', {'name': '生成式填充 · 内容识别层'}),
-                ('select.rect', {'x': x, 'y': y, 'width': w, 'height': h, 'ellipse': False}),
             ]
+            if not use_existing_selection:
+                commands.append(('select.rect', {'x': x, 'y': y, 'width': w, 'height': h, 'ellipse': False}))
             if feather > 0:
                 commands.append(('select.modify.feather', {'radius': feather}))
             commands.append(('edit.contentAwareFill', {
@@ -1117,6 +1251,7 @@ class DesignToolRegistry:
                 'output': exec_res.get('output'),
                 'snapshot_id': exec_res.get('snapshot_id'),
                 'rect': [x, y, w, h],
+                'used_canvas_selection': use_existing_selection,
                 'variants_created': ['生成式填充 · 内容识别层'],
                 'non_destructive': True,
             }
@@ -1139,7 +1274,7 @@ class DesignToolRegistry:
             n=variants,
             reference_png=ref_png,
         )
-        gen_dir = agent_home() / 'generated'
+        gen_dir = self.backend.bridge_workspace_dir() or (agent_home() / 'generated')
         gen_dir.mkdir(parents=True, exist_ok=True)
         run_tag = secrets.token_hex(4)
         created_layers: list[str] = []
