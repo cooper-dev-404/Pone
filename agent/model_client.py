@@ -426,18 +426,27 @@ class OpenAICompatClient:
         return variants[0]
 
     def generate_images(self, prompt: str, size: str = '1024x1024', n: int = 1) -> list[bytes]:
-        """调用 OpenAI 兼容开源生图 API 返回多版本候选图字节列表。"""
+        """调用 OpenAI / 硅基流动兼容开源生图 API 返回多版本候选图字节列表。"""
         ep = self.config.image_gen
         if not ep.is_configured():
             raise ModelAPIError('尚未配置生图模型 API Key（例如硅基流动 FLUX.1-schnell）。')
         url = f'{ep.base_url}/images/generations'
-        payload = {
-            'model': ep.model,
-            'prompt': prompt,
-            'size': size,
-            'n': max(1, min(4, int(n))),
-            'response_format': 'b64_json',
-        }
+        count = max(1, min(4, int(n)))
+        if 'siliconflow' in ep.base_url.lower():
+            payload: dict[str, Any] = {
+                'model': ep.model,
+                'prompt': prompt,
+                'image_size': size,
+                'batch_size': count,
+            }
+        else:
+            payload = {
+                'model': ep.model,
+                'prompt': prompt,
+                'size': size,
+                'n': count,
+                'response_format': 'b64_json',
+            }
         ssl_ctx = self._ssl_context()
         raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False, ssl_context=ssl_ctx)
         return _decode_image_items(raw, ep.timeout_sec, ssl_context=ssl_ctx)
@@ -497,13 +506,16 @@ def _decode_image_items(
     timeout_sec: int,
     ssl_context: ssl.SSLContext | None = None,
 ) -> list[bytes]:
-    items = raw.get('data') or []
+    items = raw.get('data') or raw.get('images') or []
     if not items:
         raise ModelAPIError('生图接口未返回图像数据。')
     out: list[bytes] = []
     for item in items:
-        if item.get('b64_json'):
-            out.append(base64.b64decode(item['b64_json']))
+        if not isinstance(item, dict):
+            continue
+        b64_val = item.get('b64_json') or item.get('b64')
+        if b64_val:
+            out.append(base64.b64decode(b64_val))
         elif item.get('url'):
             with urllib.request.urlopen(item['url'], timeout=timeout_sec, context=ssl_context) as resp:
                 out.append(resp.read())

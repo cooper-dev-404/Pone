@@ -1316,6 +1316,144 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
             mock_srv.shutdown()
             mock_srv.server_close()
 
+    def test_generative_fill_guard_generations_fallback_and_desktop_rollback(self) -> None:
+        """回归验证：1) 未配生图 Key 拒绝用内容识别画新主体；2) /v1/images/edits 404 自动回退 /v1/images/generations；3) 桌面 Bridge 中途失败自动快照回滚。"""
+        import base64 as _b64
+        from agent.tools_registry import _is_removal_prompt
+
+        # 1. 提示词意图识别
+        self.assertFalse(_is_removal_prompt('一棵装饰好的圣诞树'))
+        self.assertFalse(_is_removal_prompt('将主体换成圣诞树'))
+        self.assertFalse(_is_removal_prompt('移除相机并换成圣诞树'))
+        self.assertTrue(_is_removal_prompt('移除画面中的杂物'))
+        self.assertTrue(_is_removal_prompt('remove watermark'))
+        self.assertTrue(_is_removal_prompt(''))
+
+        # 2. 未配 image_gen 时请求生成新物体，必须报错且画布图层数不变（不落空层/不涂抹背景）
+        guard_doc = self.tmp / 'guard_xmas.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', guard_doc)
+        before_layers = [l['name'] for l in self.backend.inspect(str(guard_doc))['layers']]
+        with self.assertRaises(ValueError) as ctx:
+            self.runtime.registry.call('generative_fill', {
+                'document_path': str(guard_doc),
+                'rect': [260, 120, 440, 460],
+                'prompt': '一棵装饰好的圣诞树',
+                'engine': 'auto',
+            })
+        self.assertIn('image_gen', str(ctx.exception))
+        after_layers = [l['name'] for l in self.backend.inspect(str(guard_doc))['layers']]
+        self.assertEqual(after_layers, before_layers)
+
+        # 纯去杂物提示词仍可走内容识别填充
+        rem_doc = self.tmp / 'guard_remove.pcraft'
+        shutil.copy2(PRACTICE / '内容识别填充练习.pcraft', rem_doc)
+        res_rem = self.runtime.registry.call('generative_fill', {
+            'document_path': str(rem_doc),
+            'rect': [695, 305, 80, 56],
+            'prompt': '移除画面中的小杂物',
+            'engine': 'auto',
+        })
+        self.assertEqual(res_rem['engine_used'], 'content_aware')
+
+        # 3. 开源生图供应商（如硅基流动 FLUX.1-schnell）无 /v1/images/edits 时自动回退 /v1/images/generations
+        sample_png_b64 = _b64.b64encode((PRACTICE / '精修素材.png').read_bytes()).decode('ascii')
+        seen_paths: list[str] = []
+
+        class GenOnlyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get('Content-Length') or 0)
+                _ = self.rfile.read(length)
+                seen_paths.append(self.path)
+                if self.path.endswith('/images/edits'):
+                    body = b'{"error": "endpoint not found"}'
+                    self.send_response(HTTPStatus.NOT_FOUND)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                payload = json.dumps({'images': [{'b64_json': sample_png_b64}]}).encode('utf-8')
+                self.send_response(HTTPStatus.OK)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), GenOnlyHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            gen_cfg = AgentConfig(
+                image_gen=ModelEndpoint(
+                    base_url=f'http://127.0.0.1:{srv.server_address[1]}/v1',
+                    api_key='sk-siliconflow-test',
+                    model='black-forest-labs/FLUX.1-schnell',
+                ),
+            )
+            gen_rt = AgentRuntime(gen_cfg, backend=self.backend)
+            gen_doc = self.tmp / 'genfill_fallback_gen.pcraft'
+            shutil.copy2(PRACTICE / '内容识别填充练习.pcraft', gen_doc)
+            outside_before = self.backend.editor.pixel(gen_doc, 40, 40)
+            res_gen = gen_rt.registry.call('generative_fill', {
+                'document_path': str(gen_doc),
+                'rect': [680, 300, 90, 60],
+                'prompt': 'decorated christmas tree with warm lights',
+                'engine': 'auto',
+            })
+            self.assertEqual(res_gen['engine_used'], 'api')
+            self.assertEqual(res_gen['api_mode'], 'generations')
+            self.assertEqual(seen_paths, ['/v1/images/edits', '/v1/images/generations'])
+            self.assertEqual(self.backend.editor.pixel(gen_doc, 40, 40), outside_before)
+            by_name = {l['name']: l for l in self.backend.inspect(str(gen_doc))['layers']}
+            self.assertIn('生成式填充 · 版本1', by_name)
+            self.assertTrue(by_name['生成式填充 · 版本1']['hasMask'])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 4. 桌面 Bridge 顺序执行中途失败时自动回滚快照，不残留空图层
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        class FailingDesktopBridge:
+            kind = 'desktop'
+            workspace_dir = None
+
+            def ping(self) -> bool:
+                return True
+
+            def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+                params = params or {}
+                if method == 'engine.execute':
+                    cmd = str(params.get('command'))
+                    cparams = dict(params.get('params') or {})
+                    calls.append((cmd, cparams))
+                    if cmd == 'history.newSnapshot':
+                        return {'snapshot': 99}
+                    if cmd == 'edit.contentAwareFill':
+                        raise RuntimeError('nothing to sample from')
+                    return {'ok': True}
+                return {}
+
+        b = EngineBackend()
+        b._bridge = FailingDesktopBridge()  # type: ignore[assignment]
+        b._mode = 'bridge'
+        with self.assertRaises(RuntimeError):
+            b.execute_commands(
+                [
+                    ('layer.new.layer', {'name': '生成式填充 · 内容识别层'}),
+                    ('select.rect', {'x': 0, 'y': 0, 'width': 960, 'height': 720}),
+                    ('edit.contentAwareFill', {'output': 'current'}),
+                ],
+                snapshot_label='测试回滚',
+            )
+        executed_cmd_names = [c for c, _ in calls]
+        self.assertIn('history.newSnapshot', executed_cmd_names)
+        self.assertEqual(executed_cmd_names[-1], 'history.selectSnapshot')
+        self.assertEqual(calls[-1][1], {'snapshot': 99})
+        self.assertEqual(len(b._snapshots), 0)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

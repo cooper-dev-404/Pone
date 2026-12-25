@@ -400,6 +400,8 @@ class AgentOrchestrator:
                 ctx_lines.append(live_outline)
         if not self.config.vision.is_configured():
             ctx_lines.append('视觉模型未配（无需调 canvas_observe）')
+        if not self.config.image_gen.is_configured():
+            ctx_lines.append('生图模型未配（无法凭空生成或替换新主体，遇到生成新物体需求直接引导用户配置开源生图 Key 或提供本地素材图，切勿用内容识别填充冒充生图）')
         if ctx_lines:
             user_content = f'[画布上下文：{"；".join(ctx_lines)}]\n{user_content}'
 

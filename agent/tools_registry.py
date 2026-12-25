@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import secrets
+import struct
 import sys
 import tempfile
 from typing import Any, Callable
@@ -113,6 +114,37 @@ def _compact_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
         else:
             out[k] = v
     return out
+
+
+_SYNTHESIS_KEYWORDS = (
+    '换成', '替换成', '改为', '变成', '生成', '绘制', '画出', '画一', '画个',
+    '添加', '加上', '放入', '放一', '新增', '增加', '合成', '重绘成',
+    'replace with', 'change to', 'turn into', 'generate', 'create ', 'draw ', 'add ', 'insert ', 'put ',
+)
+_REMOVAL_KEYWORDS = (
+    '移除', '去除', '去掉', '删除', '擦除', '消除', '清空', '抹去', '抹掉',
+    '去杂物', '去水印', '去瑕疵', '去路人', '补背景', '修复背景', '内容识别',
+    'remove', 'erase', 'delete', 'clean', 'content aware', 'content-aware', 'blemish', 'watermark',
+)
+
+
+def _is_removal_prompt(prompt: str) -> bool:
+    """判断提示词是否仅请求移除/清除杂物（适合内容识别填充），而非绘制或替换新物体。"""
+    text = prompt.strip().lower()
+    if not text:
+        return True
+    if any(kw in text for kw in _SYNTHESIS_KEYWORDS):
+        return False
+    return any(kw in text for kw in _REMOVAL_KEYWORDS)
+
+
+def _probe_image_size(raw: bytes, default: tuple[int, int] = (1024, 1024)) -> tuple[int, int]:
+    """零依赖探测 PNG 图片宽高，非 PNG 时尝试回退默认尺寸。"""
+    if len(raw) >= 24 and raw[:8] == b'\x89PNG\r\n\x1a\n':
+        w, h = struct.unpack('>II', raw[16:24])
+        if w > 0 and h > 0:
+            return int(w), int(h)
+    return default
 
 
 CORE_RESIDENT_TOOLS = (
@@ -1306,6 +1338,15 @@ class DesignToolRegistry:
         use_api = (engine == 'api') or (engine == 'auto' and self.config.image_gen.is_configured())
 
         if not use_api:
+            # 重要防呆：内容识别填充只能「去杂物/补背景」，绝不能用来「画新主体（如圣诞树）」！
+            if engine != 'content_aware' and prompt and not _is_removal_prompt(prompt):
+                raise ValueError(
+                    f'无法生成新物体「{prompt[:40]}」：当前尚未配置开源生图/重绘模型 API Key（image_gen），'
+                    '内置「内容识别填充」仅支持移除杂物并补全周围背景，不能凭空绘制新主体。'
+                    '请任选一种方式：1) 在「设置/MCP」填写低价开源生图 Key（如硅基流动 FLUX.1-schnell / Qwen-Image）；'
+                    '2) 提供本地素材图路径（PNG/JPG），我可直接替换智能对象或置入融合；'
+                    '3) 若仅需去掉当前主体留出背景，请明确指定 engine="content_aware"。'
+                )
             # 非破坏退回：先新建独立空白像素层，再跨可见层取样填充（兼容当前选中文字/调整/智能对象层）
             commands: list[tuple[str, dict[str, Any]]] = [
                 ('layer.new.layer', {'name': '生成式填充 · 内容识别层'}),
@@ -1341,7 +1382,7 @@ class DesignToolRegistry:
                 'non_destructive': True,
             }
 
-        # 外部低价开源生图编辑 API（/v1/images/edits），多版本独立带蒙版图层写回
+        # 外部低价开源生图编辑 API：优先 /v1/images/edits，若供应商（如硅基流动 FLUX）仅支持 /v1/images/generations 则自动无缝回退并按选区置入蒙版
         info = self.backend.inspect(doc_path)
         doc_w, doc_h = int(info['width']), int(info['height'])
         rendered = self.backend.render_preview_png(document_path=doc_path, max_side=max(doc_w, doc_h))
@@ -1351,14 +1392,24 @@ class DesignToolRegistry:
         if args.get('reference_image_path'):
             ref_png = resolve_user_path(args['reference_image_path'], must_exist=True).read_bytes()
 
-        images = self.model_client.edit_image(
-            canvas_png,
-            mask_png,
-            prompt or 'seamlessly remove object and restore natural background texture',
-            size=f'{rendered["width"]}x{rendered["height"]}',
-            n=variants,
-            reference_png=ref_png,
-        )
+        api_mode = 'edits'
+        try:
+            images = self.model_client.edit_image(
+                canvas_png,
+                mask_png,
+                prompt or 'seamlessly remove object and restore natural background texture',
+                size=f'{rendered["width"]}x{rendered["height"]}',
+                n=variants,
+                reference_png=ref_png,
+            )
+        except Exception as edit_err:
+            err_s = str(edit_err)
+            if prompt and any(code in err_s for code in ('HTTP 400', 'HTTP 404', 'HTTP 405', 'HTTP 501')):
+                api_mode = 'generations'
+                images = self.model_client.generate_images(prompt, size='1024x1024', n=variants)
+            else:
+                raise
+
         gen_dir = self.backend.bridge_workspace_dir() or (agent_home() / 'generated')
         gen_dir.mkdir(parents=True, exist_ok=True)
         run_tag = secrets.token_hex(4)
@@ -1368,10 +1419,18 @@ class DesignToolRegistry:
             layer_name = f'生成式填充 · 版本{idx}'
             asset = gen_dir / f'genfill-{run_tag}-v{idx}.png'
             asset.write_bytes(img_bytes)
+            if api_mode == 'generations':
+                # 纯文生图结果按实际像素尺寸居中缩放覆盖目标 rect
+                gw, gh = _probe_image_size(img_bytes)
+                place_center = [x + w / 2.0, y + h / 2.0]
+                place_scale = max(10.0, min(250.0, round(max(w / gw, h / gh) * 100.0, 1)))
+            else:
+                place_center = [doc_w / 2.0, doc_h / 2.0]
+                place_scale = 100.0
             commands.append(('file.placeEmbedded', {
                 'path': str(asset),
-                'center': [doc_w / 2.0, doc_h / 2.0],
-                'scale': 100.0,
+                'center': place_center,
+                'scale': place_scale,
                 'smartObject': True,
             }))
             commands.append(('select.rect', {'x': x, 'y': y, 'width': w, 'height': h, 'ellipse': False}))
@@ -1391,6 +1450,7 @@ class DesignToolRegistry:
         return {
             'mode': exec_res['mode'],
             'engine_used': 'api',
+            'api_mode': api_mode,
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
             'rect': [x, y, w, h],

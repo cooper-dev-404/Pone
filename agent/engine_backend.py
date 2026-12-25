@@ -612,9 +612,28 @@ class EngineBackend:
             snap = self.create_snapshot(snapshot_label or commands[0][0], document_path) if snapshot_label else None
             if self._bridge.kind == 'desktop':
                 step_results: list[dict[str, Any]] = []
-                for cmd, params in commands:
-                    step_res = self._bridge.call('engine.execute', {'command': cmd, 'params': params})
-                    step_results.append({'ok': True, 'command': cmd, 'result': step_res})
+                executed_count = 0
+                try:
+                    for cmd, params in commands:
+                        step_res = self._bridge.call('engine.execute', {'command': cmd, 'params': params})
+                        step_results.append({'ok': True, 'command': cmd, 'result': step_res})
+                        executed_count += 1
+                except Exception:
+                    # 事务原子回滚：任一步失败立即回退到执行前快照，避免画布残留空图层或遗留选区
+                    if executed_count > 0:
+                        if snap is not None:
+                            snap.history_steps = executed_count
+                            try:
+                                self.undo_snapshot(snap.snapshot_id)
+                            except Exception:
+                                pass
+                        else:
+                            for _ in range(executed_count):
+                                try:
+                                    self._bridge.call('engine.execute', {'command': 'history.undo', 'params': {}})
+                                except Exception:
+                                    break
+                    raise
             else:
                 steps = [{'method': 'engine.execute', 'params': {'command': cmd, 'params': params}} for cmd, params in commands]
                 res = self._bridge.call('batch', {'steps': steps})
