@@ -16,5 +16,5 @@ bash app/editor-ui/build-macos.sh --install
 构建产物 `P一下.app` 已同时内置：
 1. `Contents/MacOS/photocraft`（带原生标题栏「AI 助手」按钮与 `⌘⇧A` 快捷键）；
 2. `Contents/MacOS/photocraft-cli`（同版本本地 CLI 引擎）；
-3. `Contents/MacOS/pyixia-mcp`（供 Claude Desktop / Cursor / Antigravity 等外部智能体直接调用的 stdio MCP 入口，运行中自动连 Bridge 实时画布，未运行时自动走 Headless）；
+3. `Contents/Resources/bin/pyixia-mcp`（供 Claude Desktop / Cursor / Antigravity 等外部智能体直接调用的 stdio MCP 入口，运行中自动连 Bridge 实时画布，未运行时自动走 Headless）；
 4. `Contents/Resources/{agent,tools,app/profile,docs}`（完整零依赖 Python 运行时与预设）。

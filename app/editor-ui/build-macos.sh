@@ -121,14 +121,15 @@ cargo +"$toolchain" build --locked --release --jobs 4 -p photocraft --features h
 mkdir -p -- "$edition"
 staging="$(mktemp -d "$destination_dir/.pyixia-build.XXXXXX")"
 bundle="$staging/P一下.app"
-mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/Licenses"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/bin" "$bundle/Contents/Resources/Licenses"
 install -m755 "$CARGO_TARGET_DIR/release/photocraft" "$bundle/Contents/MacOS/photocraft"
 install -m755 "$CARGO_TARGET_DIR/release/photocraft-cli" "$bundle/Contents/MacOS/photocraft-cli"
-cat > "$bundle/Contents/MacOS/pyixia-mcp" <<'SH'
+cat > "$bundle/Contents/Resources/bin/pyixia-mcp" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-macos_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-res_dir="$(cd -- "$macos_dir/../Resources" && pwd)"
+bin_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+res_dir="$(cd -- "$bin_dir/.." && pwd)"
+macos_dir="$(cd -- "$res_dir/../MacOS" && pwd)"
 export PYTHONPATH="$res_dir${PYTHONPATH:+:$PYTHONPATH}"
 export LAYERLIGHT_CLI="$macos_dir/photocraft-cli"
 py="${PYIXIA_PYTHON:-}"
@@ -139,7 +140,7 @@ if [[ -z "$py" ]]; then
 fi
 exec "${py:-python3}" -m agent mcp "$@"
 SH
-chmod 755 "$bundle/Contents/MacOS/pyixia-mcp"
+chmod 755 "$bundle/Contents/Resources/bin/pyixia-mcp"
 
 repo_root="$(cd -- "$here/../.." && pwd)"
 cp -R "$repo_root/agent" "$bundle/Contents/Resources/agent"
@@ -156,7 +157,8 @@ cp -- "$here/Pyixia.icns" "$bundle/Contents/Resources/Pyixia.icns"
 cp -- "$source_dir"/{LICENSE-MIT,LICENSE-APACHE,NOTICE,ATTRIBUTION.md} "$bundle/Contents/Resources/Licenses/"
 find "$CRAFT_FONTS_DIR" -name 'OFL*.txt' -exec cp -n {} "$bundle/Contents/Resources/Licenses/" \;
 plutil -lint "$bundle/Contents/Info.plist"
-codesign --sign - "$bundle"
+codesign --force --sign - "$bundle/Contents/MacOS/photocraft-cli"
+codesign --force --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"
 
 LAYERLIGHT_HOME="$state" PYIXIA_PREVIEW_APP="$bundle" bash "$here/../P一下.command" --preview-ui --version

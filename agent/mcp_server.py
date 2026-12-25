@@ -257,7 +257,9 @@ class PyixiaMcpServer:
 
 def generate_mcp_client_config(config: AgentConfig, python_bin: str | None = None) -> dict[str, Any]:
     """生成可直接粘贴进 Claude Desktop / Cursor / Antigravity 等宿主的 MCP 配置。"""
-    bundled_shim = REPO_ROOT.parent / 'MacOS' / 'pyixia-mcp'
+    bundled_shim = REPO_ROOT / 'bin' / 'pyixia-mcp'
+    if not bundled_shim.is_file():
+        bundled_shim = REPO_ROOT.parent / 'MacOS' / 'pyixia-mcp'
     if bundled_shim.is_file():
         stdio_entry: dict[str, Any] = {'command': str(bundled_shim)}
     else:

@@ -134,7 +134,7 @@
    - `editable_write`（改副本/新建独立层/非破坏编辑）：执行前自动打快照，允许一键回退；
    - `confirm_required`（覆盖源文件、拼合/栅格化、调用外部计费生图/重绘 API）：在交互模式下暂停并返回 `approval_id`，待用户在 `P一下.app` 面板点击「确认」后继续执行。
 3. **对外 MCP 接入方式**：
-   - **Stdio**：`/Applications/P一下.app/Contents/MacOS/pyixia-mcp` 或 `python3 -m agent mcp`（`bash app/P一下-MCP.command`），自动探测运行中的 `P一下.app` 决定走 Bridge 还是 Headless。
+   - **Stdio**：`/Applications/P一下.app/Contents/Resources/bin/pyixia-mcp` 或 `python3 -m agent mcp`（`bash app/P一下-MCP.command`），自动探测运行中的 `P一下.app` 决定走 Bridge 还是 Headless。
    - **Streamable HTTP**：`python3 -m agent serve` 启动本地守护进程，监听 `http://127.0.0.1:18421/mcp`（需要 `Authorization: Bearer <token>`），同时在同端口提供给 `P一下.app` 内置面板使用的 `/api/*` 对话接口。
 
 ---
