@@ -147,6 +147,30 @@ fn daemon_already_running(port: u16) -> bool {
     TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(120)).is_ok()
 }
 
+fn find_python3() -> PathBuf {
+    if let Ok(override_py) = std::env::var("PYIXIA_PYTHON")
+        && !override_py.trim().is_empty()
+    {
+        return PathBuf::from(override_py);
+    }
+    let mut candidates = vec![
+        PathBuf::from("/opt/homebrew/bin/python3"),
+        PathBuf::from("/usr/local/bin/python3"),
+        PathBuf::from("/opt/anaconda3/bin/python3"),
+        PathBuf::from("/usr/bin/python3"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates.insert(3, home.join("anaconda3").join("bin").join("python3"));
+        candidates.insert(4, home.join("miniconda3").join("bin").join("python3"));
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    PathBuf::from("python3")
+}
+
 /// 若本机助手服务尚未运行且能找到随包 `agent/` 模块，则在后台自动启动。
 pub fn start_bundled_daemon(control_file: Option<PathBuf>) -> AgentLifecycle {
     if std::env::var("PYIXIA_DISABLE_AGENT").ok().as_deref() == Some("1") {
@@ -165,7 +189,7 @@ pub fn start_bundled_daemon(control_file: Option<PathBuf>) -> AgentLifecycle {
         return AgentLifecycle { control_file, daemon: None };
     };
 
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(find_python3());
     cmd.args(["-m", "agent", "serve", "--port", &port.to_string()])
         .current_dir(&agent_root)
         .env("PYTHONPATH", &agent_root)

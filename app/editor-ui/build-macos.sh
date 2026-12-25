@@ -83,6 +83,9 @@ archive() {
     if [[ ! -d "$build/$repo-$pin" ]]; then
         tar -xzf "$file" -C "$build"
     fi
+    if [[ -n "$scratch" ]]; then
+        rm -f -- "$file"
+    fi
 }
 
 archive photocraft "$revision" source 77adae07cb30939347b23a15c64e31a0f336ac065a0b82cade5e16d5ed451938
@@ -106,10 +109,12 @@ export CRAFT_FONTS_REQUIRED=1
 export MACOSX_DEPLOYMENT_TARGET=11.0
 export PHOTOCRAFT_BUILD_SHA="$revision"
 export CARGO_TARGET_DIR="$build/target"
+export CARGO_INCREMENTAL=0
+export CARGO_PROFILE_RELEASE_DEBUG=0
 export CARGO_PROFILE_RELEASE_LTO=false
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
-export CARGO_PROFILE_RELEASE_STRIP=debuginfo
+export CARGO_PROFILE_RELEASE_STRIP=symbols
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
 cargo +"$toolchain" build --locked --release --jobs 4 -p photocraft --features heif -p photocraft-cli
 
@@ -126,7 +131,13 @@ macos_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 res_dir="$(cd -- "$macos_dir/../Resources" && pwd)"
 export PYTHONPATH="$res_dir${PYTHONPATH:+:$PYTHONPATH}"
 export LAYERLIGHT_CLI="$macos_dir/photocraft-cli"
-exec python3 -m agent mcp "$@"
+py="${PYIXIA_PYTHON:-}"
+if [[ -z "$py" ]]; then
+    for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 /opt/anaconda3/bin/python3 "$HOME/anaconda3/bin/python3" "$HOME/miniconda3/bin/python3" /usr/bin/python3; do
+        if [[ -x "$cand" ]]; then py="$cand"; break; fi
+    done
+fi
+exec "${py:-python3}" -m agent mcp "$@"
 SH
 chmod 755 "$bundle/Contents/MacOS/pyixia-mcp"
 

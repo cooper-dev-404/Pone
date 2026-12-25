@@ -122,7 +122,7 @@ impl Default for AgentPanelState {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         let mut state = Self {
-            open: false,
+            open: true,
             show_settings: false,
             daemon_host: "127.0.0.1".into(),
             daemon_port: 18421,
@@ -160,36 +160,16 @@ impl AgentPanelState {
     pub fn reload_local_credentials(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if let Some(path) = agent_config_path()
-                && let Ok(text) = std::fs::read_to_string(path)
-                && let Ok(v) = serde_json::from_str::<Value>(&text)
-            {
-                if let Some(host) = v.get("daemon_host").and_then(Value::as_str)
-                    && matches!(host, "127.0.0.1" | "localhost" | "::1")
-                {
-                    self.daemon_host = host.to_string();
-                }
-                if let Some(port) = v.get("daemon_port").and_then(Value::as_u64)
-                    && let Ok(p) = u16::try_from(port)
-                    && p > 0
-                {
-                    self.daemon_port = p;
-                }
-                if let Some(tok) = v.get("daemon_token").and_then(Value::as_str)
-                    && !tok.is_empty()
-                {
-                    self.daemon_token = tok.to_string();
-                }
+            if let Some((host, port, token)) = read_local_credentials() {
+                self.daemon_host = host;
+                self.daemon_port = port;
+                self.daemon_token = token;
             }
         }
     }
 
     fn ensure_connected(&mut self, ctx: &egui::Context) {
         if self.initialized {
-            return;
-        }
-        self.reload_local_credentials();
-        if self.daemon_token.is_empty() {
             return;
         }
         self.initialized = true;
@@ -199,15 +179,31 @@ impl AgentPanelState {
     fn fetch_remote_state(&self, ctx: egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let host = self.daemon_host.clone();
-            let port = self.daemon_port;
-            let token = self.daemon_token.clone();
+            let fallback_host = self.daemon_host.clone();
+            let fallback_port = self.daemon_port;
+            let fallback_token = self.daemon_token.clone();
             let tx = self.tx.clone();
             std::thread::spawn(move || {
-                if let Ok(st) = http_json(&host, port, "GET", "/api/status", &token, None) {
-                    let mode = st.get("mode").and_then(Value::as_str).unwrap_or("headless").to_string();
-                    let _ = tx.send(AgentUiEvent::StatusLoaded { mode });
+                // 等待随包启动的 Python 助手守护进程完成绑定与 config.json 写入（最多 6 秒）
+                let mut connected: Option<(String, u16, String, Value)> = None;
+                for _ in 0..20 {
+                    let (host, port, token) = read_local_credentials()
+                        .unwrap_or_else(|| (fallback_host.clone(), fallback_port, fallback_token.clone()));
+                    if !token.is_empty()
+                        && let Ok(st) = http_json(&host, port, "GET", "/api/status", &token, None)
+                    {
+                        connected = Some((host, port, token, st));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
                 }
+                let Some((host, port, token, st)) = connected else {
+                    let _ = tx.send(AgentUiEvent::StatusLoaded { mode: "offline".into() });
+                    ctx.request_repaint();
+                    return;
+                };
+                let mode = st.get("mode").and_then(Value::as_str).unwrap_or("headless").to_string();
+                let _ = tx.send(AgentUiEvent::StatusLoaded { mode });
                 if let Ok(cfg) = http_json(&host, port, "GET", "/api/config", &token, None) {
                     let _ = tx.send(AgentUiEvent::ConfigLoaded {
                         preset: cfg.get("provider_preset").and_then(Value::as_str).unwrap_or("deepseek").to_string(),
@@ -294,10 +290,11 @@ impl AgentPanelState {
                 }
                 AgentUiEvent::McpConfigLoaded(snippet) => self.mcp_snippet = snippet,
                 AgentUiEvent::StatusLoaded { mode } => {
-                    self.engine_mode = if mode == "bridge" {
-                        "Bridge 实时画布".into()
-                    } else {
-                        "Headless 引擎".into()
+                    self.reload_local_credentials();
+                    self.engine_mode = match mode.as_str() {
+                        "bridge" => "Bridge 实时画布".into(),
+                        "offline" => "守护进程未连接（点设置/MCP刷新）".into(),
+                        _ => "Headless 引擎".into(),
                     };
                 }
             }
@@ -801,6 +798,30 @@ fn agent_config_path() -> Option<PathBuf> {
     } else {
         Some(home.join(".local").join("share").join("layerlight-workbench").join("Agent").join("config.json"))
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_local_credentials() -> Option<(String, u16, String)> {
+    let path = agent_config_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let v = serde_json::from_str::<Value>(&text).ok()?;
+    let host = v
+        .get("daemon_host")
+        .and_then(Value::as_str)
+        .filter(|h| matches!(*h, "127.0.0.1" | "localhost" | "::1"))
+        .unwrap_or("127.0.0.1")
+        .to_string();
+    let port = v
+        .get("daemon_port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(18421);
+    let token = v.get("daemon_token").and_then(Value::as_str)?.to_string();
+    if token.is_empty() {
+        return None;
+    }
+    Some((host, port, token))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
