@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""P一下 智能体与统一 MCP 服务真实引擎集成测试。"""
+from __future__ import annotations
+
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+REPO = Path(__file__).resolve().parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from agent.bridge import BridgeClient, BridgeError  # noqa: E402
+from agent.config import AgentConfig, ModelEndpoint, find_photocraft_cli  # noqa: E402
+from agent.daemon import AgentRuntime, build_http_server  # noqa: E402
+from agent.engine_backend import EngineBackend  # noqa: E402
+
+
+PRACTICE = REPO / 'examples' / 'practice'
+TEMPLATES = REPO / 'examples' / 'templates'
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return int(s.getsockname()[1])
+
+
+def wait_tcp(port: int, timeout: float = 8.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=0.3):
+                return
+        except OSError:
+            time.sleep(0.1)
+    raise TimeoutError(f'Port {port} did not become ready within {timeout}s')
+
+
+class MockOpenAIServer:
+    """模拟 DeepSeek（含 Prefix Cache 统计与多步工具调用）与低价开源 VLM 服务。"""
+
+    def __init__(self, target_doc: Path):
+        self.target_doc = target_doc
+        self.turn_count = 0
+        self.vision_calls = 0
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get('Content-Length') or 0)
+                body = json.loads(self.rfile.read(length).decode('utf-8'))
+                model = body.get('model', '')
+                messages = body.get('messages') or []
+
+                # 视觉模型分支
+                if 'VL' in model or 'vl' in model:
+                    outer.vision_calls += 1
+                    reply = {
+                        'id': 'chatcmpl-vlm-1',
+                        'model': model,
+                        'choices': [{
+                            'index': 0,
+                            'finish_reason': 'stop',
+                            'message': {
+                                'role': 'assistant',
+                                'content': json.dumps({
+                                    'summary': '标题位于上方，未遮挡商品主体，构图清晰。',
+                                    'issues': [],
+                                    'boxes': [{'label': '商品主体', 'box_1000': [200, 220, 780, 860]}],
+                                }, ensure_ascii=False),
+                            },
+                        }],
+                        'usage': {'prompt_tokens': 420, 'completion_tokens': 64},
+                    }
+                    self._reply_json(reply)
+                    return
+
+                # DeepSeek 主脑多步工具编排分支
+                outer.turn_count += 1
+                is_stream = bool(body.get('stream'))
+                if outer.turn_count == 1:
+                    tool_calls = [{
+                        'id': 'call_1',
+                        'type': 'function',
+                        'function': {
+                            'name': 'doc_summary',
+                            'arguments': json.dumps({'document_path': str(outer.target_doc)}, ensure_ascii=False),
+                        },
+                    }]
+                    usage = {'prompt_tokens': 1600, 'prompt_cache_hit_tokens': 0, 'completion_tokens': 48}
+                    self._reply_chat(model, '', tool_calls, usage, is_stream)
+                elif outer.turn_count == 2:
+                    tool_calls = [
+                        {
+                            'id': 'call_2',
+                            'type': 'function',
+                            'function': {
+                                'name': 'edit_text_layer',
+                                'arguments': json.dumps({
+                                    'document_path': str(outer.target_doc),
+                                    'layer': '海报标题',
+                                    'text': '双十二上新',
+                                }, ensure_ascii=False),
+                            },
+                        },
+                        {
+                            'id': 'call_3',
+                            'type': 'function',
+                            'function': {
+                                'name': 'canvas_observe',
+                                'arguments': json.dumps({
+                                    'document_path': str(outer.target_doc),
+                                    'question': '确认标题是否遮挡商品主体',
+                                    'locate_boxes': True,
+                                }, ensure_ascii=False),
+                            },
+                        },
+                    ]
+                    usage = {'prompt_tokens': 2100, 'prompt_cache_hit_tokens': 1550, 'completion_tokens': 92}
+                    self._reply_chat(model, '', tool_calls, usage, is_stream)
+                else:
+                    usage = {'prompt_tokens': 2500, 'prompt_cache_hit_tokens': 2050, 'completion_tokens': 85}
+                    self._reply_chat(
+                        model,
+                        '已将海报标题非破坏修改为「双十二上新」，并通过视觉模型复核无遮挡，原稿已自动打快照支持一键撤销。',
+                        [],
+                        usage,
+                        is_stream,
+                    )
+
+            def _reply_json(self, payload: dict) -> None:
+                raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+                self.send_response(HTTPStatus.OK)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _reply_chat(self, model: str, content: str, tool_calls: list, usage: dict, stream: bool) -> None:
+                if not stream:
+                    self._reply_json({
+                        'id': f'chatcmpl-{outer.turn_count}',
+                        'model': model,
+                        'choices': [{
+                            'index': 0,
+                            'finish_reason': 'tool_calls' if tool_calls else 'stop',
+                            'message': {
+                                'role': 'assistant',
+                                'content': content,
+                                **({'tool_calls': tool_calls} if tool_calls else {}),
+                            },
+                        }],
+                        'usage': usage,
+                    })
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                if tool_calls:
+                    for idx, tc in enumerate(tool_calls):
+                        chunk = {
+                            'model': model,
+                            'choices': [{
+                                'index': 0,
+                                'delta': {'tool_calls': [{'index': idx, **tc}]},
+                                'finish_reason': None,
+                            }],
+                        }
+                        self.wfile.write(f'data: {json.dumps(chunk, ensure_ascii=False)}\n\n'.encode('utf-8'))
+                if content:
+                    chunk = {
+                        'model': model,
+                        'choices': [{'index': 0, 'delta': {'content': content}, 'finish_reason': None}],
+                    }
+                    self.wfile.write(f'data: {json.dumps(chunk, ensure_ascii=False)}\n\n'.encode('utf-8'))
+                end_chunk = {
+                    'model': model,
+                    'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls' if tool_calls else 'stop'}],
+                    'usage': usage,
+                }
+                self.wfile.write(f'data: {json.dumps(end_chunk, ensure_ascii=False)}\n\n'.encode('utf-8'))
+                self.wfile.write(b'data: [DONE]\n\n')
+                self.wfile.flush()
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.base_url = f'http://127.0.0.1:{self.server.server_address[1]}/v1'
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self) -> 'MockOpenAIServer':
+        self.thread.start()
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class PyixiaAgentIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cli = find_photocraft_cli()
+        if cls.cli is None:
+            raise unittest.SkipTest('未找到 PhotoCraft 0.23.1 CLI，跳过真实引擎集成测试。')
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix='pyixia-test-'))
+        self.cfg = AgentConfig(daemon_token=secrets.token_hex(32))
+        self.backend = EngineBackend(cli_binary=self.cli, snapshot_dir=self.tmp / 'snapshots')
+        self.runtime = AgentRuntime(self.cfg, backend=self.backend)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_headless_tools_edit_verify_and_undo(self) -> None:
+        work_psd = self.tmp / '产品合成.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', work_psd)
+        original_bytes = work_psd.read_bytes()
+
+        # 1. 文档精简摘要与预览渲染
+        summary = self.runtime.registry.call('doc_summary', {'document_path': str(work_psd)})
+        self.assertEqual(summary['width'], 960)
+        self.assertEqual(summary['height'], 720)
+        layer_names = [layer['name'] for layer in summary['layers']]
+        self.assertIn('海报标题', layer_names)
+        self.assertIn('主体曲线', layer_names)
+
+        preview = self.runtime.registry.call('render_preview', {'document_path': str(work_psd), 'max_side': 480})
+        self.assertEqual(preview['width'], 480)
+        self.assertEqual(preview['height'], 360)
+        self.assertGreater(preview['bytes'], 1000)
+
+        # 2. 命令搜索（融合中文验收表 + 1,009 引擎命令）
+        found = self.runtime.registry.call('command_search', {'query': '内容识别', 'limit': 10})
+        self.assertTrue(found['chinese_capabilities'])
+        found_cmd = self.runtime.registry.call('command_search', {'query': 'type.edit', 'limit': 10})
+        self.assertTrue(any(c['id'] == 'type.edit' for c in found_cmd['engine_commands']))
+
+        # 3. 非破坏文字修改 + 自动核验 + 快照回退
+        edited = self.runtime.registry.call('edit_text_layer', {
+            'document_path': str(work_psd),
+            'layer': '海报标题',
+            'text': '周末上新',
+        })
+        self.assertEqual(edited['text'], '周末上新')
+        self.assertIsNotNone(edited['snapshot_id'])
+        after_edit = self.runtime.registry.call('doc_summary', {'document_path': str(work_psd)})
+        title_layer = next(l for l in after_edit['layers'] if l['name'] == '海报标题')
+        self.assertEqual(title_layer['text']['content'], '周末上新')
+
+        # 4. 调色（修改剪贴曲线）
+        adj = self.runtime.registry.call('adjust_layer_color', {
+            'document_path': str(work_psd),
+            'layer': '主体曲线',
+            'params': {'points': [[0, 0], [128, 160], [255, 255]]},
+        })
+        self.assertEqual(adj['steps_executed'], 1)
+
+        # 5. 回退到第一次修改前的快照，原文件逐字节恢复
+        undone = self.runtime.registry.call('snapshot_undo', {
+            'action': 'undo',
+            'snapshot_id': edited['snapshot_id'],
+        })
+        self.assertTrue(undone['restored'])
+        self.assertEqual(work_psd.read_bytes(), original_bytes)
+
+    def test_retouch_batch_export_and_template_batch(self) -> None:
+        # 1. 内容识别填充到独立修复层
+        retouch_doc = self.tmp / 'fill.pcraft'
+        shutil.copy2(PRACTICE / '内容识别填充练习.pcraft', retouch_doc)
+        before_layers = len(self.runtime.registry.call('doc_summary', {'document_path': str(retouch_doc)})['layers'])
+        retouch_res = self.runtime.registry.call('retouch_region', {
+            'document_path': str(retouch_doc),
+            'rect': [620, 260, 80, 80],
+            'ellipse': True,
+            'feather': 2,
+        })
+        self.assertTrue(retouch_res['non_destructive_new_layer'])
+        after_layers = len(self.runtime.registry.call('doc_summary', {'document_path': str(retouch_doc)})['layers'])
+        self.assertEqual(after_layers, before_layers + 1)
+
+        # 2. 批量画板出图 + sRGB 与尺寸校验
+        export_res = self.runtime.registry.call('batch_export', {
+            'sources': [str(PRACTICE / '横竖版交付.pcraft')],
+            'output_dir': str(self.tmp / 'exports'),
+        })
+        self.assertTrue(Path(export_res['delivery_dir']).is_dir())
+        self.assertEqual(export_res['manifest']['color_space'], 'sRGB')
+        self.assertGreaterEqual(len(export_res['manifest']['documents'][0]['outputs']), 2)
+
+        # 3. 模板槽位识别 + 内联数据批量套版
+        tpl = TEMPLATES / '商品上新模板.pcraft'
+        tpl_summary = self.runtime.registry.call('doc_summary', {'document_path': str(tpl)})
+        self.assertIn('{{title}}', tpl_summary.get('template_slots', []))
+        tpl_res = self.runtime.registry.call('template_batch', {
+            'template_path': str(tpl),
+            'rows': [{
+                'name': '智能体测试款',
+                'title': 'AI 套版',
+                'detail': '自动交付 · 保留可编辑源稿',
+                'product': str((TEMPLATES / '琥珀款.png').resolve()),
+            }],
+            'output_dir': str(self.tmp / 'tpl-out'),
+        })
+        self.assertTrue(Path(tpl_res['delivery_dir']).is_dir())
+        self.assertEqual(len(tpl_res['manifest']['variants']), 1)
+
+        # 4. 字体与链接只读诊断
+        font_res = self.runtime.registry.call('check_fonts', {'document_path': str(PRACTICE / '产品合成.psd')})
+        self.assertGreaterEqual(font_res['total_text_layers'], 1)
+        link_res = self.runtime.registry.call('check_links', {'document_path': str(PRACTICE / '产品合成.psd')})
+        self.assertEqual(link_res['broken_count'], 0)
+
+    def test_live_tcp_bridge_hmac_handshake_and_editing(self) -> None:
+        port = free_port()
+        token = secrets.token_hex(32)
+        proc = subprocess.Popen(
+            [
+                str(self.cli), 'serve',
+                '--port', str(port),
+                '--control-token', token,
+                '--automation-read-root', str(PRACTICE),
+                '--automation-write-root', str(self.tmp),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            wait_tcp(port)
+            # 错误 token 必须握手失败
+            bad_client = BridgeClient('127.0.0.1', port, secrets.token_hex(32))
+            with self.assertRaises(BridgeError):
+                bad_client.call('methods', {})
+            bad_client.close()
+
+            # 正确 token 完成 HMAC-SHA256 双向挑战握手并驱动实时会话
+            bridge = BridgeClient('127.0.0.1', port, token)
+            try:
+                methods = bridge.call('methods', {})
+                self.assertIn('engine.execute', methods)
+                opened = bridge.call('doc.open', {'path': str(PRACTICE / '产品合成.psd')})
+                self.assertIn('width', opened)
+
+                live_backend = EngineBackend(cli_binary=self.cli, bridge=bridge, bridge_meta={'address': bridge.address})
+                live_runtime = AgentRuntime(self.cfg, backend=live_backend)
+                self.assertEqual(live_backend.status()['mode'], 'bridge')
+
+                live_summary = live_runtime.registry.call('doc_summary', {})
+                self.assertEqual(live_summary['width'], 960)
+                live_preview = live_runtime.registry.call('render_preview', {'max_side': 320})
+                self.assertEqual(live_preview['mode'], 'bridge')
+                self.assertGreater(live_preview['bytes'], 500)
+
+                live_runtime.registry.call('edit_text_layer', {'layer': '海报标题', 'text': '实时画布修改'})
+                updated = live_runtime.registry.call('doc_summary', {})
+                title = next(l for l in updated['layers'] if l['name'] == '海报标题')
+                self.assertEqual(title['text']['content'], '实时画布修改')
+
+                # 撤销实时画布修改
+                live_runtime.registry.call('snapshot_undo', {'action': 'undo'})
+                reverted = live_runtime.registry.call('doc_summary', {})
+                title_after = next(l for l in reverted['layers'] if l['name'] == '海报标题')
+                self.assertNotEqual(title_after['text']['content'], '实时画布修改')
+            finally:
+                bridge.close()
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+    def test_mcp_stdio_and_streamable_http_and_agent_orchestrator(self) -> None:
+        # 1. 真实子进程测试标准 MCP stdio 协议
+        env = dict(os.environ, LAYERLIGHT_CLI=str(self.cli), PYIXIA_AGENT_CONFIG=str(self.tmp / 'cfg.json'))
+        mcp_proc = subprocess.Popen(
+            [sys.executable, '-m', 'agent', 'mcp'],
+            cwd=str(REPO),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert mcp_proc.stdin and mcp_proc.stdout
+            requests = [
+                {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26'}},
+                {'jsonrpc': '2.0', 'method': 'notifications/initialized', 'params': {}},
+                {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {}},
+                {
+                    'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
+                    'params': {'name': 'render_preview', 'arguments': {'document_path': str(PRACTICE / '产品合成.psd'), 'max_side': 256}},
+                },
+                {'jsonrpc': '2.0', 'id': 4, 'method': 'resources/read', 'params': {'uri': 'pyixia://presets/actions'}},
+                {'jsonrpc': '2.0', 'id': 5, 'method': 'prompts/list', 'params': {}},
+            ]
+            for req in requests:
+                mcp_proc.stdin.write(json.dumps(req, ensure_ascii=False) + '\n')
+            mcp_proc.stdin.flush()
+            mcp_proc.stdin.close()
+
+            replies = [json.loads(line) for line in mcp_proc.stdout.read().splitlines() if line.strip()]
+            by_id = {r['id']: r for r in replies}
+            self.assertEqual(by_id[1]['result']['serverInfo']['name'], 'pyixia-design-agent')
+            self.assertEqual(len(by_id[2]['result']['tools']), 20)
+            preview_blocks = by_id[3]['result']['content']
+            self.assertEqual(preview_blocks[0]['type'], 'image')
+            self.assertEqual(preview_blocks[0]['mimeType'], 'image/png')
+            self.assertIn('当前选区 · 填充到新层', by_id[4]['result']['contents'][0]['text'])
+            self.assertGreaterEqual(len(by_id[5]['result']['prompts']), 3)
+        finally:
+            if mcp_proc.stdout:
+                mcp_proc.stdout.close()
+            if mcp_proc.stderr:
+                mcp_proc.stderr.close()
+            mcp_proc.wait(timeout=5)
+
+        # 2. Streamable HTTP MCP + Agent SSE 对话（配对本地 Mock DeepSeek + Qwen-VL）
+        work_psd = self.tmp / 'agent_work.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', work_psd)
+
+        with MockOpenAIServer(work_psd) as mock_llm:
+            cfg = AgentConfig(
+                provider_preset='deepseek',
+                planner=ModelEndpoint(base_url=mock_llm.base_url, api_key='sk-test', model='deepseek-chat'),
+                vision=ModelEndpoint(base_url=mock_llm.base_url, api_key='sk-test', model='Qwen/Qwen2.5-VL-72B-Instruct'),
+                daemon_token=secrets.token_hex(32),
+            )
+            runtime = AgentRuntime(cfg, backend=self.backend)
+            http_server = build_http_server(runtime, host='127.0.0.1', port=0)
+            http_port = http_server.server_address[1]
+            t = threading.Thread(target=http_server.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f'http://127.0.0.1:{http_port}'
+                # 未带 token 访问 /mcp 必须 401
+                req_unauth = urllib.request.Request(
+                    f'{base}/mcp',
+                    data=b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}',
+                    headers={'Content-Type': 'application/json'},
+                    method='POST',
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_unauth)
+                self.assertEqual(ctx.exception.code, 401)
+
+                auth_headers = {
+                    'Content-Type': 'application/json',
+                    'Authorization': f'Bearer {cfg.daemon_token}',
+                }
+                # 带 token 调 HTTP /mcp
+                req_mcp = urllib.request.Request(
+                    f'{base}/mcp',
+                    data=json.dumps({'jsonrpc': '2.0', 'id': 9, 'method': 'tools/list', 'params': {}}).encode('utf-8'),
+                    headers=auth_headers,
+                    method='POST',
+                )
+                with urllib.request.urlopen(req_mcp) as resp:
+                    mcp_data = json.loads(resp.read().decode('utf-8'))
+                self.assertEqual(len(mcp_data['result']['tools']), 20)
+
+                # 通过 /api/chat SSE 跑通多步 DeepSeek + Qwen-VL 真实修图闭环
+                req_chat = urllib.request.Request(
+                    f'{base}/api/chat',
+                    data=json.dumps({
+                        'message': '把海报标题改成双十二上新并帮我看一下有没有遮挡主体',
+                        'context': {'document_path': str(work_psd)},
+                    }, ensure_ascii=False).encode('utf-8'),
+                    headers=auth_headers,
+                    method='POST',
+                )
+                events = []
+                with urllib.request.urlopen(req_chat, timeout=30) as resp:
+                    raw_sse = resp.read().decode('utf-8')
+                for block in raw_sse.strip().split('\n\n'):
+                    lines = block.splitlines()
+                    ev = next((l[6:].strip() for l in lines if l.startswith('event:')), '')
+                    data_str = next((l[5:].strip() for l in lines if l.startswith('data:')), '')
+                    if ev and data_str:
+                        events.append((ev, json.loads(data_str)))
+
+                event_names = [e[0] for e in events]
+                self.assertIn('tool_call', event_names)
+                self.assertIn('tool_result', event_names)
+                self.assertIn('done', event_names)
+                done_payload = next(d for e, d in events if e == 'done')
+                self.assertIn('双十二上新', done_payload['reply'])
+                self.assertGreater(done_payload['usage']['cache_hit_tokens'], 0)
+                self.assertEqual(mock_llm.vision_calls, 1)
+
+                # 核验磁盘上的真实 PSD 确实已经被非破坏修改为「双十二上新」
+                final_summary = self.backend.inspect(str(work_psd))
+                title_layer = next(l for l in final_summary['layers'] if l['name'] == '海报标题')
+                self.assertEqual(title_layer['text']['content'], '双十二上新')
+            finally:
+                http_server.shutdown()
+                http_server.server_close()
+
+    def test_destructive_approval_gate(self) -> None:
+        needs, reason = self.runtime.registry.needs_confirmation('place_generated_layer', {'prompt': 'studio light'})
+        self.assertTrue(needs)
+        self.assertIn('确认', reason)
+        needs_flat, _ = self.runtime.registry.needs_confirmation(
+            'command_batch',
+            {'commands': [{'id': 'layer.flattenImage', 'params': {}}]},
+        )
+        self.assertTrue(needs_flat)
+        needs_safe, _ = self.runtime.registry.needs_confirmation('doc_summary', {})
+        self.assertFalse(needs_safe)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

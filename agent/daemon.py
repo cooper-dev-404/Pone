@@ -1,0 +1,418 @@
+"""P一下 本地守护进程：同时服务内嵌 AI 助手面板（/api/*）、外部 MCP（/mcp）与可视化控制台（/）。"""
+from __future__ import annotations
+
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import queue
+import threading
+from typing import Any
+from urllib.parse import urlparse
+
+from .config import AgentConfig, PROVIDER_PRESETS, apply_preset, save_config
+from .engine_backend import EngineBackend
+from .mcp_server import PyixiaMcpServer, generate_mcp_client_config
+from .model_client import OpenAICompatClient
+from .orchestrator import AgentOrchestrator
+from .tools_registry import DesignToolRegistry
+
+
+CONSOLE_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>P一下 · AI 设计助手与 MCP 控制台</title>
+<style>
+:root { --bg:#16191d; --panel:#1f242b; --line:#303843; --text:#e8edf2; --muted:#97a3b3; --accent:#4ea1ff; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 -apple-system,BlinkMacSystemFont,'PingFang SC',system-ui,sans-serif; display:grid; grid-template-columns:300px 1fr; height:100vh; }
+aside { background:var(--panel); border-right:1px solid var(--line); padding:16px; overflow:auto; display:flex; flex-direction:column; gap:14px; }
+main { display:flex; flex-direction:column; height:100vh; overflow:hidden; }
+h1 { margin:0; font-size:17px; }
+h2 { margin:0 0 8px; font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+.card { border:1px solid var(--line); border-radius:10px; padding:12px; background:#191d23; }
+label { display:block; font-size:12px; color:var(--muted); margin:6px 0 3px; }
+input, select, textarea, button { font:inherit; color:var(--text); background:#111418; border:1px solid var(--line); border-radius:8px; padding:7px 9px; width:100%; }
+button { cursor:pointer; background:#26303d; border-color:#3a4a5e; width:auto; }
+button.primary { background:var(--accent); color:#0b1117; border-color:var(--accent); font-weight:600; }
+button.danger { background:#3a1f22; border-color:var(--err); color:#ffb3ae; }
+.row { display:flex; gap:8px; align-items:center; }
+.badge { display:inline-block; padding:2px 8px; border-radius:99px; font-size:12px; border:1px solid var(--line); }
+.badge.ok { border-color:var(--ok); color:var(--ok); }
+#log { flex:1; overflow:auto; padding:18px; display:flex; flex-direction:column; gap:12px; }
+.msg { max-width:860px; padding:12px 14px; border-radius:12px; border:1px solid var(--line); white-space:pre-wrap; word-break:break-word; }
+.msg.user { align-self:flex-end; background:#1c2d42; border-color:#2d4a6e; }
+.msg.assistant { align-self:flex-start; background:var(--panel); }
+.msg.tool { align-self:flex-start; background:#171c22; font-size:12px; color:var(--muted); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+.composer { border-top:1px solid var(--line); padding:14px 18px; background:var(--panel); display:flex; flex-direction:column; gap:8px; }
+pre { margin:6px 0 0; overflow:auto; font-size:12px; background:#111418; padding:8px; border-radius:8px; }
+</style>
+</head>
+<body>
+<aside>
+  <div class="row" style="justify-content:space-between">
+    <h1>P一下 AI 助手</h1>
+    <span id="modeBadge" class="badge">连接中…</span>
+  </div>
+  <div class="card">
+    <h2>低成本开源模型配置</h2>
+    <label>供应商预设</label>
+    <select id="preset"></select>
+    <label>主脑模型（DeepSeek 等）</label>
+    <input id="plannerModel" placeholder="deepseek-chat">
+    <label>主脑 API Key</label>
+    <input id="plannerKey" type="password" placeholder="留空表示保持当前密钥">
+    <label>视觉模型（Qwen-VL 等，按需看图）</label>
+    <input id="visionModel" placeholder="Qwen/Qwen2.5-VL-72B-Instruct">
+    <label>视觉 API Key（同厂商可留空）</label>
+    <input id="visionKey" type="password" placeholder="留空复用主脑或保持不变">
+    <div class="row" style="margin-top:10px">
+      <button class="primary" onclick="saveCfg()">保存配置</button>
+      <button onclick="undoLast()">撤销上一步</button>
+    </div>
+  </div>
+  <div class="card">
+    <h2>用量与成本估算</h2>
+    <div id="usageBox" style="font-size:12px;color:var(--muted)">尚未发起对话</div>
+  </div>
+  <div class="card">
+    <h2>外部智能体 MCP 接入</h2>
+    <button onclick="copyMcp()">复制 MCP 配置 JSON</button>
+    <pre id="mcpBox" style="max-height:180px"></pre>
+  </div>
+</aside>
+<main>
+  <div id="log"></div>
+  <div class="composer">
+    <div class="row">
+      <input id="docPath" placeholder="可选：稿件路径（未连桌面画布时填写，如 examples/practice/产品合成.psd）">
+    </div>
+    <div class="row">
+      <textarea id="prompt" rows="2" placeholder="输入设计需求，例如：把标题改成「夏日焕新」，主体提亮一点，检查不溢出后导出多尺寸图"></textarea>
+      <button class="primary" style="height:56px;min-width:86px" onclick="send()">发送</button>
+    </div>
+  </div>
+</main>
+<script>
+const TOKEN = __TOKEN_JSON__;
+let sessionId = null;
+const headers = () => ({ 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN });
+function addMsg(cls, text) {
+  const el = document.createElement('div');
+  el.className = 'msg ' + cls;
+  el.textContent = text;
+  document.getElementById('log').appendChild(el);
+  el.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  return el;
+}
+async function refresh() {
+  const [st, cfg, mcp] = await Promise.all([
+    fetch('/api/status', { headers: headers() }).then(r => r.json()),
+    fetch('/api/config', { headers: headers() }).then(r => r.json()),
+    fetch('/api/mcp-config', { headers: headers() }).then(r => r.json()),
+  ]);
+  const b = document.getElementById('modeBadge');
+  b.textContent = st.mode === 'bridge' ? 'Bridge 实时画布' : 'Headless 无头引擎';
+  b.className = 'badge ok';
+  const sel = document.getElementById('preset');
+  sel.innerHTML = Object.entries(cfg.presets).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
+  sel.value = cfg.provider_preset;
+  document.getElementById('plannerModel').value = cfg.planner.model;
+  document.getElementById('visionModel').value = cfg.vision.model;
+  document.getElementById('mcpBox').textContent = JSON.stringify(mcp.stdio_config, null, 2);
+}
+async function saveCfg() {
+  const body = {
+    provider_preset: document.getElementById('preset').value,
+    planner: { model: document.getElementById('plannerModel').value },
+    vision: { model: document.getElementById('visionModel').value },
+  };
+  const pk = document.getElementById('plannerKey').value.trim();
+  const vk = document.getElementById('visionKey').value.trim();
+  if (pk) body.planner.api_key = pk;
+  if (vk) body.vision.api_key = vk;
+  await fetch('/api/config', { method: 'POST', headers: headers(), body: JSON.stringify(body) });
+  addMsg('tool', '模型配置已保存。');
+  refresh();
+}
+async function undoLast() {
+  const res = await fetch('/api/undo', { method: 'POST', headers: headers(), body: '{}' }).then(r => r.json());
+  addMsg('tool', '撤销结果：' + JSON.stringify(res, null, 2));
+}
+async function copyMcp() {
+  await navigator.clipboard.writeText(document.getElementById('mcpBox').textContent);
+  addMsg('tool', '已复制 MCP 配置到剪贴板。');
+}
+async function send() {
+  const input = document.getElementById('prompt');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  addMsg('user', text);
+  const assistantEl = addMsg('assistant', '思考中…');
+  let buffer = '';
+  const resp = await fetch('/api/chat', {
+    method: 'POST',
+    headers: headers(),
+    body: JSON.stringify({
+      session_id: sessionId,
+      message: text,
+      context: { document_path: document.getElementById('docPath').value.trim() || undefined },
+    }),
+  });
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let rem = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    rem += decoder.decode(value, { stream: true });
+    const parts = rem.split('\\n\\n');
+    rem = parts.pop() || '';
+    for (const part of parts) {
+      const lines = part.split('\\n');
+      const ev = (lines.find(l => l.startsWith('event:')) || '').slice(6).trim();
+      const dataStr = (lines.find(l => l.startsWith('data:')) || '').slice(5).trim();
+      if (!dataStr) continue;
+      const data = JSON.parse(dataStr);
+      if (ev === 'session') sessionId = data.session_id;
+      if (ev === 'delta' && data.kind === 'content') { buffer += data.text; assistantEl.textContent = buffer; }
+      if (ev === 'tool_call') addMsg('tool', '▶ 调用工具 ' + data.tool + ' ' + JSON.stringify(data.arguments));
+      if (ev === 'tool_result') addMsg('tool', (data.ok ? '✓ ' : '✗ ') + data.tool + ' ' + JSON.stringify(data.result));
+      if (ev === 'usage') {
+        document.getElementById('usageBox').textContent =
+          `输入 ${data.prompt_tokens}（缓存命中 ${Math.round(data.cache_hit_rate*100)}%）· 输出 ${data.completion_tokens} · 估算 ¥${data.estimated_cost_cny}`;
+      }
+      if (ev === 'approval_required') {
+        const card = addMsg('tool', '⚠ 需要确认：' + data.reason + '\\n');
+        const okBtn = document.createElement('button'); okBtn.className = 'primary'; okBtn.textContent = '确认执行';
+        const noBtn = document.createElement('button'); noBtn.className = 'danger'; noBtn.textContent = '取消';
+        okBtn.onclick = () => fetch('/api/approve', { method:'POST', headers:headers(), body:JSON.stringify({ approval_id:data.approval_id, approved:true }) });
+        noBtn.onclick = () => fetch('/api/approve', { method:'POST', headers:headers(), body:JSON.stringify({ approval_id:data.approval_id, approved:false }) });
+        card.appendChild(okBtn); card.appendChild(noBtn);
+      }
+      if (ev === 'done' && !buffer) assistantEl.textContent = data.reply || '完成';
+      if (ev === 'error') assistantEl.textContent = '出错：' + data.message;
+    }
+  }
+}
+refresh();
+</script>
+</body>
+</html>
+"""
+
+
+class AgentRuntime:
+    """聚合后端、模型客户端、工具箱、编排器与 MCP 服务的统一运行时。"""
+
+    def __init__(self, config: AgentConfig, backend: EngineBackend | None = None):
+        self.config = config
+        self.backend = backend or EngineBackend()
+        self.model_client = OpenAICompatClient(config)
+        self.registry = DesignToolRegistry(self.backend, self.model_client, config)
+        self.orchestrator = AgentOrchestrator(config, self.registry, self.model_client)
+        self.mcp = PyixiaMcpServer(self.registry, config)
+
+    def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        preset = patch.get('provider_preset')
+        if isinstance(preset, str) and preset in PROVIDER_PRESETS and preset != self.config.provider_preset:
+            apply_preset(self.config, preset)
+        for section in ('planner', 'vision', 'image_gen'):
+            sub = patch.get(section)
+            if isinstance(sub, dict):
+                ep = getattr(self.config, section)
+                if 'base_url' in sub and sub['base_url'] is not None:
+                    ep.base_url = str(sub['base_url']).strip().rstrip('/')
+                if 'model' in sub and sub['model'] is not None:
+                    ep.model = str(sub['model']).strip()
+                if 'api_key' in sub and str(sub['api_key']).strip():
+                    ep.api_key = str(sub['api_key']).strip()
+        if 'allow_external_mcp' in patch:
+            self.config.allow_external_mcp = bool(patch['allow_external_mcp'])
+        if 'require_approval_for_destructive' in patch:
+            self.config.require_approval_for_destructive = bool(patch['require_approval_for_destructive'])
+        if 'max_steps_per_turn' in patch:
+            self.config.max_steps_per_turn = max(1, min(32, int(patch['max_steps_per_turn'])))
+        save_config(self.config)
+        return self.config.to_public_dict()
+
+
+def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int | None = None) -> ThreadingHTTPServer:
+    bind_host = host or runtime.config.daemon_host or '127.0.0.1'
+    if bind_host not in ('127.0.0.1', 'localhost', '::1'):
+        raise ValueError(f'出于安全原因，本地助手服务仅允许绑定回环地址，拒绝：{bind_host}')
+    bind_port = runtime.config.daemon_port if port is None else int(port)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _is_authorized(self) -> bool:
+            auth = self.headers.get('Authorization', '')
+            if auth.startswith('Bearer ') and auth[7:].strip() == runtime.config.daemon_token:
+                return True
+            if self.headers.get('X-Pyixia-Token', '').strip() == runtime.config.daemon_token:
+                return True
+            return False
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get('Content-Length') or 0)
+            if length > 4 * 1024 * 1024:
+                raise ValueError('请求体超过 4 MiB 上限。')
+            raw = self.rfile.read(length) if length else b'{}'
+            data = json.loads(raw.decode('utf-8'))
+            if not isinstance(data, dict):
+                raise ValueError('请求体必须是 JSON 对象。')
+            return data
+
+        def _send_json(self, status: int, payload: Any) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            if path == '/health':
+                self._send_json(HTTPStatus.OK, {'ok': True, 'mode': runtime.backend.status()['mode']})
+                return
+            if path == '/':
+                html = CONSOLE_HTML.replace('__TOKEN_JSON__', json.dumps(runtime.config.daemon_token)).encode('utf-8')
+                self.send_response(HTTPStatus.OK)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Content-Length', str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+            if not self._is_authorized():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {'error': 'Unauthorized'})
+                return
+            if path == '/api/status':
+                self._send_json(HTTPStatus.OK, runtime.backend.status())
+                return
+            if path == '/api/config':
+                self._send_json(HTTPStatus.OK, runtime.config.to_public_dict())
+                return
+            if path == '/api/mcp-config':
+                self._send_json(HTTPStatus.OK, generate_mcp_client_config(runtime.config))
+                return
+            if path == '/api/sessions':
+                self._send_json(HTTPStatus.OK, {'sessions': runtime.orchestrator.list_sessions()})
+                return
+            if path == '/api/tools':
+                self._send_json(HTTPStatus.OK, {'tools': runtime.registry.mcp_tools()})
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Not Found'})
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            if not self._is_authorized():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {'error': 'Unauthorized'})
+                return
+            try:
+                body = self._read_json()
+            except Exception as err:
+                self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(err)})
+                return
+
+            if path == '/mcp':
+                if not runtime.config.allow_external_mcp:
+                    self._send_json(HTTPStatus.FORBIDDEN, {'error': '外部 MCP 接入已在 P一下 设置中关闭。'})
+                    return
+                reply = runtime.mcp.handle_message(body)
+                if reply is None:
+                    self.send_response(HTTPStatus.ACCEPTED)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                self._send_json(HTTPStatus.OK, reply)
+                return
+
+            if path == '/api/config':
+                try:
+                    updated = runtime.update_config(body)
+                    self._send_json(HTTPStatus.OK, updated)
+                except Exception as err:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(err)})
+                return
+
+            if path == '/api/approve':
+                try:
+                    res = runtime.orchestrator.resolve_approval(str(body['approval_id']), bool(body['approved']))
+                    self._send_json(HTTPStatus.OK, res)
+                except Exception as err:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(err)})
+                return
+
+            if path == '/api/undo':
+                try:
+                    res = runtime.backend.undo_snapshot(body.get('snapshot_id'))
+                    self._send_json(HTTPStatus.OK, res)
+                except Exception as err:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(err)})
+                return
+
+            if path == '/api/preview':
+                try:
+                    res = runtime.backend.render_preview_png(
+                        document_path=body.get('document_path'),
+                        max_side=int(body.get('max_side') or runtime.config.preview_max_side),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                except Exception as err:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(err)})
+                return
+
+            if path == '/api/chat':
+                self._handle_chat_sse(body)
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Not Found'})
+
+        def _handle_chat_sse(self, body: dict[str, Any]) -> None:
+            message = str(body.get('message') or '').strip()
+            if not message:
+                self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'message 不能为空。'})
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+
+            events: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+
+            def _worker() -> None:
+                try:
+                    runtime.orchestrator.run_turn(
+                        user_message=message,
+                        session_id=body.get('session_id'),
+                        context=body.get('context') if isinstance(body.get('context'), dict) else None,
+                        emit=lambda ev, data: events.put((ev, data)),
+                        auto_approve=bool(body.get('auto_approve', False)),
+                    )
+                except Exception as err:
+                    events.put(('error', {'message': str(err)}))
+                finally:
+                    events.put(None)
+
+            threading.Thread(target=_worker, daemon=True).start()
+            while True:
+                item = events.get()
+                if item is None:
+                    break
+                ev, data = item
+                frame = f'event: {ev}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n'.encode('utf-8')
+                try:
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+                except OSError:
+                    break
+
+    return ThreadingHTTPServer((bind_host, bind_port), Handler)

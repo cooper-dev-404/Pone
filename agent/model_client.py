@@ -1,0 +1,340 @@
+"""零外部依赖的 OpenAI 兼容多模型客户端（DeepSeek 主脑 + 低价开源 VLM + 可选生图）。"""
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass, field
+import json
+import time
+from typing import Any, Callable
+import urllib.error
+import urllib.request
+
+from .config import AgentConfig, ModelEndpoint, estimate_cost_cny
+
+
+class ModelAPIError(RuntimeError):
+    """上游模型 API 调用异常。"""
+
+
+@dataclass
+class UsageStats:
+    prompt_tokens: int = 0
+    cache_hit_tokens: int = 0
+    completion_tokens: int = 0
+    estimated_cost_cny: float = 0.0
+    calls: int = 0
+
+    def add(self, model: str, usage: dict[str, Any] | None) -> None:
+        if not usage:
+            return
+        pt = int(usage.get('prompt_tokens') or 0)
+        ct = int(usage.get('completion_tokens') or 0)
+        # 兼容 DeepSeek (`prompt_cache_hit_tokens`) 与 OpenAI (`prompt_tokens_details.cached_tokens`)
+        cache_hit = int(
+            usage.get('prompt_cache_hit_tokens')
+            or (usage.get('prompt_tokens_details') or {}).get('cached_tokens')
+            or 0
+        )
+        self.prompt_tokens += pt
+        self.cache_hit_tokens += cache_hit
+        self.completion_tokens += ct
+        self.estimated_cost_cny = round(
+            self.estimated_cost_cny + estimate_cost_cny(model, pt, cache_hit, ct), 6
+        )
+        self.calls += 1
+
+    def to_dict(self) -> dict[str, Any]:
+        hit_rate = round(self.cache_hit_tokens / self.prompt_tokens, 3) if self.prompt_tokens else 0.0
+        return {
+            'prompt_tokens': self.prompt_tokens,
+            'cache_hit_tokens': self.cache_hit_tokens,
+            'cache_hit_rate': hit_rate,
+            'completion_tokens': self.completion_tokens,
+            'estimated_cost_cny': self.estimated_cost_cny,
+            'calls': self.calls,
+        }
+
+
+@dataclass
+class ChatTurnResult:
+    content: str = ''
+    reasoning_content: str = ''
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    finish_reason: str = ''
+    usage: dict[str, Any] = field(default_factory=dict)
+    model: str = ''
+
+
+def _http_post_json(
+    url: str,
+    api_key: str,
+    payload: dict[str, Any],
+    timeout: int,
+    stream: bool = False,
+) -> Any:
+    headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'text/event-stream' if stream else 'application/json',
+        'User-Agent': 'Pyixia-Agent/0.1',
+    }
+    if api_key:
+        headers['Authorization'] = f'Bearer {api_key}'
+    data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    req = urllib.request.Request(url, data=data, headers=headers, method='POST')
+
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+            if stream:
+                return resp
+            body = resp.read().decode('utf-8')
+            resp.close()
+            return json.loads(body)
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode('utf-8', errors='replace')
+            last_error = ModelAPIError(f'HTTP {err.code}: {raw[:500]}')
+            if err.code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            raise last_error from err
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            last_error = ModelAPIError(f'模型网络请求失败：{err}')
+            if attempt < 2:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            raise last_error from err
+    raise last_error or ModelAPIError('未知的模型请求失败。')
+
+
+class OpenAICompatClient:
+    """支持 DeepSeek（含 Prefix Cache、Tool Calling、Reasoning）、低价开源 VLM 与生图 API。"""
+
+    def __init__(self, config: AgentConfig):
+        self.config = config
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        endpoint: ModelEndpoint | None = None,
+        temperature: float = 0.2,
+        on_delta: Callable[[str, str], None] | None = None,
+    ) -> ChatTurnResult:
+        ep = endpoint or self.config.planner
+        if not ep.is_configured():
+            raise ModelAPIError(
+                '尚未配置主模型 API Key。请在设置中填写 DeepSeek（或硅基流动/百炼等 OpenAI 兼容）API Key，'
+                '或通过环境变量 DEEPSEEK_API_KEY 传入。'
+            )
+
+        url = f'{ep.base_url}/chat/completions'
+        payload: dict[str, Any] = {
+            'model': ep.model,
+            'messages': messages,
+        }
+        # deepseek-reasoner 对 temperature 有约束，仅在普通模型传 temperature
+        if 'reasoner' not in ep.model.lower() and 'r1' not in ep.model.lower():
+            payload['temperature'] = temperature
+        if tools:
+            payload['tools'] = tools
+            payload['tool_choice'] = 'auto'
+
+        if on_delta is None:
+            raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False)
+            return self._parse_non_stream(raw, ep.model)
+
+        payload['stream'] = True
+        payload['stream_options'] = {'include_usage': True}
+        resp = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=True)
+        try:
+            return self._parse_stream(resp, ep.model, on_delta)
+        finally:
+            resp.close()
+
+    def _parse_non_stream(self, raw: dict[str, Any], model: str) -> ChatTurnResult:
+        choices = raw.get('choices') or []
+        if not choices:
+            raise ModelAPIError(f'模型未返回有效选项：{json.dumps(raw, ensure_ascii=False)[:300]}')
+        choice = choices[0]
+        msg = choice.get('message') or {}
+        return ChatTurnResult(
+            content=str(msg.get('content') or ''),
+            reasoning_content=str(msg.get('reasoning_content') or ''),
+            tool_calls=list(msg.get('tool_calls') or []),
+            finish_reason=str(choice.get('finish_reason') or ''),
+            usage=dict(raw.get('usage') or {}),
+            model=str(raw.get('model') or model),
+        )
+
+    def _parse_stream(
+        self,
+        resp: Any,
+        model: str,
+        on_delta: Callable[[str, str], None],
+    ) -> ChatTurnResult:
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_acc: dict[int, dict[str, Any]] = {}
+        finish_reason = ''
+        usage: dict[str, Any] = {}
+        resolved_model = model
+
+        for raw_line in resp:
+            line = raw_line.decode('utf-8', errors='replace').strip()
+            if not line or not line.startswith('data:'):
+                continue
+            body = line[5:].strip()
+            if body == '[DONE]':
+                break
+            try:
+                chunk = json.loads(body)
+            except json.JSONDecodeError:
+                continue
+            if chunk.get('model'):
+                resolved_model = str(chunk['model'])
+            if chunk.get('usage'):
+                usage = dict(chunk['usage'])
+            choices = chunk.get('choices') or []
+            if not choices:
+                continue
+            choice = choices[0]
+            if choice.get('finish_reason'):
+                finish_reason = str(choice['finish_reason'])
+            delta = choice.get('delta') or {}
+            if delta.get('reasoning_content'):
+                piece = str(delta['reasoning_content'])
+                reasoning_parts.append(piece)
+                on_delta('reasoning', piece)
+            if delta.get('content'):
+                piece = str(delta['content'])
+                content_parts.append(piece)
+                on_delta('content', piece)
+            for tc in delta.get('tool_calls') or []:
+                idx = int(tc.get('index', 0))
+                slot = tool_acc.setdefault(idx, {
+                    'id': '',
+                    'type': 'function',
+                    'function': {'name': '', 'arguments': ''},
+                })
+                if tc.get('id'):
+                    slot['id'] = str(tc['id'])
+                fn = tc.get('function') or {}
+                if fn.get('name'):
+                    slot['function']['name'] += str(fn['name'])
+                if fn.get('arguments'):
+                    slot['function']['arguments'] += str(fn['arguments'])
+
+        tool_calls = [tool_acc[k] for k in sorted(tool_acc)]
+        return ChatTurnResult(
+            content=''.join(content_parts),
+            reasoning_content=''.join(reasoning_parts),
+            tool_calls=tool_calls,
+            finish_reason=finish_reason,
+            usage=usage,
+            model=resolved_model,
+        )
+
+    def vision_inspect(
+        self,
+        png_base64: str,
+        question: str,
+        width: int | None = None,
+        height: int | None = None,
+        locate_boxes: bool = False,
+    ) -> dict[str, Any]:
+        """按需调用低价开源 VLM（如 Qwen-VL / GLM-4V）分析画布或返回像素边界框。"""
+        ep = self.config.vision
+        if not ep.is_configured():
+            raise ModelAPIError(
+                '尚未配置视觉模型（VLM）API Key。请在设置中配置低价开源视觉模型（如硅基流动/百炼的 Qwen2.5-VL）。'
+            )
+        size_hint = f'当前画布预览图尺寸为 {width}×{height} 像素。' if width and height else ''
+        prompt = (
+            f'你是专业平面设计师的视觉审核助手。{size_hint}\n'
+            f'请针对这张设计稿回答：{question}\n'
+        )
+        if locate_boxes:
+            prompt += (
+                '请以严格 JSON 输出：{"summary": "一句话结论", "issues": ["问题列表"], '
+                '"boxes": [{"label": "目标名称", "box_1000": [x1, y1, x2, y2]}]}，'
+                '其中 box_1000 为 0~1000 归一化坐标（左上角到右下角）。'
+            )
+        else:
+            prompt += '请用简洁中文分点给出观察结论（构图、文字遮挡、边缘溢色、色调明暗与具体改进建议）。'
+
+        messages = [{
+            'role': 'user',
+            'content': [
+                {'type': 'text', 'text': prompt},
+                {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{png_base64}'}},
+            ],
+        }]
+        turn = self.chat(messages, tools=None, endpoint=ep, temperature=0.1)
+        result: dict[str, Any] = {
+            'model': turn.model,
+            'analysis': turn.content,
+            'usage': turn.usage,
+        }
+        if locate_boxes:
+            parsed = _try_extract_json(turn.content)
+            if isinstance(parsed, dict):
+                result['structured'] = parsed
+                if width and height and isinstance(parsed.get('boxes'), list):
+                    pixel_boxes = []
+                    for box in parsed['boxes']:
+                        coords = box.get('box_1000')
+                        if isinstance(coords, list) and len(coords) == 4:
+                            x1 = max(0, min(width, round(coords[0] * width / 1000)))
+                            y1 = max(0, min(height, round(coords[1] * height / 1000)))
+                            x2 = max(0, min(width, round(coords[2] * width / 1000)))
+                            y2 = max(0, min(height, round(coords[3] * height / 1000)))
+                            pixel_boxes.append({
+                                'label': box.get('label', ''),
+                                'rect': [x1, y1, max(1, x2 - x1), max(1, y2 - y1)],
+                            })
+                    result['pixel_boxes'] = pixel_boxes
+        return result
+
+    def generate_image(self, prompt: str, size: str = '1024x1024') -> bytes:
+        """调用 OpenAI 兼容开源生图 API（如硅基流动 FLUX / Qwen-Image）返回 PNG/JPEG 字节。"""
+        ep = self.config.image_gen
+        if not ep.is_configured():
+            raise ModelAPIError('尚未配置生图模型 API Key（例如硅基流动 FLUX.1-schnell）。')
+        url = f'{ep.base_url}/images/generations'
+        payload = {
+            'model': ep.model,
+            'prompt': prompt,
+            'size': size,
+            'response_format': 'b64_json',
+        }
+        raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False)
+        items = raw.get('data') or []
+        if not items:
+            raise ModelAPIError('生图接口未返回图像数据。')
+        first = items[0]
+        if first.get('b64_json'):
+            return base64.b64decode(first['b64_json'])
+        if first.get('url'):
+            with urllib.request.urlopen(first['url'], timeout=ep.timeout_sec) as resp:
+                return resp.read()
+        raise ModelAPIError('生图接口返回格式不支持。')
+
+
+def _try_extract_json(text: str) -> Any:
+    text = text.strip()
+    if text.startswith('```'):
+        lines = text.splitlines()
+        if len(lines) >= 3:
+            text = '\n'.join(lines[1:-1]).strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find('{')
+        end = text.rfind('}')
+        if start != -1 and end > start:
+            try:
+                return json.loads(text[start:end + 1])
+            except json.JSONDecodeError:
+                return None
+    return None

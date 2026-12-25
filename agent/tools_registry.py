@@ -1,0 +1,928 @@
+"""P一下 全能设计统一工具箱（内置 Agent 与外部 MCP 共享同一套工具定义与执行逻辑）。"""
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import sys
+import tempfile
+from typing import Any, Callable
+
+from .config import AgentConfig, TOOLS_DIR, agent_home
+from .engine_backend import BATCH_RECIPE_JSON, EngineBackend
+from .model_client import OpenAICompatClient, UsageStats
+
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import batch_export  # noqa: E402
+import font_check  # noqa: E402
+import link_handoff  # noqa: E402
+import template_batch  # noqa: E402
+
+
+# 禁止通过 command_batch 逃生舱直接触发的危险命令前缀
+BLOCKED_COMMANDS = {
+    'app.quit',
+    'file.quit',
+    'file.closeAll',
+    'script.run',
+}
+DESTRUCTIVE_COMMANDS = {
+    'layer.flattenImage',
+    'layer.mergeVisible',
+    'layer.rasterize.type',
+    'layer.rasterize.smartObject',
+    'layer.rasterize.allLayers',
+}
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    risk: str  # 'safe' | 'editable_write' | 'confirm_required'
+    handler: Callable[[dict[str, Any]], dict[str, Any]]
+
+    def to_mcp_tool(self) -> dict[str, Any]:
+        return {
+            'name': self.name,
+            'description': self.description,
+            'inputSchema': self.input_schema,
+        }
+
+    def to_openai_tool(self) -> dict[str, Any]:
+        return {
+            'type': 'function',
+            'function': {
+                'name': self.name,
+                'description': self.description,
+                'parameters': self.input_schema,
+            },
+        }
+
+
+class DesignToolRegistry:
+    """统一管理 P一下 的 20 个核心设计工具，提供 MCP 与 OpenAI Function Calling 双视图。"""
+
+    def __init__(
+        self,
+        backend: EngineBackend,
+        model_client: OpenAICompatClient,
+        config: AgentConfig,
+    ):
+        self.backend = backend
+        self.model_client = model_client
+        self.config = config
+        self._tools: dict[str, ToolSpec] = {}
+        self._register_all()
+
+    def list_specs(self) -> list[ToolSpec]:
+        # 固定字母序排序，保证 DeepSeek Prefix Cache 稳定命中。
+        return [self._tools[k] for k in sorted(self._tools)]
+
+    def get(self, name: str) -> ToolSpec | None:
+        return self._tools.get(name)
+
+    def openai_tools(self) -> list[dict[str, Any]]:
+        return [spec.to_openai_tool() for spec in self.list_specs()]
+
+    def mcp_tools(self) -> list[dict[str, Any]]:
+        return [spec.to_mcp_tool() for spec in self.list_specs()]
+
+    def needs_confirmation(self, name: str, args: dict[str, Any]) -> tuple[bool, str]:
+        spec = self.get(name)
+        if not spec:
+            return False, ''
+        if not self.config.require_approval_for_destructive:
+            return False, ''
+        if spec.risk == 'confirm_required':
+            return True, f'工具 {name} 涉及外部付费生成或高风险写操作，请确认执行。'
+        if name == 'command_batch':
+            cmds = args.get('commands') or []
+            for item in cmds:
+                cid = item.get('id') if isinstance(item, dict) else (item[0] if isinstance(item, list) and item else '')
+                if cid in DESTRUCTIVE_COMMANDS:
+                    return True, f'批处理中包含破坏性不可逆命令 `{cid}`（如拼合或栅格化），请确认执行。'
+        return False, ''
+
+    def call(
+        self,
+        name: str,
+        args: dict[str, Any] | None = None,
+        usage_sink: UsageStats | None = None,
+    ) -> dict[str, Any]:
+        spec = self.get(name)
+        if spec is None:
+            raise KeyError(f'未知工具：{name}')
+        result = spec.handler(args or {})
+        if usage_sink is not None and isinstance(result, dict):
+            vlm_usage = result.get('_vision_usage')
+            if isinstance(vlm_usage, dict):
+                usage_sink.add(str(vlm_usage.get('model') or self.config.vision.model), vlm_usage.get('usage'))
+        return result
+
+    def _add(self, spec: ToolSpec) -> None:
+        self._tools[spec.name] = spec
+
+    # ------------------------------------------------------------------
+    # 工具注册表（20 个核心工具）
+    # ------------------------------------------------------------------
+    def _register_all(self) -> None:
+        self._add(ToolSpec(
+            name='engine_status',
+            description='查看 P一下 引擎当前运行模式（bridge 实时桌面 / headless 无头）、版本、已打开文档、快照数及模型配置状态。',
+            input_schema={'type': 'object', 'properties': {}, 'additionalProperties': False},
+            risk='safe',
+            handler=self._engine_status,
+        ))
+
+        self._add(ToolSpec(
+            name='doc_summary',
+            description='读取设计稿（.pcraft/.psd/.psb/图片）或当前实时画布的精简图层树、画板尺寸、文字内容、蒙版、调整层、模板 {{字段}} 槽位与告警。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件绝对或相对路径；连接实时桌面画布时可省略以读取当前打开文档。'},
+                },
+                'additionalProperties': False,
+            },
+            risk='safe',
+            handler=self._doc_summary,
+        ))
+
+        self._add(ToolSpec(
+            name='render_preview',
+            description='将当前画布或指定设计稿渲染为有界尺寸 PNG 预览图（支持局部裁剪区域），返回尺寸与 base64 PNG。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'max_side': {'type': 'integer', 'description': '最长边像素上限（默认 1024，范围 128~2048）。'},
+                    'region': {
+                        'type': 'array',
+                        'items': {'type': 'integer'},
+                        'minItems': 4,
+                        'maxItems': 4,
+                        'description': '可选局部裁剪矩形 [x, y, width, height]。',
+                    },
+                },
+                'additionalProperties': False,
+            },
+            risk='safe',
+            handler=self._render_preview,
+        ))
+
+        self._add(ToolSpec(
+            name='canvas_observe',
+            description='调用低价开源视觉模型（VLM）查看画布画面，用于审图（检查文字遮挡、构图、边缘溢色、色调）或定位杂物/主体的像素矩形坐标。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'question': {'type': 'string', 'description': '希望视觉模型回答的具体问题，例如“标题是否遮挡商品主体？”或“找出画面中红色纸屑的位置”。'},
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'locate_boxes': {'type': 'boolean', 'description': '为 true 时返回目标对象的像素矩形坐标 [x, y, width, height]。'},
+                    'max_side': {'type': 'integer', 'description': '送审图最长边（默认 1024）。'},
+                },
+                'required': ['question'],
+                'additionalProperties': False,
+            },
+            risk='safe',
+            handler=self._canvas_observe,
+        ))
+
+        self._add(ToolSpec(
+            name='command_search',
+            description='按中英文关键词检索 PhotoCraft 1,009 条底层引擎命令及 P一下 中文能力映射，用于查询冷门滤镜/变形/选区命令的准确 ID 与参数。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'query': {'type': 'string', 'description': '中英文关键词，例如 curves、mask、内容识别、模糊、warp。'},
+                    'limit': {'type': 'integer', 'description': '返回条数上限（默认 15，最大 50）。'},
+                },
+                'required': ['query'],
+                'additionalProperties': False,
+            },
+            risk='safe',
+            handler=self._command_search,
+        ))
+
+        self._add(ToolSpec(
+            name='list_presets',
+            description='列出 P一下 内置的动作预设（内容识别填充、细化边缘去边色等）与批量出图尺寸预设。',
+            input_schema={'type': 'object', 'properties': {}, 'additionalProperties': False},
+            risk='safe',
+            handler=lambda _a: self.backend.list_presets(),
+        ))
+
+        self._add(ToolSpec(
+            name='check_fonts',
+            description='检查 PSD/PSB/.pcraft 源稿中所有可编辑文字图层（含隐藏图层）的缺失字体，只读不改源文件。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '设计稿文件路径。'},
+                },
+                'required': ['document_path'],
+                'additionalProperties': False,
+            },
+            risk='safe',
+            handler=self._check_fonts,
+        ))
+
+        self._add(ToolSpec(
+            name='check_links',
+            description='检查设计稿内所有外部链接智能对象，返回原路径、图层位置与断链读取状态，只读不改源文件。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '设计稿文件路径。'},
+                },
+                'required': ['document_path'],
+                'additionalProperties': False,
+            },
+            risk='safe',
+            handler=self._check_links,
+        ))
+
+        self._add(ToolSpec(
+            name='edit_text_layer',
+            description='非破坏修改可编辑文字图层的内容、字体、字号或颜色，并自动核验文字是否溢出排版框或超出画板边界。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径；省略时在原路径快照后更新。'},
+                    'layer': {'description': '目标文字图层的整数 ID 或精确名称。'},
+                    'text': {'type': 'string', 'description': '新的文字内容。'},
+                    'font': {'type': 'string', 'description': '可选新字体家族名。'},
+                    'size': {'type': 'number', 'description': '可选新字号（pt/px）。'},
+                    'color': {'type': 'string', 'description': '可选新颜色（如 #FFFFFF）。'},
+                },
+                'required': ['layer'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._edit_text_layer,
+        ))
+
+        self._add(ToolSpec(
+            name='adjust_layer_color',
+            description='非破坏调色：修改已有调整层参数，或新建曲线/色阶/色相饱和度/色彩平衡调整层（可剪贴到目标商品图层）。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'layer': {'description': '已有调整层的 ID 或名称；若新建调整层可省略。'},
+                    'create_kind': {
+                        'type': 'string',
+                        'enum': ['curves', 'levels', 'hueSaturation', 'colorBalance', 'exposure', 'brightnessContrast'],
+                        'description': '需要新建调整层时指定类型。',
+                    },
+                    'clip_to_layer': {'description': '可选，新建调整层时选中该目标图层并剪贴到其上方。'},
+                    'params': {'type': 'object', 'description': '调整参数，例如曲线 {"points": [[0,0],[128,155],[255,255]]} 或色相 {"hue": 10, "saturation": 15}。'},
+                },
+                'required': ['params'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._adjust_layer_color,
+        ))
+
+        self._add(ToolSpec(
+            name='replace_smart_object',
+            description='替换智能对象图层的内部图像内容，完整保留原有位置、缩放、旋转变换与蒙版。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'layer': {'description': '智能对象图层的 ID 或名称。'},
+                    'replacement_path': {'type': 'string', 'description': '替换图片文件路径。'},
+                },
+                'required': ['layer', 'replacement_path'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._replace_smart_object,
+        ))
+
+        self._add(ToolSpec(
+            name='set_layer_props',
+            description='修改图层的名称、显隐、不透明度、混合模式，或对其执行非破坏位移/缩放/旋转变换。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'layer': {'description': '图层 ID 或名称。'},
+                    'name': {'type': 'string'},
+                    'visible': {'type': 'boolean'},
+                    'opacity': {'type': 'number', 'description': '0 到 1 之间，或 0~100 百分比（>1 自动按百分比换算）。'},
+                    'blend': {'type': 'string', 'description': '混合模式，例如 normal、multiply、screen、overlay。'},
+                    'transform': {
+                        'type': 'object',
+                        'properties': {
+                            'dx': {'type': 'number'},
+                            'dy': {'type': 'number'},
+                            'scaleX': {'type': 'number'},
+                            'scaleY': {'type': 'number'},
+                            'rotate': {'type': 'number'},
+                        },
+                    },
+                },
+                'required': ['layer'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._set_layer_props,
+        ))
+
+        self._add(ToolSpec(
+            name='apply_preset_action',
+            description='执行 P一下 内置的动作预设（来自 app/profile/actions.json，如“当前选区 · 填充到新层”“细化并去边色 · 蒙版副本”）。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'action_name': {'type': 'string', 'description': '动作名称，可通过 list_presets 查看。'},
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'selection_channel': {'type': 'string', 'description': '可选，执行前先从 Alpha 通道载入选区。'},
+                },
+                'required': ['action_name'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._apply_preset_action,
+        ))
+
+        self._add(ToolSpec(
+            name='retouch_region',
+            description='移除杂物/瑕疵：在指定像素矩形或椭圆区域建立选区并执行内容识别填充，强制输出到独立修复图层，不破坏原图。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'rect': {
+                        'type': 'array',
+                        'items': {'type': 'integer'},
+                        'minItems': 4,
+                        'maxItems': 4,
+                        'description': '待修复区域 [x, y, width, height]。',
+                    },
+                    'ellipse': {'type': 'boolean', 'description': '是否使用椭圆选区（默认 true，边缘更自然）。'},
+                    'feather': {'type': 'number', 'description': '选区羽化像素（默认 2）。'},
+                    'color_adaptation': {'type': 'string', 'enum': ['none', 'default', 'high', 'veryHigh']},
+                },
+                'required': ['rect'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._retouch_region,
+        ))
+
+        self._add(ToolSpec(
+            name='command_batch',
+            description='受控事务批处理：按顺序一次性执行多条 PhotoCraft 引擎命令（先通过 command_search 查准 ID 与参数），减少调用轮次。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'label': {'type': 'string', 'description': '用于快照与撤销记录的中文操作说明。'},
+                    'commands': {
+                        'type': 'array',
+                        'minItems': 1,
+                        'maxItems': 64,
+                        'items': {
+                            'type': 'object',
+                            'properties': {
+                                'id': {'type': 'string'},
+                                'params': {'type': 'object'},
+                            },
+                            'required': ['id'],
+                        },
+                    },
+                },
+                'required': ['commands'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._command_batch,
+        ))
+
+        self._add(ToolSpec(
+            name='batch_export',
+            description='批量交付出图：按单画布多尺寸预设、多画板、标记图层（导出:）或图像切片导出 sRGB 位图，并自动核验尺寸、透明度与 ICC 色彩配置。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'sources': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1, 'description': '输入设计稿路径列表。'},
+                    'output_dir': {'type': 'string', 'description': '输出父目录（每次自动新建带时间戳的交付文件夹）。'},
+                    'mode': {'type': 'string', 'enum': ['document', 'layers', 'slices', 'assets']},
+                    'scales': {'type': 'string', 'description': '素材倍率（用于 layers/slices/assets），如 "1,2"。'},
+                    'prefix': {'type': 'string', 'description': '素材文件名前缀。'},
+                    'recipe_path': {'type': 'string', 'description': '自定义尺寸预设 JSON 路径，默认使用 tools/batch_recipe.json。'},
+                },
+                'required': ['sources'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._batch_export,
+        ))
+
+        self._add(ToolSpec(
+            name='template_batch',
+            description='多画板批量套版：按 CSV 文件或内联行数据批量替换 .pcraft 模板中的 {{字段}} 文字与智能对象，输出可编辑源稿、成品图与溢出告警清单。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'template_path': {'type': 'string', 'description': '含 {{字段}} 占位图层的 .pcraft 模板路径。'},
+                    'csv_path': {'type': 'string', 'description': 'UTF-8 CSV 文件路径（与 rows 二选一）。'},
+                    'rows': {
+                        'type': 'array',
+                        'items': {'type': 'object'},
+                        'description': '内联数据行数组（每行含 name 与模板字段，与 csv_path 二选一）。',
+                    },
+                    'output_dir': {'type': 'string', 'description': '输出父目录。'},
+                    'fit': {'type': 'string', 'enum': ['contain', 'cover']},
+                },
+                'required': ['template_path'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._template_batch,
+        ))
+
+        self._add(ToolSpec(
+            name='package_links',
+            description='将含外部链接素材的设计稿打包为可搬移的 .pcraft + Links 交接包（支持同时重链断链素材）。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '源稿路径。'},
+                    'output_dir': {'type': 'string', 'description': '输出交接目录。'},
+                    'relinks': {
+                        'type': 'array',
+                        'items': {
+                            'type': 'object',
+                            'properties': {
+                                'layer_id': {'type': 'integer'},
+                                'file_path': {'type': 'string'},
+                            },
+                            'required': ['layer_id', 'file_path'],
+                        },
+                        'description': '可选重链映射列表。',
+                    },
+                },
+                'required': ['document_path'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._package_links,
+        ))
+
+        self._add(ToolSpec(
+            name='place_generated_layer',
+            description='调用外部低价开源生图 API（如 FLUX / Qwen-Image）生成素材或背景，并作为独立可编辑智能对象置入画布，保留原图可撤销。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'prompt': {'type': 'string', 'description': '生图提示词（建议英文或中英结合描述光影、质感、视角）。'},
+                    'document_path': {'type': 'string', 'description': '目标设计稿路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'layer_name': {'type': 'string', 'description': '新图层名称（默认 AI生成素材）。'},
+                    'size': {'type': 'string', 'description': '生成分辨率，例如 1024x1024。'},
+                    'scale': {'type': 'number', 'description': '置入缩放百分比（默认 100）。'},
+                },
+                'required': ['prompt'],
+                'additionalProperties': False,
+            },
+            risk='confirm_required',
+            handler=self._place_generated_layer,
+        ))
+
+        self._add(ToolSpec(
+            name='snapshot_undo',
+            description='查看本次会话的操作快照列表，或一键回退到指定快照（或上一步修改前状态）。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'action': {'type': 'string', 'enum': ['list', 'undo'], 'description': 'list 查看快照，undo 回退。'},
+                    'snapshot_id': {'type': 'string', 'description': '可选，undo 时指定回退目标快照 ID；省略则回退最近一步。'},
+                },
+                'required': ['action'],
+                'additionalProperties': False,
+            },
+            risk='safe',
+            handler=self._snapshot_undo,
+        ))
+
+    # ------------------------------------------------------------------
+    # 工具实现
+    # ------------------------------------------------------------------
+    def _engine_status(self, _args: dict[str, Any]) -> dict[str, Any]:
+        status = self.backend.status()
+        status['models'] = {
+            'preset': self.config.provider_preset,
+            'planner': self.config.planner.public_dict(),
+            'vision': self.config.vision.public_dict(),
+            'image_gen': self.config.image_gen.public_dict(),
+        }
+        return status
+
+    def _doc_summary(self, args: dict[str, Any]) -> dict[str, Any]:
+        return self.backend.inspect(args.get('document_path'))
+
+    def _render_preview(self, args: dict[str, Any]) -> dict[str, Any]:
+        region_raw = args.get('region')
+        region = tuple(int(v) for v in region_raw) if region_raw else None
+        max_side = int(args.get('max_side') or self.config.preview_max_side)
+        return self.backend.render_preview_png(
+            document_path=args.get('document_path'),
+            max_side=max_side,
+            region=region,
+        )
+
+    def _canvas_observe(self, args: dict[str, Any]) -> dict[str, Any]:
+        question = str(args['question']).strip()
+        locate = bool(args.get('locate_boxes', False))
+        max_side = int(args.get('max_side') or self.config.preview_max_side)
+        rendered = self.backend.render_preview_png(
+            document_path=args.get('document_path'),
+            max_side=max_side,
+        )
+        vision = self.model_client.vision_inspect(
+            png_base64=rendered['png_base64'],
+            question=question,
+            width=rendered.get('width'),
+            height=rendered.get('height'),
+            locate_boxes=locate,
+        )
+        # 若原图做了缩放，把预览像素坐标自动映射回原图坐标系
+        src_size = rendered.get('source_size')
+        if locate and src_size and rendered.get('width') and rendered.get('height') and vision.get('pixel_boxes'):
+            sx = src_size[0] / float(rendered['width'])
+            sy = src_size[1] / float(rendered['height'])
+            for box in vision['pixel_boxes']:
+                x, y, w, h = box['rect']
+                box['document_rect'] = [round(x * sx), round(y * sy), max(1, round(w * sx)), max(1, round(h * sy))]
+        return {
+            'model': vision['model'],
+            'preview_size': [rendered.get('width'), rendered.get('height')],
+            'source_size': src_size,
+            'analysis': vision['analysis'],
+            'pixel_boxes': vision.get('pixel_boxes', []),
+            '_vision_usage': {'model': vision['model'], 'usage': vision.get('usage')},
+        }
+
+    def _command_search(self, args: dict[str, Any]) -> dict[str, Any]:
+        return self.backend.search_commands(str(args.get('query', '')), int(args.get('limit', 15)))
+
+    def _check_fonts(self, args: dict[str, Any]) -> dict[str, Any]:
+        src = Path(args['document_path']).expanduser().resolve(strict=True)
+        total, affected, unlocated = font_check.inspect_fonts(self.backend.editor, src)
+        return {
+            'document': str(src),
+            'total_text_layers': total,
+            'missing_count': len(affected),
+            'affected_layers': [
+                {
+                    'path': list(path),
+                    'layer_id': layer_id,
+                    'visible': visible,
+                    'missing_fonts': families,
+                }
+                for path, layer_id, visible, families in affected
+            ],
+            'unlocated_missing_fonts': unlocated,
+        }
+
+    def _check_links(self, args: dict[str, Any]) -> dict[str, Any]:
+        src = Path(args['document_path']).expanduser().resolve(strict=True)
+        assets = link_handoff.inspect_links(self.backend.editor, src)
+        broken = [item for item in assets if item['issue']]
+        return {
+            'document': str(src),
+            'source_count': len(assets),
+            'broken_count': len(broken),
+            'assets': assets,
+        }
+
+    def _edit_text_layer(self, args: dict[str, Any]) -> dict[str, Any]:
+        layer = args['layer']
+        commands: list[tuple[str, dict[str, Any]]] = [('layer.select', {'layer': layer})]
+        if 'text' in args:
+            commands.append(('type.edit', {'layer': layer, 'text': str(args['text'])}))
+        style: dict[str, Any] = {'layer': layer}
+        if args.get('font'):
+            style['font'] = str(args['font'])
+        if args.get('size') is not None:
+            style['size'] = float(args['size'])
+        if args.get('color'):
+            style['color'] = str(args['color'])
+        if len(style) > 1:
+            commands.append(('type.setStyle', style))
+        commands.append(('type.info', {'layer': layer}))
+
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=args.get('document_path'),
+            output_path=args.get('output_path'),
+            snapshot_label=f'修改文字图层 {layer}',
+        )
+
+        # 程序化硬校验：复用 template_batch 思路检查排版框溢出与画布/画板越界
+        warnings: list[str] = []
+        type_details: dict[str, Any] = {}
+        raw_results = exec_res.get('results')
+        if isinstance(raw_results, list) and raw_results:
+            last = raw_results[-1]
+            if isinstance(last, dict):
+                type_details = last.get('result') or {}
+        if type_details:
+            warnings.extend(type_details.get('warnings') or [])
+            if 'Box' in str(type_details.get('shape', '')):
+                lines = type_details.get('lines') or []
+                end = max((line.get('end', 0) for line in lines), default=0)
+                if str(type_details.get('text', ''))[end:].strip():
+                    warnings.append('文字排版框空间不足，部分内容未显示，建议缩小字号、加宽文本框或精简文案。')
+            bounds = type_details.get('bounds')
+            if bounds and len(bounds) == 4 and args.get('document_path'):
+                target_doc = args.get('output_path') or args.get('document_path')
+                doc_info = self.backend.inspect(target_doc)
+                w, h = doc_info.get('width') or 0, doc_info.get('height') or 0
+                left, top, right, bottom = bounds
+                if w and h and (left < 0 or top < 0 or right > w or bottom > h):
+                    warnings.append(f'文字可见范围 {bounds} 超出画布 {w}×{h}。')
+
+        return {
+            'mode': exec_res['mode'],
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'text': type_details.get('text'),
+            'bounds': type_details.get('bounds'),
+            'verification_warnings': warnings,
+        }
+
+    def _adjust_layer_color(self, args: dict[str, Any]) -> dict[str, Any]:
+        params = dict(args.get('params') or {})
+        commands: list[tuple[str, dict[str, Any]]] = []
+        create_kind = args.get('create_kind')
+        if create_kind:
+            if args.get('clip_to_layer') is not None:
+                commands.append(('layer.select', {'layer': args['clip_to_layer']}))
+            commands.append((f'layer.newAdjustmentLayer.{create_kind}', params))
+            if args.get('clip_to_layer') is not None:
+                commands.append(('layer.createClippingMask', {}))
+            label = f'新建 {create_kind} 调整层'
+        else:
+            layer = args.get('layer')
+            if layer is None:
+                raise ValueError('修改已有调整层需要提供 layer，或通过 create_kind 新建调整层。')
+            set_params = {'layer': layer, **params}
+            commands.append(('layer.setAdjustment', set_params))
+            label = f'调整图层 {layer} 调色参数'
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=args.get('document_path'),
+            output_path=args.get('output_path'),
+            snapshot_label=label,
+        )
+        return {
+            'mode': exec_res['mode'],
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'steps_executed': len(commands),
+        }
+
+    def _replace_smart_object(self, args: dict[str, Any]) -> dict[str, Any]:
+        replacement = Path(args['replacement_path']).expanduser().resolve(strict=True)
+        layer = args['layer']
+        commands = [
+            ('layer.select', {'layer': layer}),
+            ('layer.smartObjects.replaceContents', {'layer': layer, 'path': str(replacement)}),
+        ]
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=args.get('document_path'),
+            output_path=args.get('output_path'),
+            snapshot_label=f'替换智能对象 {layer}',
+        )
+        return {
+            'mode': exec_res['mode'],
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'replacement': str(replacement),
+        }
+
+    def _set_layer_props(self, args: dict[str, Any]) -> dict[str, Any]:
+        layer = args['layer']
+        commands: list[tuple[str, dict[str, Any]]] = [('layer.select', {'layer': layer})]
+        props: dict[str, Any] = {'layer': layer}
+        if 'name' in args:
+            props['name'] = str(args['name'])
+        if 'visible' in args:
+            props['visible'] = bool(args['visible'])
+        if 'opacity' in args:
+            op = float(args['opacity'])
+            props['opacity'] = op / 100.0 if op > 1.0 else op
+        if 'blend' in args:
+            props['blend'] = str(args['blend'])
+        if len(props) > 1:
+            commands.append(('layer.setProps', props))
+        if isinstance(args.get('transform'), dict) and args['transform']:
+            commands.append(('edit.transform', dict(args['transform'])))
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=args.get('document_path'),
+            output_path=args.get('output_path'),
+            snapshot_label=f'修改图层属性 {layer}',
+        )
+        return {
+            'mode': exec_res['mode'],
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'steps_executed': len(commands),
+        }
+
+    def _apply_preset_action(self, args: dict[str, Any]) -> dict[str, Any]:
+        presets = self.backend.list_presets()['actions']
+        target_name = str(args['action_name']).strip()
+        action = next((item for item in presets if item.get('name') == target_name), None)
+        if action is None:
+            names = [item.get('name') for item in presets]
+            raise ValueError(f'未找到动作预设「{target_name}」。可用预设：{names}')
+        commands: list[tuple[str, dict[str, Any]]] = []
+        if args.get('selection_channel'):
+            commands.append(('select.loadSelection', {'channel': str(args['selection_channel'])}))
+        for step in action.get('steps', []):
+            commands.append((str(step[0]), dict(step[1] or {})))
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=args.get('document_path'),
+            output_path=args.get('output_path'),
+            snapshot_label=f'播放动作 {target_name}',
+        )
+        return {
+            'mode': exec_res['mode'],
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'action': target_name,
+            'steps_executed': len(commands),
+        }
+
+    def _retouch_region(self, args: dict[str, Any]) -> dict[str, Any]:
+        x, y, w, h = [int(v) for v in args['rect']]
+        if w <= 0 or h <= 0:
+            raise ValueError('rect 宽高必须大于 0。')
+        ellipse = bool(args.get('ellipse', True))
+        feather = float(args.get('feather', 2.0))
+        color_adapt = str(args.get('color_adaptation', 'default'))
+        commands: list[tuple[str, dict[str, Any]]] = [
+            ('select.rect', {'x': x, 'y': y, 'width': w, 'height': h, 'ellipse': ellipse}),
+        ]
+        if feather > 0:
+            commands.append(('select.modify.feather', {'radius': feather}))
+        commands.append(('edit.contentAwareFill', {
+            'sampling': 'rectangular',
+            'sampleAllLayers': True,
+            'colorAdaptation': color_adapt,
+            'rotationAdaptation': 'none',
+            'scale': False,
+            'mirror': False,
+            'output': 'new',
+        }))
+        commands.append(('select.deselect', {}))
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=args.get('document_path'),
+            output_path=args.get('output_path'),
+            snapshot_label=f'内容识别修复 ({x},{y},{w}x{h})',
+        )
+        return {
+            'mode': exec_res['mode'],
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'rect': [x, y, w, h],
+            'non_destructive_new_layer': True,
+        }
+
+    def _command_batch(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_commands = args.get('commands') or []
+        if not raw_commands or len(raw_commands) > 64:
+            raise ValueError('commands 数量须在 1 到 64 之间。')
+        commands: list[tuple[str, dict[str, Any]]] = []
+        for item in raw_commands:
+            cid = str(item['id']).strip()
+            if cid in BLOCKED_COMMANDS:
+                raise ValueError(f'安全策略禁止通过批处理执行命令：{cid}')
+            commands.append((cid, dict(item.get('params') or {})))
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=args.get('document_path'),
+            output_path=args.get('output_path'),
+            snapshot_label=str(args.get('label') or f'批量命令({len(commands)}步)'),
+        )
+        return {
+            'mode': exec_res['mode'],
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'steps_executed': len(commands),
+            'results': exec_res.get('results'),
+        }
+
+    def _batch_export(self, args: dict[str, Any]) -> dict[str, Any]:
+        sources = batch_export.sources_from([Path(p) for p in args['sources']])
+        recipe = Path(args.get('recipe_path') or BATCH_RECIPE_JSON).expanduser().resolve(strict=True)
+        variants, formats = batch_export.load_recipe(recipe)
+        out_dir = Path(args.get('output_dir') or (batch_export.state_path() / 'Exports')).expanduser()
+        mode = str(args.get('mode') or 'document')
+        scales = batch_export.asset_scales(args['scales']) if args.get('scales') else (1, 2)
+        prefix = str(args.get('prefix') or '')
+        final = batch_export.deliver(
+            self.backend.editor, sources, variants, formats, out_dir,
+            mode=mode, scales=scales, prefix=prefix,
+        )
+        manifest = json.loads((final / '交付清单.json').read_text(encoding='utf-8'))
+        return {'delivery_dir': str(final), 'manifest': manifest}
+
+    def _template_batch(self, args: dict[str, Any]) -> dict[str, Any]:
+        template = Path(args['template_path']).expanduser().resolve(strict=True)
+        recipe = Path(args.get('recipe_path') or BATCH_RECIPE_JSON).expanduser().resolve(strict=True)
+        _, formats = batch_export.load_recipe(recipe)
+        out_dir = Path(args.get('output_dir') or (batch_export.state_path() / 'Exports')).expanduser()
+        fit = str(args.get('fit') or 'contain')
+
+        if args.get('csv_path'):
+            csv_path = Path(args['csv_path']).expanduser().resolve(strict=True)
+            final, warnings = template_batch.deliver(self.backend.editor, template, csv_path, out_dir, formats, fit)
+        elif args.get('rows'):
+            rows = args['rows']
+            if not isinstance(rows, list) or not rows:
+                raise ValueError('rows 必须是非空对象数组。')
+            headers = list(dict.fromkeys(k for row in rows for k in row.keys()))
+            with tempfile.TemporaryDirectory(prefix='pyixia-csv-') as tmp:
+                csv_path = Path(tmp) / 'inline.csv'
+                with csv_path.open('w', encoding='utf-8', newline='') as fh:
+                    writer = csv.DictWriter(fh, fieldnames=headers)
+                    writer.writeheader()
+                    for row in rows:
+                        writer.writerow({k: '' if row.get(k) is None else str(row.get(k)) for k in headers})
+                final, warnings = template_batch.deliver(self.backend.editor, template, csv_path, out_dir, formats, fit)
+        else:
+            raise ValueError('请提供 csv_path 或 rows 之一。')
+
+        manifest = json.loads((final / '套版清单.json').read_text(encoding='utf-8'))
+        return {'delivery_dir': str(final), 'warnings_count': warnings, 'manifest': manifest}
+
+    def _package_links(self, args: dict[str, Any]) -> dict[str, Any]:
+        src = Path(args['document_path']).expanduser().resolve(strict=True)
+        out_dir = Path(args.get('output_dir') or (batch_export.state_path() / 'Packages')).expanduser()
+        relinks = [
+            (int(item['layer_id']), str(Path(item['file_path']).expanduser().resolve(strict=True)))
+            for item in (args.get('relinks') or [])
+        ]
+        final = link_handoff.package(self.backend.editor, src, out_dir, relinks)
+        manifest = json.loads((final / '链接清单.json').read_text(encoding='utf-8'))
+        return {'package_dir': str(final), 'manifest': manifest}
+
+    def _place_generated_layer(self, args: dict[str, Any]) -> dict[str, Any]:
+        prompt = str(args['prompt']).strip()
+        size = str(args.get('size') or '1024x1024')
+        layer_name = str(args.get('layer_name') or 'AI生成素材')
+        scale = float(args.get('scale', 100.0))
+        img_bytes = self.model_client.generate_image(prompt, size=size)
+        gen_dir = agent_home() / 'generated'
+        gen_dir.mkdir(parents=True, exist_ok=True)
+        asset_path = gen_dir / f'{batch_export.component(layer_name)}-{abs(hash(prompt)) % 100000:05d}.png'
+        asset_path.write_bytes(img_bytes)
+        commands = [
+            ('file.placeEmbedded', {'path': str(asset_path), 'scale': scale, 'smartObject': True}),
+            ('layer.setProps', {'name': layer_name}),
+        ]
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=args.get('document_path'),
+            output_path=args.get('output_path'),
+            snapshot_label=f'置入 AI 生成层：{layer_name}',
+        )
+        return {
+            'mode': exec_res['mode'],
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'asset_path': str(asset_path),
+            'layer_name': layer_name,
+        }
+
+    def _snapshot_undo(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = args.get('action')
+        if action == 'list':
+            return {'snapshots': self.backend.list_snapshots()}
+        if action == 'undo':
+            return self.backend.undo_snapshot(args.get('snapshot_id'))
+        raise ValueError(f'未知快照动作：{action}')
