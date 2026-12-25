@@ -517,7 +517,7 @@ new file mode 100644
 index 0000000..57d7644
 --- /dev/null
 +++ b/crates/ui-egui/src/panels/agent_panel.rs
-@@ -0,0 +1,992 @@
+@@ -0,0 +1,993 @@
 +//! P一下 原生 egui「AI 助手」可停靠侧栏面板。
 +//!
 +//! 特点：
@@ -780,6 +780,7 @@ index 0000000..57d7644
 +                        Some(ChatItem::Assistant(buf)) if buf.is_empty() => {
 +                            *buf = if reply.is_empty() { "已完成。".into() } else { reply };
 +                        }
++                        Some(ChatItem::Assistant(_)) => {}
 +                        _ if !reply.is_empty() => self.items.push(ChatItem::Assistant(reply)),
 +                        _ => {}
 +                    }

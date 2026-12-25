@@ -132,6 +132,10 @@ class AgentOrchestrator:
         brand_summary = brand_kit.active_brand_summary()
         if brand_summary:
             ctx_lines.append(f'品牌规范：{brand_summary}')
+        if self.registry.backend.is_bridge:
+            ctx_lines.append('引擎状态：已直连 P一下 实时画布（编辑当前打开的画布时可省略 document_path，修改会实时反映在屏幕上）')
+        if not self.config.vision.is_configured():
+            ctx_lines.append('视觉模型：未配置（无需调用 canvas_observe，直接依据工具返回的结构化图层和边界校验汇报）')
         if ctx_lines:
             user_content = f'[画布上下文：{"；".join(ctx_lines)}]\n{user_content}'
 
@@ -140,6 +144,8 @@ class AgentOrchestrator:
         _emit('session', {'session_id': session.session_id})
 
         tools_schema = self.registry.openai_tools()
+        if not self.config.vision.is_configured():
+            tools_schema = [t for t in tools_schema if (t.get('function') or {}).get('name') != 'canvas_observe']
         tool_trace: list[dict[str, Any]] = []
         final_text = ''
 

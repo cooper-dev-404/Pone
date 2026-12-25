@@ -260,6 +260,7 @@ impl AgentPanelState {
                         Some(ChatItem::Assistant(buf)) if buf.is_empty() => {
                             *buf = if reply.is_empty() { "已完成。".into() } else { reply };
                         }
+                        Some(ChatItem::Assistant(_)) => {}
                         _ if !reply.is_empty() => self.items.push(ChatItem::Assistant(reply)),
                         _ => {}
                     }

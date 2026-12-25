@@ -74,6 +74,7 @@ class BridgeClient:
             raise BridgeError('控制通道 token 必须是 64 位十六进制字符串。')
         self.token = token.lower()
         self.timeout = timeout
+        self.kind: str = ''  # 'desktop' (P一下.app) or 'serve' (photocraft-cli serve)
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
         self._reader: Any = None
@@ -116,10 +117,10 @@ class BridgeClient:
         reply = json.loads(raw.decode('utf-8'))
         if reply.get('id') != req_id:
             raise BridgeError(f'控制通道响应 id 不匹配：期望 {req_id}，实际 {reply.get("id")}')
-        if 'error' in reply and reply['error'] is not None:
-            err = reply['error']
+        if reply.get('ok') is False or ('error' in reply and reply['error'] is not None):
+            err = reply.get('error')
             msg = err.get('message') if isinstance(err, dict) else str(err)
-            raise BridgeError(msg or str(err))
+            raise BridgeError(msg or str(err) or 'PhotoCraft 控制命令执行失败')
         return reply
 
     def _connect_locked(self) -> None:
@@ -162,11 +163,20 @@ class BridgeClient:
                 raise
 
     def ping(self) -> bool:
-        try:
-            self.call('methods', {})
-            return True
-        except Exception:
-            return False
+        # 优先按已识别的类型探测；未知时先试桌面版 ui.inspect，再回退无头服务 methods。
+        probes = (
+            (('ui.inspect', 'desktop'), ('methods', 'serve'))
+            if self.kind != 'serve'
+            else (('methods', 'serve'), ('ui.inspect', 'desktop'))
+        )
+        for method_name, kind in probes:
+            try:
+                self.call(method_name, {})
+                self.kind = kind
+                return True
+            except Exception:
+                continue
+        return False
 
 
 def discover_live_bridge(info_path: Path | None = None) -> tuple[BridgeClient, dict[str, Any]] | None:

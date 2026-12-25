@@ -506,7 +506,9 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
                 self.assertIn('tool_result', event_names)
                 self.assertIn('done', event_names)
                 done_payload = next(d for e, d in events if e == 'done')
-                self.assertIn('双十二上新', done_payload['reply'])
+                streamed_text = ''.join(d.get('text', '') for e, d in events if e == 'delta' and d.get('kind') == 'content')
+                self.assertIn('双十二上新', streamed_text)
+                self.assertIn('双十二上新', done_payload.get('full_reply') or done_payload.get('reply', ''))
                 self.assertGreater(done_payload['usage']['cache_hit_tokens'], 0)
                 self.assertEqual(mock_llm.vision_calls, 1)
 
@@ -769,6 +771,215 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
                 os.environ.pop('PYIXIA_SSL_VERIFY', None)
             else:
                 os.environ['PYIXIA_SSL_VERIFY'] = old_v
+
+    def test_desktop_bridge_protocol_and_sse_dedupe(self) -> None:
+        """验证真实桌面版 P一下.app 控制协议（仅 ui.inspect + engine.execute，无 methods/batch）与 SSE 去重。"""
+        import socket
+        import threading
+        import urllib.request
+        from agent.bridge import BridgeClient, handshake_proof
+        from agent.daemon import AgentRuntime, build_http_server
+
+        token = secrets.token_hex(32)
+        active_doc_path = str((self.tmp / 'live_open.psd').resolve())
+        shutil.copy2(PRACTICE / '产品合成.psd', active_doc_path)
+        other_doc_path = str((self.tmp / 'other_file.psd').resolve())
+        shutil.copy2(PRACTICE / '产品合成.psd', other_doc_path)
+        state = {'title': '新品发布', 'executed': []}
+
+        # 启动精确模拟桌面版 apps/photocraft/src/control_server.rs + crates/ui-egui/src/control/dispatch.rs 的 TCP 服务
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv_sock.bind(('127.0.0.1', 0))
+        srv_sock.listen(8)
+        srv_port = srv_sock.getsockname()[1]
+        stop_flag = threading.Event()
+
+        def handle_conn(conn: socket.socket) -> None:
+            with conn:
+                reader = conn.makefile('rb')
+                authed = False
+                client_nonce = ''
+                server_nonce = ''
+                while not stop_flag.is_set():
+                    line = reader.readline()
+                    if not line:
+                        break
+                    msg = json.loads(line.decode('utf-8'))
+                    req_id = msg.get('id')
+                    method = msg.get('method')
+                    params = msg.get('params') or {}
+                    if not authed:
+                        if method == 'auth.challenge':
+                            client_nonce = str(params['clientNonce'])
+                            server_nonce = secrets.token_hex(32)
+                            proof = handshake_proof(token, 'server', client_nonce, server_nonce)
+                            reply = {'id': req_id, 'result': {'serverNonce': server_nonce, 'serverProof': proof}}
+                        elif method == 'auth':
+                            expected = handshake_proof(token, 'client', client_nonce, server_nonce)
+                            if params.get('proof') == expected:
+                                authed = True
+                                reply = {'id': req_id, 'result': {'authenticated': True}}
+                            else:
+                                reply = {'id': req_id, 'ok': False, 'error': 'bad proof'}
+                        else:
+                            reply = {'id': req_id, 'ok': False, 'error': 'unauthenticated'}
+                    else:
+                        if method == 'ui.inspect':
+                            reply = {
+                                'id': req_id,
+                                'ok': True,
+                                'result': {
+                                    'session': {
+                                        'active': 0,
+                                        'documents': [{'index': 0, 'name': 'live_open.psd', 'path': active_doc_path, 'width': 960, 'height': 720, 'dirty': False, 'revision': 1}],
+                                    },
+                                    'document': {
+                                        'name': 'live_open.psd',
+                                        'path': active_doc_path,
+                                        'width': 960,
+                                        'height': 720,
+                                        'mode': 'Rgb',
+                                        'depth': 8,
+                                        'selectedLayers': [5],
+                                        'hasSelection': False,
+                                        'layers': [{
+                                            'id': 5, 'name': '海报标题', 'kind': 'type', 'visible': True, 'selected': True,
+                                            'bounds': [82, 82, 289, 144],
+                                            'text': {'text': state['title'], 'runs': [{'style': {'font_family': 'Noto Sans CJK SC'}}]},
+                                        }],
+                                    },
+                                },
+                            }
+                        elif method == 'engine.execute':
+                            cmd = params.get('command')
+                            cparams = params.get('params') or {}
+                            state['executed'].append((cmd, cparams))
+                            if cmd == 'type.edit':
+                                state['title'] = str(cparams.get('text', state['title']))
+                                reply = {'id': req_id, 'ok': True, 'result': {'text': state['title']}}
+                            elif cmd == 'type.info':
+                                reply = {'id': req_id, 'ok': True, 'result': {'text': state['title'], 'bounds': [82, 82, 289, 144], 'warnings': []}}
+                            elif cmd == 'history.undo':
+                                state['title'] = '新品发布'
+                                reply = {'id': req_id, 'ok': True, 'result': {'undone': True}}
+                            else:
+                                reply = {'id': req_id, 'ok': True, 'result': {}}
+                        else:
+                            # 桌面版确实没有 methods / doc.inspect / batch
+                            reply = {'id': req_id, 'ok': False, 'error': f"unknown method '{method}'"}
+                    conn.sendall((json.dumps(reply, ensure_ascii=False) + '\n').encode('utf-8'))
+
+        def accept_loop() -> None:
+            srv_sock.settimeout(0.2)
+            while not stop_flag.is_set():
+                try:
+                    c, _ = srv_sock.accept()
+                    threading.Thread(target=handle_conn, args=(c,), daemon=True).start()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+
+        t = threading.Thread(target=accept_loop, daemon=True)
+        t.start()
+        try:
+            client = BridgeClient('127.0.0.1', srv_port, token)
+            self.assertTrue(client.ping())
+            self.assertEqual(client.kind, 'desktop')
+
+            backend = EngineBackend(cli_binary=self.cli, bridge=client, bridge_meta={'address': client.address}, snapshot_dir=self.tmp / 'desk-snaps')
+            st = backend.status()
+            self.assertEqual(st['mode'], 'bridge')
+            self.assertEqual(st['bridge']['kind'], 'desktop')
+
+            cfg = AgentConfig(daemon_token='test-tok')
+            cfg.vision.api_key = ''  # 未配置 VLM
+            rt = AgentRuntime(cfg, backend=backend)
+
+            # 即使模型传入当前已打开文档的完整 document_path，也必须走实时 Bridge 而非 Headless 改磁盘
+            edit_res = rt.registry.call('edit_text_layer', {
+                'document_path': active_doc_path,
+                'layer': '海报标题',
+                'text': '呵呵呵',
+            })
+            self.assertEqual(edit_res['mode'], 'bridge')
+            self.assertEqual(state['title'], '呵呵呵')
+
+            # 撤销应通过 Bridge 实时恢复
+            undo_res = backend.undo_snapshot(edit_res['snapshot_id'])
+            self.assertEqual(undo_res['mode'], 'bridge')
+            self.assertEqual(state['title'], '新品发布')
+
+            # 传入未打开的其他文件路径时，仍安全走 Headless
+            other_res = rt.registry.call('edit_text_layer', {
+                'document_path': other_doc_path,
+                'layer': '海报标题',
+                'text': '离线副本',
+            })
+            self.assertEqual(other_res['mode'], 'headless')
+            self.assertEqual(state['title'], '新品发布')
+
+            # 启动流式 Mock DeepSeek + 本机 HTTP SSE 服务，验证：(1) 未配 VLM 不下发 canvas_observe；(2) SSE done 不重复输出已流式文本
+            seen_tool_names: list[str] = []
+
+            class StreamMockHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get('Content-Length') or 0)
+                    body = json.loads(self.rfile.read(length).decode('utf-8'))
+                    seen_tool_names[:] = [t['function']['name'] for t in (body.get('tools') or [])]
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                    self.end_headers()
+                    chunks = [
+                        {'choices': [{'delta': {'content': '已完成'}, 'finish_reason': None}]},
+                        {'choices': [{'delta': {'content': '实时修改！'}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 10, 'completion_tokens': 5}},
+                    ]
+                    for ch in chunks:
+                        self.wfile.write(f'data: {json.dumps(ch, ensure_ascii=False)}\n\n'.encode('utf-8'))
+                    self.wfile.write(b'data: [DONE]\n\n')
+                    self.wfile.flush()
+
+            mock_llm = ThreadingHTTPServer(('127.0.0.1', 0), StreamMockHandler)
+            llm_port = mock_llm.server_address[1]
+            threading.Thread(target=mock_llm.serve_forever, daemon=True).start()
+            cfg.planner.base_url = f'http://127.0.0.1:{llm_port}/v1'
+            cfg.planner.api_key = 'sk-test'
+            cfg.planner.model = 'deepseek-chat'
+            daemon_srv = build_http_server(rt, host='127.0.0.1', port=0)
+            daemon_port = daemon_srv.server_address[1]
+            threading.Thread(target=daemon_srv.serve_forever, daemon=True).start()
+            try:
+                req = urllib.request.Request(
+                    f'http://127.0.0.1:{daemon_port}/api/chat',
+                    data=json.dumps({'message': '测试流式去重'}).encode('utf-8'),
+                    headers={'Content-Type': 'application/json', 'Authorization': 'Bearer test-tok'},
+                    method='POST',
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    sse_raw = resp.read().decode('utf-8')
+                self.assertNotIn('canvas_observe', seen_tool_names)
+                done_payloads = []
+                cur_ev = ''
+                for line in sse_raw.splitlines():
+                    if line.startswith('event:'):
+                        cur_ev = line[6:].strip()
+                    elif line.startswith('data:') and cur_ev == 'done':
+                        done_payloads.append(json.loads(line[5:].strip()))
+                self.assertEqual(len(done_payloads), 1)
+                self.assertEqual(done_payloads[0]['reply'], '')
+            finally:
+                daemon_srv.shutdown()
+                daemon_srv.server_close()
+                mock_llm.shutdown()
+                mock_llm.server_close()
+            client.close()
+        finally:
+            stop_flag.set()
+            srv_sock.close()
 
 
 if __name__ == '__main__':

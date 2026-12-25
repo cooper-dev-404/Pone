@@ -198,6 +198,50 @@ class EngineBackend:
             self._editor = Editor(self._cli_binary)
         return self._editor
 
+    def _bridge_active_doc(self) -> dict[str, Any] | None:
+        if self._bridge is None:
+            return None
+        try:
+            if self._bridge.kind == 'desktop':
+                ui_state = self._bridge.call('ui.inspect', {})
+                if isinstance(ui_state, dict):
+                    doc = ui_state.get('document')
+                    return doc if isinstance(doc, dict) else None
+            else:
+                doc = self._bridge.call('doc.inspect', {})
+                return doc if isinstance(doc, dict) else None
+        except Exception:
+            return None
+        return None
+
+    def _should_use_bridge(self, document_path: str | None, output_path: str | None = None) -> bool:
+        """判断本次操作是否应直连 P一下 实时画布（含模型传入与当前打开画布相同路径的场景）。"""
+        if output_path:
+            return False
+        if not self.is_bridge or self._bridge is None:
+            return False
+        if document_path is None:
+            return True
+        active_doc = self._bridge_active_doc()
+        if not active_doc:
+            return False
+        req_text = str(document_path).strip()
+        active_path = str(active_doc.get('path') or '').strip()
+        active_name = str(active_doc.get('name') or '').strip()
+        if active_path:
+            if req_text == active_path:
+                return True
+            try:
+                if resolve_user_path(req_text, must_exist=False) == Path(active_path).expanduser().resolve():
+                    return True
+            except Exception:
+                pass
+        if active_name and (req_text == active_name or Path(req_text).name == active_name):
+            # 未保存路径或同文件名时也匹配当前活跃画布，避免落回 Headless 改磁盘副本而画面不动
+            if not active_path or Path(active_path).name == Path(req_text).name:
+                return True
+        return False
+
     def status(self) -> dict[str, Any]:
         bridge_live = self.is_bridge
         if self._cli_binary is None or not self._cli_binary.is_file():
@@ -206,7 +250,7 @@ class EngineBackend:
         info: dict[str, Any] = {
             'mode': 'bridge' if bridge_live else 'headless',
             'engine_ready': bool(bridge_live or cli_ok),
-            'bridge': self._bridge_meta if bridge_live else None,
+            'bridge': {**self._bridge_meta, 'kind': self._bridge.kind} if (bridge_live and self._bridge) else None,
             'cli_path': str(self._cli_binary) if self._cli_binary else None,
             'cli_available': cli_ok,
             'snapshots_count': len(self._snapshots),
@@ -220,7 +264,14 @@ class EngineBackend:
                 info['engine_ready'] = bridge_live
         if bridge_live and self._bridge is not None:
             try:
-                info['open_documents'] = self._bridge.call('session.list', {})
+                if self._bridge.kind == 'desktop':
+                    ui_state = self._bridge.call('ui.inspect', {})
+                    if isinstance(ui_state, dict):
+                        sess = ui_state.get('session')
+                        if isinstance(sess, dict):
+                            info['open_documents'] = sess.get('documents', [])
+                else:
+                    info['open_documents'] = self._bridge.call('session.list', {})
             except Exception as err:
                 info['bridge_warning'] = str(err)
         return info
@@ -229,9 +280,15 @@ class EngineBackend:
     # 文档感知与预览渲染
     # ------------------------------------------------------------------
     def inspect(self, document_path: str | None = None) -> dict[str, Any]:
-        if document_path is None and self.is_bridge and self._bridge is not None:
-            raw = self._bridge.call('doc.inspect', {})
-            return summarize_document_info(raw)
+        if self._should_use_bridge(document_path) and self._bridge is not None:
+            if self._bridge.kind == 'desktop':
+                ui_state = self._bridge.call('ui.inspect', {})
+                raw = ui_state.get('document') if isinstance(ui_state, dict) else None
+                if not isinstance(raw, dict):
+                    raise ValueError('当前 P一下 窗口尚未打开任何设计稿，请先打开一份 .psd / .pcraft 或图片。')
+            else:
+                raw = self._bridge.call('doc.inspect', {})
+            return summarize_document_info(raw, raw.get('path') or document_path)
         if not document_path:
             raise ValueError('当前未连接到运行中的 P一下 桌面画布，请提供 document_path（.pcraft / .psd / 图片路径）。')
         path = resolve_user_path(document_path, must_exist=True)
@@ -246,13 +303,15 @@ class EngineBackend:
     ) -> dict[str, Any]:
         """渲染有界尺寸 PNG，返回 base64、像素尺寸和临时文件路径。"""
         max_side = max(128, min(2048, int(max_side)))
-        if document_path is None and self.is_bridge and self._bridge is not None and region is None:
-            # 优先使用 Bridge 的实时画布渲染（Headless serve 支持 doc.render；桌面 App 支持 ui.screenshot 或 doc.render）
+        if self._should_use_bridge(document_path) and self._bridge is not None and region is None:
+            # 桌面版支持 ui.screenshot；无头 serve 支持 doc.render
+            methods = (
+                (('ui.screenshot', {'focus': False}, 'bridge_screenshot'),)
+                if self._bridge.kind == 'desktop'
+                else (('doc.render', {'maxSide': max_side}, 'bridge'), ('ui.screenshot', {'focus': False}, 'bridge_screenshot'))
+            )
             last_err: Exception | str = '未返回图像数据'
-            for method_name, params, mode_name in (
-                ('doc.render', {'maxSide': max_side}, 'bridge'),
-                ('ui.screenshot', {}, 'bridge_screenshot'),
-            ):
+            for method_name, params, mode_name in methods:
                 try:
                     res = self._bridge.call(method_name, params)
                 except BridgeError as err:
@@ -311,7 +370,7 @@ class EngineBackend:
     def create_snapshot(self, label: str, document_path: str | None = None) -> SnapshotRecord:
         stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
         snap_id = f'snap-{stamp}-{int(time.time() * 1000) % 10000:04d}'
-        if document_path is None and self.is_bridge and self._bridge is not None:
+        if self._should_use_bridge(document_path) and self._bridge is not None:
             try:
                 self._bridge.call('engine.execute', {'command': 'history.newSnapshot', 'params': {'name': f'AI前：{label}'}})
             except Exception:
@@ -321,7 +380,7 @@ class EngineBackend:
                 created_at=stamp,
                 label=label,
                 mode='bridge',
-                source_path='(live-canvas)',
+                source_path=document_path or '(live-canvas)',
             )
             self._snapshots.append(record)
             return record
@@ -406,14 +465,20 @@ class EngineBackend:
         if not commands:
             raise ValueError('commands 不能为空。')
 
-        if document_path is None and self.is_bridge and self._bridge is not None:
-            snap = self.create_snapshot(snapshot_label or commands[0][0]) if snapshot_label else None
-            steps = [{'method': 'engine.execute', 'params': {'command': cmd, 'params': params}} for cmd, params in commands]
-            res = self._bridge.call('batch', {'steps': steps})
-            step_results = res.get('results', []) if isinstance(res, dict) else []
-            if isinstance(res, dict) and res.get('failed'):
-                errors = [item.get('error') for item in step_results if isinstance(item, dict) and not item.get('ok', True)]
-                raise RuntimeError(f'实时画布批处理失败：{errors[0] if errors else res}')
+        if self._should_use_bridge(document_path, output_path) and self._bridge is not None:
+            snap = self.create_snapshot(snapshot_label or commands[0][0], document_path) if snapshot_label else None
+            if self._bridge.kind == 'desktop':
+                step_results: list[dict[str, Any]] = []
+                for cmd, params in commands:
+                    step_res = self._bridge.call('engine.execute', {'command': cmd, 'params': params})
+                    step_results.append({'ok': True, 'command': cmd, 'result': step_res})
+            else:
+                steps = [{'method': 'engine.execute', 'params': {'command': cmd, 'params': params}} for cmd, params in commands]
+                res = self._bridge.call('batch', {'steps': steps})
+                step_results = res.get('results', []) if isinstance(res, dict) else []
+                if isinstance(res, dict) and res.get('failed'):
+                    errors = [item.get('error') for item in step_results if isinstance(item, dict) and not item.get('ok', True)]
+                    raise RuntimeError(f'实时画布批处理失败：{errors[0] if errors else res}')
             if snap is not None:
                 # 仅统计实际改变文档状态的命令步数
                 snap.history_steps = sum(1 for cmd, _ in commands if not cmd.endswith('.info') and cmd != 'layer.select') or 1

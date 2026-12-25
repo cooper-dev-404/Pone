@@ -468,11 +468,18 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
                     events.put(None)
 
             threading.Thread(target=_worker, daemon=True).start()
+            streamed_in_step = False
             while True:
                 item = events.get()
                 if item is None:
                     break
                 ev, data = item
+                if ev in ('step_start', 'tool_call', 'tool_result'):
+                    streamed_in_step = False
+                elif ev == 'delta' and data.get('kind') == 'content' and data.get('text'):
+                    streamed_in_step = True
+                elif ev == 'done' and streamed_in_step:
+                    data = {**data, 'full_reply': data.get('reply', ''), 'reply': ''}
                 frame = f'event: {ev}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n'.encode('utf-8')
                 try:
                     self.wfile.write(frame)

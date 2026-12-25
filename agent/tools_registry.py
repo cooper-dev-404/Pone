@@ -805,13 +805,16 @@ class DesignToolRegistry:
                 if str(type_details.get('text', ''))[end:].strip():
                     warnings.append('文字排版框空间不足，部分内容未显示，建议缩小字号、加宽文本框或精简文案。')
             bounds = type_details.get('bounds')
-            if bounds and len(bounds) == 4 and args.get('document_path'):
+            if bounds and len(bounds) == 4:
                 target_doc = args.get('output_path') or args.get('document_path')
-                doc_info = self.backend.inspect(target_doc)
-                w, h = doc_info.get('width') or 0, doc_info.get('height') or 0
-                left, top, right, bottom = bounds
-                if w and h and (left < 0 or top < 0 or right > w or bottom > h):
-                    warnings.append(f'文字可见范围 {bounds} 超出画布 {w}×{h}。')
+                try:
+                    doc_info = self.backend.inspect(target_doc)
+                    w, h = doc_info.get('width') or 0, doc_info.get('height') or 0
+                    left, top, right, bottom = bounds
+                    if w and h and (left < 0 or top < 0 or right > w or bottom > h):
+                        warnings.append(f'文字可见范围 {bounds} 超出画布 {w}×{h}。')
+                except Exception:
+                    pass
 
         return {
             'mode': exec_res['mode'],
