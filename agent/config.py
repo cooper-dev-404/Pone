@@ -26,6 +26,8 @@ PRICING_CNY_PER_M: dict[str, dict[str, float]] = {
     'deepseek-ai/DeepSeek-V3': {'input': 2.0, 'cache_hit': 0.5, 'output': 8.0},
     'deepseek-ai/DeepSeek-R1': {'input': 4.0, 'cache_hit': 1.0, 'output': 16.0},
     'deepseek-v3': {'input': 2.0, 'cache_hit': 0.5, 'output': 8.0},
+    'Qwen/Qwen3-VL-30B-A3B-Instruct': {'input': 2.1, 'cache_hit': 2.1, 'output': 7.2},
+    'Qwen/Qwen3-VL-32B-Instruct': {'input': 2.5, 'cache_hit': 2.5, 'output': 8.0},
     'Qwen/Qwen2.5-VL-72B-Instruct': {'input': 4.0, 'cache_hit': 4.0, 'output': 4.0},
     'qwen-vl-plus': {'input': 1.5, 'cache_hit': 1.5, 'output': 4.5},
     'qwen2.5-vl-72b-instruct': {'input': 4.0, 'cache_hit': 4.0, 'output': 4.0},
@@ -33,26 +35,33 @@ PRICING_CNY_PER_M: dict[str, dict[str, float]] = {
 }
 
 
+# 硅基流动国内站已下线的旧默认模型自动迁移表（避免老 config.json 触发 Model disabled / 404）
+SILICONFLOW_RETIRED_MODEL_MAP: dict[str, str] = {
+    'Qwen/Qwen2.5-VL-72B-Instruct': 'Qwen/Qwen3-VL-30B-A3B-Instruct',
+    'black-forest-labs/FLUX.1-schnell': 'Kwai-Kolors/Kolors',
+}
+
+
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     'deepseek': {
-        'label': 'DeepSeek 官方（主脑极低价 + 可选独立视觉）',
+        'label': 'DeepSeek 官方（主脑极低价 + 硅基流动免费/低价视觉与生图）',
         'planner_base_url': 'https://api.deepseek.com/v1',
         'planner_model': 'deepseek-chat',
         'reasoner_model': 'deepseek-reasoner',
         'vision_base_url': 'https://api.siliconflow.cn/v1',
-        'vision_model': 'Qwen/Qwen2.5-VL-72B-Instruct',
+        'vision_model': 'Qwen/Qwen3-VL-30B-A3B-Instruct',
         'image_base_url': 'https://api.siliconflow.cn/v1',
-        'image_model': 'black-forest-labs/FLUX.1-schnell',
+        'image_model': 'Kwai-Kolors/Kolors',
     },
     'siliconflow': {
-        'label': '硅基流动 SiliconFlow（单 Key 同时调用 DeepSeek + Qwen-VL + FLUX）',
+        'label': '硅基流动 SiliconFlow（单 Key 同时调用 DeepSeek + Qwen3-VL + Kolors/Qwen-Image）',
         'planner_base_url': 'https://api.siliconflow.cn/v1',
         'planner_model': 'deepseek-ai/DeepSeek-V3',
         'reasoner_model': 'deepseek-ai/DeepSeek-R1',
         'vision_base_url': 'https://api.siliconflow.cn/v1',
-        'vision_model': 'Qwen/Qwen2.5-VL-72B-Instruct',
+        'vision_model': 'Qwen/Qwen3-VL-30B-A3B-Instruct',
         'image_base_url': 'https://api.siliconflow.cn/v1',
-        'image_model': 'black-forest-labs/FLUX.1-schnell',
+        'image_model': 'Kwai-Kolors/Kolors',
     },
     'dashscope': {
         'label': '阿里云百炼 DashScope（DeepSeek-V3 + Qwen-VL-Plus）',
@@ -70,7 +79,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         'planner_model': 'deepseek/deepseek-chat-v3-0324',
         'reasoner_model': 'deepseek/deepseek-r1',
         'vision_base_url': 'https://openrouter.ai/api/v1',
-        'vision_model': 'qwen/qwen2.5-vl-72b-instruct',
+        'vision_model': 'qwen/qwen3-vl-30b-a3b-instruct',
         'image_base_url': '',
         'image_model': '',
     },
@@ -126,12 +135,13 @@ class AgentConfig:
     vision: ModelEndpoint = field(default_factory=lambda: ModelEndpoint(
         base_url='https://api.siliconflow.cn/v1',
         api_key='',
-        model='Qwen/Qwen2.5-VL-72B-Instruct',
+        model='Qwen/Qwen3-VL-30B-A3B-Instruct',
+        timeout_sec=45,
     ))
     image_gen: ModelEndpoint = field(default_factory=lambda: ModelEndpoint(
         base_url='https://api.siliconflow.cn/v1',
         api_key='',
-        model='black-forest-labs/FLUX.1-schnell',
+        model='Kwai-Kolors/Kolors',
     ))
     daemon_host: str = '127.0.0.1'
     daemon_port: int = 18421
@@ -410,11 +420,19 @@ def load_config(path: Path | None = None) -> AgentConfig:
             os.environ.get('PYIXIA_IMAGE_API_KEY') or os.environ.get('SILICONFLOW_API_KEY') or ''
         ).strip()
 
+    migrate_retired_models(cfg)
     share_same_provider_keys(cfg)
 
     if not cfg.daemon_token:
         cfg.daemon_token = secrets.token_hex(32)
     return cfg
+
+
+def migrate_retired_models(cfg: AgentConfig) -> None:
+    """将硅基流动国内站已下线的旧默认模型自动平滑升级为可用模型。"""
+    for ep in (cfg.vision, cfg.image_gen):
+        if 'siliconflow' in ep.base_url.lower() and ep.model in SILICONFLOW_RETIRED_MODEL_MAP:
+            ep.model = SILICONFLOW_RETIRED_MODEL_MAP[ep.model]
 
 
 def share_same_provider_keys(cfg: AgentConfig) -> None:

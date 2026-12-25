@@ -203,7 +203,9 @@ def _http_post_json(
             return json.loads(body)
         except urllib.error.HTTPError as err:
             raw = err.read().decode('utf-8', errors='replace')
-            last_error = ModelAPIError(f'HTTP {err.code}: {raw[:500]}')
+            model_name = payload.get('model') if isinstance(payload, dict) else ''
+            ctx = f' ({url}, model={model_name})' if model_name else f' ({url})'
+            last_error = ModelAPIError(f'HTTP {err.code}{ctx}: {raw[:500]}')
             if err.code in (429, 500, 502, 503, 504) and attempt < 2:
                 time.sleep(0.8 * (attempt + 1))
                 continue
@@ -425,25 +427,43 @@ class OpenAICompatClient:
         variants = self.generate_images(prompt, size=size, n=max(1, n))
         return variants[0]
 
-    def generate_images(self, prompt: str, size: str = '1024x1024', n: int = 1) -> list[bytes]:
-        """调用 OpenAI / 硅基流动兼容开源生图 API 返回多版本候选图字节列表。"""
+    def generate_images(
+        self,
+        prompt: str,
+        size: str = '1024x1024',
+        n: int = 1,
+        *,
+        source_image_png: bytes | None = None,
+    ) -> list[bytes]:
+        """调用 OpenAI / 硅基流动兼容开源生图与图生图编辑 API 返回多版本候选图字节列表。"""
         ep = self.config.image_gen
         if not ep.is_configured():
-            raise ModelAPIError('尚未配置生图模型 API Key（例如硅基流动 FLUX.1-schnell）。')
+            raise ModelAPIError('尚未配置生图模型 API Key（例如硅基流动 Kwai-Kolors/Kolors 或 Qwen/Qwen-Image-Edit-2509）。')
         url = f'{ep.base_url}/images/generations'
         count = max(1, min(4, int(n)))
         ssl_ctx = self._ssl_context()
         if 'siliconflow' in ep.base_url.lower():
-            # 硅基流动 FLUX 系列仅接收 {model, prompt, image_size}，不支持 batch_size；多版本时逐张请求
-            is_flux = 'flux' in ep.model.lower()
-            if is_flux or count == 1:
+            model_low = ep.model.lower()
+            is_edit_model = ('edit' in model_low) and (source_image_png is not None)
+            is_single_only = ('flux' in model_low) or ('qwen' in model_low) or ('z-image' in model_low)
+            img_data_uri = (
+                f'data:image/png;base64,{base64.b64encode(source_image_png).decode("ascii")}'
+                if source_image_png is not None
+                else None
+            )
+            if is_edit_model or is_single_only or count == 1:
                 out: list[bytes] = []
                 for _ in range(count):
                     payload: dict[str, Any] = {
                         'model': ep.model,
                         'prompt': prompt,
-                        'image_size': size,
                     }
+                    if is_edit_model and img_data_uri:
+                        payload['image'] = img_data_uri
+                    else:
+                        payload['image_size'] = size
+                        if img_data_uri:
+                            payload['image'] = img_data_uri
                     raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False, ssl_context=ssl_ctx)
                     out.extend(_decode_image_items(raw, ep.timeout_sec, ssl_context=ssl_ctx))
                 return out
@@ -453,6 +473,8 @@ class OpenAICompatClient:
                 'image_size': size,
                 'batch_size': count,
             }
+            if img_data_uri:
+                payload['image'] = img_data_uri
             raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False, ssl_context=ssl_ctx)
             return _decode_image_items(raw, ep.timeout_sec, ssl_context=ssl_ctx)
 

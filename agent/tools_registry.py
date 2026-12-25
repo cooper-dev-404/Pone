@@ -1422,12 +1422,24 @@ class DesignToolRegistry:
         is_siliconflow = 'siliconflow' in self.config.image_gen.base_url.lower()
 
         if is_siliconflow:
-            api_mode = 'generations'
-            images = self.model_client.generate_images(
-                prompt or 'clean natural background texture matching studio lighting',
-                size='1024x1024',
-                n=variants,
-            )
+            is_sf_edit = 'edit' in self.config.image_gen.model.lower()
+            if is_sf_edit:
+                rendered = self.backend.render_preview_png(document_path=doc_path, max_side=max(doc_w, doc_h))
+                canvas_png = base64.b64decode(rendered['png_base64'])
+                api_mode = 'edits'
+                images = self.model_client.generate_images(
+                    prompt or 'seamlessly remove the selected object and restore natural background',
+                    size=f'{rendered["width"]}x{rendered["height"]}',
+                    n=variants,
+                    source_image_png=canvas_png,
+                )
+            else:
+                api_mode = 'generations'
+                images = self.model_client.generate_images(
+                    prompt or 'clean natural background texture matching studio lighting',
+                    size='1024x1024',
+                    n=variants,
+                )
         else:
             rendered = self.backend.render_preview_png(document_path=doc_path, max_side=max(doc_w, doc_h))
             canvas_png = base64.b64decode(rendered['png_base64'])
