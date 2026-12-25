@@ -12,7 +12,15 @@ from typing import Any
 from urllib.parse import urlparse
 
 from . import brand_kit
-from .config import AgentConfig, PROVIDER_PRESETS, apply_planner_mode, apply_preset, daemon_log_path, save_config
+from .config import (
+    AgentConfig,
+    PROVIDER_PRESETS,
+    apply_planner_mode,
+    apply_preset,
+    daemon_log_path,
+    save_config,
+    share_same_provider_keys,
+)
 from .engine_backend import EngineBackend
 from .mcp_server import PyixiaMcpServer, generate_mcp_client_config
 from .model_client import OpenAICompatClient
@@ -341,6 +349,7 @@ class AgentRuntime:
             self.config.ca_bundle = str(patch['ca_bundle']).strip()
         if 'max_steps_per_turn' in patch:
             self.config.max_steps_per_turn = max(1, min(32, int(patch['max_steps_per_turn'])))
+        share_same_provider_keys(self.config)
         save_config(self.config)
         append_daemon_log('INFO', f'config updated (preset={self.config.provider_preset}, mode={self.config.planner_mode}, model={self.config.planner.model})')
         return self.config.to_public_dict()

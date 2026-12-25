@@ -432,22 +432,37 @@ class OpenAICompatClient:
             raise ModelAPIError('尚未配置生图模型 API Key（例如硅基流动 FLUX.1-schnell）。')
         url = f'{ep.base_url}/images/generations'
         count = max(1, min(4, int(n)))
+        ssl_ctx = self._ssl_context()
         if 'siliconflow' in ep.base_url.lower():
-            payload: dict[str, Any] = {
+            # 硅基流动 FLUX 系列仅接收 {model, prompt, image_size}，不支持 batch_size；多版本时逐张请求
+            is_flux = 'flux' in ep.model.lower()
+            if is_flux or count == 1:
+                out: list[bytes] = []
+                for _ in range(count):
+                    payload: dict[str, Any] = {
+                        'model': ep.model,
+                        'prompt': prompt,
+                        'image_size': size,
+                    }
+                    raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False, ssl_context=ssl_ctx)
+                    out.extend(_decode_image_items(raw, ep.timeout_sec, ssl_context=ssl_ctx))
+                return out
+            payload = {
                 'model': ep.model,
                 'prompt': prompt,
                 'image_size': size,
                 'batch_size': count,
             }
-        else:
-            payload = {
-                'model': ep.model,
-                'prompt': prompt,
-                'size': size,
-                'n': count,
-                'response_format': 'b64_json',
-            }
-        ssl_ctx = self._ssl_context()
+            raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False, ssl_context=ssl_ctx)
+            return _decode_image_items(raw, ep.timeout_sec, ssl_context=ssl_ctx)
+
+        payload = {
+            'model': ep.model,
+            'prompt': prompt,
+            'size': size,
+            'n': count,
+            'response_format': 'b64_json',
+        }
         raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False, ssl_context=ssl_ctx)
         return _decode_image_items(raw, ep.timeout_sec, ssl_context=ssl_ctx)
 
@@ -517,7 +532,12 @@ def _decode_image_items(
         if b64_val:
             out.append(base64.b64decode(b64_val))
         elif item.get('url'):
-            with urllib.request.urlopen(item['url'], timeout=timeout_sec, context=ssl_context) as resp:
+            dl_req = urllib.request.Request(
+                str(item['url']),
+                headers={'User-Agent': 'Pyixia-Agent/0.1'},
+                method='GET',
+            )
+            with urllib.request.urlopen(dl_req, timeout=timeout_sec, context=ssl_context) as resp:
                 out.append(resp.read())
     if not out:
         raise ModelAPIError('生图接口返回格式不支持。')

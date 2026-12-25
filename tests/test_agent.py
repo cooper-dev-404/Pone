@@ -1319,7 +1319,19 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
     def test_generative_fill_guard_generations_fallback_and_desktop_rollback(self) -> None:
         """回归验证：1) 未配生图 Key 拒绝用内容识别画新主体；2) /v1/images/edits 404 自动回退 /v1/images/generations；3) 桌面 Bridge 中途失败自动快照回滚。"""
         import base64 as _b64
-        from agent.tools_registry import _is_removal_prompt
+        from agent.config import share_same_provider_keys
+        from agent.tools_registry import _detect_image_ext, _is_removal_prompt
+
+        # 0. 同供应商自动复用 Key（例如生图填了硅基流动 Key，视觉模型留空自动复用）
+        cfg_share = AgentConfig(
+            planner=ModelEndpoint(base_url='https://api.deepseek.com/v1', api_key='sk-ds', model='deepseek-chat'),
+            vision=ModelEndpoint(base_url='https://api.siliconflow.cn/v1', api_key='', model='Qwen/Qwen2.5-VL-72B-Instruct'),
+            image_gen=ModelEndpoint(base_url='https://api.siliconflow.cn/v1', api_key='sk-sf-shared', model='black-forest-labs/FLUX.1-schnell'),
+        )
+        share_same_provider_keys(cfg_share)
+        self.assertEqual(cfg_share.vision.api_key, 'sk-sf-shared')
+        self.assertEqual(_detect_image_ext(b'\xff\xd8\xff\xe0hello'), '.jpg')
+        self.assertEqual(_detect_image_ext(b'\x89PNG\r\n\x1a\n'), '.png')
 
         # 1. 提示词意图识别
         self.assertFalse(_is_removal_prompt('一棵装饰好的圣诞树'))

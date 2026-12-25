@@ -138,12 +138,46 @@ def _is_removal_prompt(prompt: str) -> bool:
     return any(kw in text for kw in _REMOVAL_KEYWORDS)
 
 
+def _detect_image_ext(raw: bytes) -> str:
+    """按文件魔数识别图片扩展名，避免 JPEG 被保存为 .png 导致置入失败。"""
+    if len(raw) >= 3 and raw[:3] == b'\xff\xd8\xff':
+        return '.jpg'
+    if len(raw) >= 12 and raw[:4] == b'RIFF' and raw[8:12] == b'WEBP':
+        return '.webp'
+    return '.png'
+
+
 def _probe_image_size(raw: bytes, default: tuple[int, int] = (1024, 1024)) -> tuple[int, int]:
-    """零依赖探测 PNG 图片宽高，非 PNG 时尝试回退默认尺寸。"""
+    """零依赖探测 PNG / JPEG 图片宽高，未知格式回退默认尺寸。"""
     if len(raw) >= 24 and raw[:8] == b'\x89PNG\r\n\x1a\n':
         w, h = struct.unpack('>II', raw[16:24])
         if w > 0 and h > 0:
             return int(w), int(h)
+    if len(raw) >= 4 and raw[:2] == b'\xff\xd8':
+        i = 2
+        n = len(raw)
+        while i + 4 < n:
+            if raw[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and raw[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = raw[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 2 > n:
+                break
+            seg_len = struct.unpack('>H', raw[i:i + 2])[0]
+            if seg_len < 2 or i + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and seg_len >= 7:
+                h, w = struct.unpack('>HH', raw[i + 3:i + 7])
+                if w > 0 and h > 0:
+                    return int(w), int(h)
+            i += seg_len
     return default
 
 
@@ -1296,7 +1330,7 @@ class DesignToolRegistry:
         img_bytes = self.model_client.generate_image(prompt, size=size)
         gen_dir = self.backend.bridge_workspace_dir() or (agent_home() / 'generated')
         gen_dir.mkdir(parents=True, exist_ok=True)
-        asset_path = gen_dir / f'{batch_export.component(layer_name)}-{abs(hash(prompt)) % 100000:05d}.png'
+        asset_path = gen_dir / f'{batch_export.component(layer_name)}-{abs(hash(prompt)) % 100000:05d}{_detect_image_ext(img_bytes)}'
         asset_path.write_bytes(img_bytes)
         commands = [
             ('file.placeEmbedded', {'path': str(asset_path), 'scale': scale, 'smartObject': True}),
@@ -1382,33 +1416,43 @@ class DesignToolRegistry:
                 'non_destructive': True,
             }
 
-        # 外部低价开源生图编辑 API：优先 /v1/images/edits，若供应商（如硅基流动 FLUX）仅支持 /v1/images/generations 则自动无缝回退并按选区置入蒙版
+        # 外部低价开源生图编辑 API：硅基流动直走 /v1/images/generations；其他供应商优先 /v1/images/edits，遇 400/404/405/501 自动回退 /v1/images/generations
         info = self.backend.inspect(doc_path)
         doc_w, doc_h = int(info['width']), int(info['height'])
-        rendered = self.backend.render_preview_png(document_path=doc_path, max_side=max(doc_w, doc_h))
-        canvas_png = base64.b64decode(rendered['png_base64'])
-        mask_png = build_rect_mask_png(int(rendered['width']), int(rendered['height']), (x, y, w, h), invert=False)
-        ref_png = None
-        if args.get('reference_image_path'):
-            ref_png = resolve_user_path(args['reference_image_path'], must_exist=True).read_bytes()
+        is_siliconflow = 'siliconflow' in self.config.image_gen.base_url.lower()
 
-        api_mode = 'edits'
-        try:
-            images = self.model_client.edit_image(
-                canvas_png,
-                mask_png,
-                prompt or 'seamlessly remove object and restore natural background texture',
-                size=f'{rendered["width"]}x{rendered["height"]}',
+        if is_siliconflow:
+            api_mode = 'generations'
+            images = self.model_client.generate_images(
+                prompt or 'clean natural background texture matching studio lighting',
+                size='1024x1024',
                 n=variants,
-                reference_png=ref_png,
             )
-        except Exception as edit_err:
-            err_s = str(edit_err)
-            if prompt and any(code in err_s for code in ('HTTP 400', 'HTTP 404', 'HTTP 405', 'HTTP 501')):
-                api_mode = 'generations'
-                images = self.model_client.generate_images(prompt, size='1024x1024', n=variants)
-            else:
-                raise
+        else:
+            rendered = self.backend.render_preview_png(document_path=doc_path, max_side=max(doc_w, doc_h))
+            canvas_png = base64.b64decode(rendered['png_base64'])
+            mask_png = build_rect_mask_png(int(rendered['width']), int(rendered['height']), (x, y, w, h), invert=False)
+            ref_png = None
+            if args.get('reference_image_path'):
+                ref_png = resolve_user_path(args['reference_image_path'], must_exist=True).read_bytes()
+
+            api_mode = 'edits'
+            try:
+                images = self.model_client.edit_image(
+                    canvas_png,
+                    mask_png,
+                    prompt or 'seamlessly remove object and restore natural background texture',
+                    size=f'{rendered["width"]}x{rendered["height"]}',
+                    n=variants,
+                    reference_png=ref_png,
+                )
+            except Exception as edit_err:
+                err_s = str(edit_err)
+                if prompt and any(code in err_s for code in ('HTTP 400', 'HTTP 404', 'HTTP 405', 'HTTP 501')):
+                    api_mode = 'generations'
+                    images = self.model_client.generate_images(prompt, size='1024x1024', n=variants)
+                else:
+                    raise
 
         gen_dir = self.backend.bridge_workspace_dir() or (agent_home() / 'generated')
         gen_dir.mkdir(parents=True, exist_ok=True)
@@ -1417,7 +1461,7 @@ class DesignToolRegistry:
         commands = []
         for idx, img_bytes in enumerate(images, 1):
             layer_name = f'生成式填充 · 版本{idx}'
-            asset = gen_dir / f'genfill-{run_tag}-v{idx}.png'
+            asset = gen_dir / f'genfill-{run_tag}-v{idx}{_detect_image_ext(img_bytes)}'
             asset.write_bytes(img_bytes)
             if api_mode == 'generations':
                 # 纯文生图结果按实际像素尺寸居中缩放覆盖目标 rect
@@ -1472,7 +1516,14 @@ class DesignToolRegistry:
         if target_w < src_w or target_h < src_h or (target_w == src_w and target_h == src_h):
             raise ValueError(f'扩图目标尺寸 {target_w}×{target_h} 必须大于原画布 {src_w}×{src_h}。')
         ox, oy = compute_anchor_origin(src_w, src_h, target_w, target_h, anchor)
-        use_api = (engine == 'api') or (engine == 'auto' and self.config.image_gen.is_configured())
+        use_api = (
+            (engine == 'api')
+            or (
+                engine == 'auto'
+                and self.config.image_gen.is_configured()
+                and 'siliconflow' not in self.config.image_gen.base_url.lower()
+            )
+        )
 
         if not use_api:
             # 1. 无损扩画布（透明扩展区）；2. 新建独立像素外延层；3. 选中原图区反选得到纯外延区并跨层取样填充

@@ -410,15 +410,25 @@ def load_config(path: Path | None = None) -> AgentConfig:
             os.environ.get('PYIXIA_IMAGE_API_KEY') or os.environ.get('SILICONFLOW_API_KEY') or ''
         ).strip()
 
-    # 若视觉/生图同属一个供应商且未单独设 Key，则自动复用 planner Key
-    if not cfg.vision.api_key and cfg.vision.base_url == cfg.planner.base_url and cfg.planner.api_key:
-        cfg.vision.api_key = cfg.planner.api_key
-    if not cfg.image_gen.api_key and cfg.image_gen.base_url == cfg.planner.base_url and cfg.planner.api_key:
-        cfg.image_gen.api_key = cfg.planner.api_key
+    share_same_provider_keys(cfg)
 
     if not cfg.daemon_token:
         cfg.daemon_token = secrets.token_hex(32)
     return cfg
+
+
+def share_same_provider_keys(cfg: AgentConfig) -> None:
+    """任意两个端点指向同一供应商 Base URL 且一方留空 Key 时自动复用。"""
+    endpoints = (cfg.planner, cfg.vision, cfg.image_gen)
+    by_url: dict[str, str] = {}
+    for ep in endpoints:
+        url = ep.base_url.strip().rstrip('/').lower()
+        if url and ep.api_key.strip() and url not in by_url:
+            by_url[url] = ep.api_key.strip()
+    for ep in endpoints:
+        url = ep.base_url.strip().rstrip('/').lower()
+        if url and not ep.api_key.strip() and url in by_url:
+            ep.api_key = by_url[url]
 
 
 def save_config(cfg: AgentConfig, path: Path | None = None) -> Path:
