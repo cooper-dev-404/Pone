@@ -115,6 +115,51 @@ def _compact_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+CORE_RESIDENT_TOOLS = (
+    'adjust_layer_color',
+    'command_batch',
+    'doc_summary',
+    'edit_text_layer',
+    'retouch_region',
+    'set_layer_props',
+    'snapshot_undo',
+)
+
+
+def _progressive_meta_tools() -> list[dict[str, Any]]:
+    return [
+        {
+            'type': 'function',
+            'function': {
+                'name': 'describe_tool',
+                'description': '查询专业扩展工具的精确参数定义（调用 run_tool 前按需查询）',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'names': {'type': 'array', 'items': {'type': 'string'}},
+                    },
+                    'required': ['names'],
+                },
+            },
+        },
+        {
+            'type': 'function',
+            'function': {
+                'name': 'run_tool',
+                'description': '执行系统提示词目录中列出的专业扩展工具（如批量导出、字体/断链检查、生成式填充/扩图、抠图、超分、品牌规范等）',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'name': {'type': 'string'},
+                        'arguments': {'type': 'object'},
+                    },
+                    'required': ['name', 'arguments'],
+                },
+            },
+        },
+    ]
+
+
 class DesignToolRegistry:
     """统一管理 P一下 的 26 个核心设计工具，提供 MCP 与 OpenAI Function Calling 双视图。"""
 
@@ -150,6 +195,46 @@ class DesignToolRegistry:
         if not include_image_gen:
             specs = [s for s in specs if s.name != 'place_generated_layer']
         return [spec.to_openai_tool(compact=compact) for spec in specs]
+
+    def openai_tools_progressive(self, *, include_vision: bool = True) -> list[dict[str, Any]]:
+        """渐进披露静态工具前缀：仅常驻 7~8 个高频核心工具 + describe_tool/run_tool，砍 ~75% 工具 Token 且全程不破坏 KV-Cache。"""
+        resident_names = list(CORE_RESIDENT_TOOLS)
+        if include_vision and 'canvas_observe' in self._tools:
+            resident_names.append('canvas_observe')
+        resident_names.sort()
+        tools = [self._tools[n].to_openai_tool(compact=True) for n in resident_names if n in self._tools]
+        tools.extend(_progressive_meta_tools())
+        return tools
+
+    def specialist_catalog_prompt(self) -> str:
+        """生成固定字母序的一行式专业扩展工具目录（嵌入静态系统提示词，保证 KV-Cache 前缀 100% 稳定）。"""
+        excluded = set(CORE_RESIDENT_TOOLS) | {'canvas_observe'}
+        lines: list[str] = []
+        for spec in self.list_specs():
+            if spec.name in excluded:
+                short_desc = spec.description.split('。', 1)[0].split('（', 1)[0]
+                if len(short_desc) > 34:
+                    short_desc = short_desc[:34]
+                req = spec.input_schema.get('required') or []
+                req_s = f' 必填:{",".join(req)}' if req else ''
+                lines.append(f'- `{spec.name}`: {short_desc}{req_s}')
+        return '\n'.join(lines)
+
+    def describe_tools(self, names: list[str]) -> dict[str, Any]:
+        found: dict[str, Any] = {}
+        missing: list[str] = []
+        for raw in names[:10]:
+            name = str(raw).strip()
+            spec = self.get(name)
+            if spec is None:
+                missing.append(name)
+            else:
+                found[name] = spec.to_openai_tool(compact=True)['function']
+        out: dict[str, Any] = {'tools': found}
+        if missing:
+            out['unknown_tools'] = missing
+            out['available_specialist_tools'] = [s.name for s in self.list_specs() if s.name not in CORE_RESIDENT_TOOLS]
+        return out
 
     def mcp_tools(self) -> list[dict[str, Any]]:
         return [spec.to_mcp_tool() for spec in self.list_specs()]

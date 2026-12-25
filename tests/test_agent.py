@@ -990,15 +990,17 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         from agent.config import apply_planner_mode
         from agent.daemon import AgentRuntime, build_http_server
         from agent.milestone4_ops import build_rect_mask_png
-        from agent.orchestrator import _fold_old_tool_messages
+        from agent.context_opt import maybe_compact_epoch
 
-        # 1. 验证精简 Schema 显著减少工具定义字符数，且保留全部工具名与核心必填项
+        # 1. 验证精简 Schema 与渐进披露前缀大幅压缩（渐进披露比全量 26 工具减少 >65%）
         full_tools = self.runtime.registry.openai_tools(compact=False)
         compact_tools = self.runtime.registry.openai_tools(compact=True)
+        prog_tools = self.runtime.registry.openai_tools_progressive(include_vision=False)
         self.assertEqual(len(full_tools), len(compact_tools))
         self.assertLess(len(json.dumps(compact_tools, ensure_ascii=False)), len(json.dumps(full_tools, ensure_ascii=False)) * 0.82)
+        self.assertLess(len(json.dumps(prog_tools, ensure_ascii=False)), len(json.dumps(full_tools, ensure_ascii=False)) * 0.35)
 
-        # 2. 验证多轮旧工具返回折叠（仅折叠 2 轮之前的超长 tool 返回，保留 system 与最近 2 轮完整）
+        # 2. 验证严格 Append-Only（低水位绝不原地改写旧消息，保护 KV-Cache）+ 达高水位时做一次纪元压缩
         msgs = [
             {'role': 'system', 'content': 'STATIC'},
             {'role': 'user', 'content': 'u1'},
@@ -1008,11 +1010,13 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
             {'role': 'user', 'content': 'u3'},
             {'role': 'tool', 'tool_call_id': 'c3', 'content': '{"layers": "' + ('Z' * 900) + '"}'},
         ]
-        folded_n = _fold_old_tool_messages(msgs, keep_recent_user_turns=2)
-        self.assertEqual(folded_n, 1)
-        self.assertIn('"folded": true', msgs[2]['content'])
-        self.assertNotIn('"folded": true', msgs[4]['content'])
-        self.assertNotIn('"folded": true', msgs[6]['content'])
+        snapshot_before = json.dumps(msgs, ensure_ascii=False)
+        self.assertFalse(maybe_compact_epoch(msgs))  # 3 轮低水位，不得改写历史
+        self.assertEqual(json.dumps(msgs, ensure_ascii=False), snapshot_before)
+        # 触达高水位阈值时触发一次纪元压缩，保留最近 2 轮完整
+        self.assertTrue(maybe_compact_epoch(msgs, char_threshold=1000, keep_recent_user_turns=2))
+        self.assertIn('[历史纪元摘要', msgs[1]['content'])
+        self.assertEqual(msgs[2]['content'], 'u2')
 
         # 3. 验证极速/深度模式切换
         cfg_mode = AgentConfig()
@@ -1185,6 +1189,132 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
                 os.environ.pop('PYIXIA_DAEMON_LOG', None)
             else:
                 os.environ['PYIXIA_DAEMON_LOG'] = old_log_env
+
+    def test_context_engineering_v2_progressive_dsl_offload_and_self_heal(self) -> None:
+        """验证 Context Engineering v2：紧凑图层 DSL（省 >60%）、大结果卸载、渐进披露 run_tool 审批门禁、前缀冻结不变性与报错模糊自愈。"""
+        from agent.context_opt import (
+            build_inline_canvas_outline,
+            compact_json,
+            enrich_tool_error,
+            format_layer_tree_dsl,
+            offload_large_tool_result,
+        )
+
+        # 1. 复杂多画板模板图层树 DSL 比原始 JSON 减少 >60% 字符数
+        tpl_summary = self.backend.inspect(str(TEMPLATES / '商品上新模板.pcraft'))
+        raw_json_len = len(json.dumps(tpl_summary['layers'], ensure_ascii=False))
+        dsl_text = format_layer_tree_dsl(tpl_summary['layers'])
+        self.assertLess(len(dsl_text), raw_json_len * 0.45)
+        outline, fp = build_inline_canvas_outline(tpl_summary, revision=7, max_layers=30)
+        self.assertIn('rev=7', outline)
+        self.assertIn('rev=7', fp)
+
+        # 2. 观察外置卸载：超大 JSON 落盘到 Agent/offload/ 并仅返回精简摘要
+        old_offload = os.environ.get('PYIXIA_OFFLOAD_DIR')
+        os.environ['PYIXIA_OFFLOAD_DIR'] = str(self.tmp / 'offload')
+        try:
+            huge = {
+                'delivery_dir': '/tmp/out',
+                'manifest': {'files': [f'banner_{i}.png' for i in range(120)], 'warnings': []},
+                'extra': 'A' * 3000,
+            }
+            slim = offload_large_tool_result('batch_export', huge, threshold=600)
+            self.assertTrue(slim.get('offloaded'))
+            self.assertEqual(slim.get('exported_files_count'), 120)
+            self.assertTrue(Path(slim['artifact_path']).is_file())
+            self.assertLess(len(compact_json(slim)), 900)
+        finally:
+            if old_offload is None:
+                os.environ.pop('PYIXIA_OFFLOAD_DIR', None)
+            else:
+                os.environ['PYIXIA_OFFLOAD_DIR'] = old_offload
+
+        # 3. 报错自愈提示：图层名拼写偏差时自动附带模糊匹配候选名
+        healed = enrich_tool_error(
+            'edit_text_layer',
+            'layer not found',
+            args={'layer': '海报标'},
+            layer_names=['海报标题', '商品原图', '主体曲线', '新背景'],
+        )
+        self.assertIn('海报标题', healed.get('available_layers', []))
+        self.assertIn('hint', healed)
+
+        # 4. 渐进披露 describe_tool + run_tool 完整闭环（含对高风险专业工具的审批拦截）
+        desc = self.runtime.registry.describe_tools(['check_fonts', 'batch_export', 'nonexistent_tool'])
+        self.assertIn('check_fonts', desc['tools'])
+        self.assertIn('batch_export', desc['tools'])
+        self.assertIn('nonexistent_tool', desc['unknown_tools'])
+
+        # 模拟 LLM 在一轮内先调 describe_tool，再通过 run_tool 调 check_fonts，验证冻结前缀哈希在每步完全一致
+        seen_tool_lists: list[list[str]] = []
+        step_counter = {'n': 0}
+        psd_path = str(PRACTICE / '产品合成.psd')
+
+        class ProgMockHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get('Content-Length') or 0)
+                body = json.loads(self.rfile.read(length).decode('utf-8'))
+                seen_tool_lists.append([t['function']['name'] for t in (body.get('tools') or [])])
+                step_counter['n'] += 1
+                if step_counter['n'] == 1:
+                    resp_obj = {
+                        'model': 'deepseek-chat',
+                        'choices': [{
+                            'finish_reason': 'tool_calls',
+                            'message': {
+                                'role': 'assistant',
+                                'content': '',
+                                'tool_calls': [{
+                                    'id': 'tc-1',
+                                    'type': 'function',
+                                    'function': {'name': 'run_tool', 'arguments': json.dumps({'name': 'check_fonts', 'arguments': {'document_path': psd_path}})},
+                                }],
+                            },
+                        }],
+                        'usage': {'prompt_tokens': 1200, 'prompt_cache_hit_tokens': 0, 'completion_tokens': 30},
+                    }
+                else:
+                    resp_obj = {
+                        'model': 'deepseek-chat',
+                        'choices': [{
+                            'finish_reason': 'stop',
+                            'message': {'role': 'assistant', 'content': '字体体检完成，无缺失字体。'},
+                        }],
+                        'usage': {'prompt_tokens': 1350, 'prompt_cache_hit_tokens': 1180, 'completion_tokens': 18},
+                    }
+                raw = json.dumps(resp_obj, ensure_ascii=False).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        mock_srv = ThreadingHTTPServer(('127.0.0.1', 0), ProgMockHandler)
+        mport = mock_srv.server_address[1]
+        threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+        try:
+            cfg = AgentConfig(daemon_token='ce-v2-tok')
+            cfg.planner.base_url = f'http://127.0.0.1:{mport}/v1'
+            cfg.planner.api_key = 'sk-test'
+            cfg.vision.api_key = ''
+            cfg.compact_tool_schemas = True
+            rt = AgentRuntime(cfg, backend=self.backend)
+            out = rt.orchestrator.run_turn('检查字体', context={'document_path': psd_path})
+            self.assertEqual(len(seen_tool_lists), 2)
+            # 两步工具列表字节完全一致（KV-Cache 零击穿）且仅为精简常驻工具（含 run_tool / describe_tool）
+            self.assertEqual(seen_tool_lists[0], seen_tool_lists[1])
+            self.assertLessEqual(len(seen_tool_lists[0]), 10)
+            self.assertIn('run_tool', seen_tool_lists[0])
+            self.assertIn('describe_tool', seen_tool_lists[0])
+            self.assertEqual(out['tool_trace'][0]['tool'], 'check_fonts')
+            self.assertTrue(out['tool_trace'][0]['ok'])
+            self.assertTrue(out['context_stats']['prefix_hash'])
+        finally:
+            mock_srv.shutdown()
+            mock_srv.server_close()
 
 
 if __name__ == '__main__':

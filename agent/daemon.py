@@ -428,6 +428,7 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
                     'log_tail': read_daemon_log_tail(80),
                     'status': runtime.backend.status(),
                     'config': runtime.config.to_public_dict(),
+                    'context_telemetry': runtime.orchestrator.context_telemetry(),
                 })
                 return
             if path == '/api/tools':
@@ -466,6 +467,25 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
                 except Exception as err:
                     append_daemon_log('ERROR', f'/api/config failed: {err}')
                     self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(err)})
+                return
+
+            if path == '/api/test-connection':
+                target = str(body.get('target') or 'planner')
+                ep = getattr(runtime.config, target, None)
+                if ep is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {'ok': False, 'error': f'未知端点：{target}'})
+                    return
+                try:
+                    turn = runtime.model_client.chat(
+                        messages=[{'role': 'user', 'content': 'ping'}],
+                        tools=None,
+                        endpoint=ep,
+                        temperature=0.0,
+                    )
+                    self._send_json(HTTPStatus.OK, {'ok': True, 'model': turn.model, 'reply': turn.content[:60]})
+                except Exception as err:
+                    append_daemon_log('ERROR', f'/api/test-connection({target}) failed: {err}')
+                    self._send_json(HTTPStatus.OK, {'ok': False, 'error': str(err)})
                 return
 
             if path == '/api/sessions/new':
