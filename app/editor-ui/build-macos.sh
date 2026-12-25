@@ -111,13 +111,33 @@ export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
 export CARGO_PROFILE_RELEASE_STRIP=debuginfo
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
-cargo +"$toolchain" build --locked --release --jobs 4 -p photocraft --features heif
+cargo +"$toolchain" build --locked --release --jobs 4 -p photocraft --features heif -p photocraft-cli
 
 mkdir -p -- "$edition"
 staging="$(mktemp -d "$destination_dir/.pyixia-build.XXXXXX")"
 bundle="$staging/P一下.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/Licenses"
 install -m755 "$CARGO_TARGET_DIR/release/photocraft" "$bundle/Contents/MacOS/photocraft"
+install -m755 "$CARGO_TARGET_DIR/release/photocraft-cli" "$bundle/Contents/MacOS/photocraft-cli"
+cat > "$bundle/Contents/MacOS/pyixia-mcp" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+macos_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+res_dir="$(cd -- "$macos_dir/../Resources" && pwd)"
+export PYTHONPATH="$res_dir${PYTHONPATH:+:$PYTHONPATH}"
+export LAYERLIGHT_CLI="$macos_dir/photocraft-cli"
+exec python3 -m agent mcp "$@"
+SH
+chmod 755 "$bundle/Contents/MacOS/pyixia-mcp"
+
+repo_root="$(cd -- "$here/../.." && pwd)"
+cp -R "$repo_root/agent" "$bundle/Contents/Resources/agent"
+mkdir -p "$bundle/Contents/Resources/tools" "$bundle/Contents/Resources/app/profile" "$bundle/Contents/Resources/docs"
+cp -- "$repo_root/tools/"*.py "$repo_root/tools/batch_recipe.json" "$bundle/Contents/Resources/tools/"
+cp -- "$repo_root/app/profile/"*.json "$bundle/Contents/Resources/app/profile/"
+cp -- "$repo_root/docs/photoshop-coverage.csv" "$bundle/Contents/Resources/docs/"
+find "$bundle/Contents/Resources" -name '__pycache__' -type d -prune -exec rm -rf {} +
+
 cp -- "$here/Info.plist" "$bundle/Contents/Info.plist"
 plutil -insert LSEnvironment -xml '<dict/>' "$bundle/Contents/Info.plist"
 plutil -insert LSEnvironment.PHOTOCRAFT_CONFIG_DIR -string "$state/profiles/$version-ui" "$bundle/Contents/Info.plist"

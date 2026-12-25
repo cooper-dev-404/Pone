@@ -1,6 +1,345 @@
+diff --git a/apps/photocraft/src/agent_bridge.rs b/apps/photocraft/src/agent_bridge.rs
+new file mode 100644
+index 0000000..ba3f412
+--- /dev/null
++++ b/apps/photocraft/src/agent_bridge.rs
+@@ -0,0 +1,183 @@
++//! P一下 内置 Control Server 自动发现文件（`control.json`）与随包 AI 守护进程生命周期管理。
++
++use std::net::{TcpListener, TcpStream};
++use std::path::{Path, PathBuf};
++use std::process::{Child, Command, Stdio};
++use std::time::Duration;
++
++use serde_json::json;
++
++/// 持有随应用拉起的守护进程与 `control.json` 路径，在应用退出时自动清理。
++pub struct AgentLifecycle {
++    control_file: Option<PathBuf>,
++    daemon: Option<Child>,
++}
++
++impl Drop for AgentLifecycle {
++    fn drop(&mut self) {
++        if let Some(child) = self.daemon.as_mut() {
++            let _ = child.kill();
++            let _ = child.wait();
++        }
++        if let Some(path) = &self.control_file {
++            let _ = std::fs::remove_file(path);
++        }
++    }
++}
++
++fn state_dir() -> Option<PathBuf> {
++    if let Ok(override_dir) = std::env::var("LAYERLIGHT_HOME")
++        && !override_dir.trim().is_empty()
++    {
++        return Some(PathBuf::from(override_dir));
++    }
++    let home = std::env::var_os("HOME").map(PathBuf::from)?;
++    if cfg!(target_os = "macos") {
++        Some(home.join("Library").join("Application Support").join("Layerlight Workbench"))
++    } else {
++        Some(home.join(".local").join("share").join("layerlight-workbench"))
++    }
++}
++
++fn control_info_path() -> Option<PathBuf> {
++    if let Ok(override_path) = std::env::var("PYIXIA_CONTROL_INFO")
++        && !override_path.trim().is_empty()
++    {
++        return Some(PathBuf::from(override_path));
++    }
++    state_dir().map(|d| d.join("control.json"))
++}
++
++fn write_private_file(path: &Path, content: &str) -> std::io::Result<()> {
++    if let Some(parent) = path.parent() {
++        std::fs::create_dir_all(parent)?;
++    }
++    let tmp = path.with_extension("json.tmp");
++    #[cfg(unix)]
++    {
++        use std::io::Write as _;
++        use std::os::unix::fs::OpenOptionsExt as _;
++        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
++        f.write_all(content.as_bytes())?;
++    }
++    #[cfg(not(unix))]
++    {
++        std::fs::write(&tmp, content)?;
++    }
++    std::fs::rename(tmp, path)
++}
++
++/// 若未显式开启 `--control` 且用户允许智能体控制，则自动绑定本机随机空闲端口，
++/// 让内置「AI 助手」与外部 MCP 智能体都能实时驱动当前画布。
++pub fn ensure_control_listener(
++    existing: Option<(TcpListener, String, photocraft_automation::workspace::AuthorizedWorkspace)>,
++    allow_agent_control: bool,
++) -> (Option<(TcpListener, String, photocraft_automation::workspace::AuthorizedWorkspace)>, Option<PathBuf>) {
++    if !allow_agent_control || std::env::var("PYIXIA_DISABLE_AGENT").ok().as_deref() == Some("1") {
++        return (existing, None);
++    }
++    let (listener, token, workspace) = match existing {
++        Some(ctrl) => ctrl,
++        None => {
++            let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else {
++                return (None, None);
++            };
++            let Ok(token) = photocraft_automation::security::generate_token() else {
++                return (None, None);
++            };
++            let workspace = photocraft_automation::workspace::AuthorizedWorkspace::default();
++            (listener, token, workspace)
++        }
++    };
++
++    let mut written: Option<PathBuf> = None;
++    if let Ok(addr) = listener.local_addr()
++        && let Some(path) = control_info_path()
++    {
++        let payload = json!({
++            "pid": std::process::id(),
++            "host": "127.0.0.1",
++            "port": addr.port(),
++            "token": token,
++            "version": "0.23.1",
++        });
++        if let Ok(text) = serde_json::to_string_pretty(&payload)
++            && write_private_file(&path, &(text + "\n")).is_ok()
++        {
++            written = Some(path);
++        }
++    }
++    (Some((listener, token, workspace)), written)
++}
++
++fn find_agent_root() -> Option<PathBuf> {
++    if let Ok(override_root) = std::env::var("PYIXIA_AGENT_ROOT") {
++        let p = PathBuf::from(override_root);
++        if p.join("agent").join("__main__.py").is_file() {
++            return Some(p);
++        }
++    }
++    if let Ok(exe) = std::env::current_exe()
++        && let Some(macos_dir) = exe.parent()
++    {
++        // macOS Bundle: P一下.app/Contents/MacOS/photocraft -> Contents/Resources/
++        if let Some(contents) = macos_dir.parent() {
++            let resources = contents.join("Resources");
++            if resources.join("agent").join("__main__.py").is_file() {
++                return Some(resources);
++            }
++        }
++        // 开发环境：当前工作目录
++        if let Ok(cwd) = std::env::current_dir()
++            && cwd.join("agent").join("__main__.py").is_file()
++        {
++            return Some(cwd);
++        }
++    }
++    None
++}
++
++fn bundled_cli_path() -> Option<PathBuf> {
++    let exe = std::env::current_exe().ok()?;
++    let candidate = exe.parent()?.join("photocraft-cli");
++    candidate.is_file().then_some(candidate)
++}
++
++fn daemon_already_running(port: u16) -> bool {
++    TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(120)).is_ok()
++}
++
++/// 若本机助手服务尚未运行且能找到随包 `agent/` 模块，则在后台自动启动。
++pub fn start_bundled_daemon(control_file: Option<PathBuf>) -> AgentLifecycle {
++    if std::env::var("PYIXIA_DISABLE_AGENT").ok().as_deref() == Some("1") {
++        return AgentLifecycle { control_file, daemon: None };
++    }
++    let port = std::env::var("PYIXIA_AGENT_PORT")
++        .ok()
++        .and_then(|s| s.parse::<u16>().ok())
++        .filter(|p| *p > 0)
++        .unwrap_or(18421);
++
++    if daemon_already_running(port) {
++        return AgentLifecycle { control_file, daemon: None };
++    }
++    let Some(agent_root) = find_agent_root() else {
++        return AgentLifecycle { control_file, daemon: None };
++    };
++
++    let mut cmd = Command::new("python3");
++    cmd.args(["-m", "agent", "serve", "--port", &port.to_string()])
++        .current_dir(&agent_root)
++        .env("PYTHONPATH", &agent_root)
++        .stdin(Stdio::null())
++        .stdout(Stdio::null())
++        .stderr(Stdio::null());
++    if let Some(ctrl) = &control_file {
++        cmd.env("PYIXIA_CONTROL_INFO", ctrl);
++    }
++    if let Some(cli) = bundled_cli_path() {
++        cmd.env("LAYERLIGHT_CLI", cli);
++    }
++    let child = cmd.spawn().ok();
++    AgentLifecycle { control_file, daemon: child }
++}
+diff --git a/apps/photocraft/src/main.rs b/apps/photocraft/src/main.rs
+index b7622e2..20e2bad 100644
+--- a/apps/photocraft/src/main.rs
++++ b/apps/photocraft/src/main.rs
+@@ -29,6 +29,7 @@
+ #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ 
++mod agent_bridge;
+ mod app_dirs;
+ mod app_icon;
+ mod appearance;
+@@ -151,7 +152,7 @@ fn native_options(custom_titlebar: bool) -> eframe::NativeOptions {
+     eframe::NativeOptions {
+         viewport: viewport
+             .with_app_id(APP_ID)
+-            .with_title("PhotoCraft")
++            .with_title(photocraft_ui_egui::APP_NAME)
+             .with_inner_size([1440.0, 900.0])
+             .with_min_inner_size(photocraft_ui_egui::MIN_WINDOW_SIZE)
+             .with_drag_and_drop(true)
+@@ -398,7 +399,9 @@ fn main() -> eframe::Result {
+     let _ = (new_instance, &launch_options);
+ 
+     // Bind and authenticate the authorized control listener before display/GPU initialization.
+-    let control = control_setup(control_port, auth, &automation);
++    let allow_agent_control = integrations(services::prefs_file().as_deref()).allow_agent_control;
++    let (control, control_file) = agent_bridge::ensure_control_listener(control_setup(control_port, auth, &automation), allow_agent_control);
++    let _agent_lifecycle = agent_bridge::start_bundled_daemon(control_file);
+ 
+     #[cfg(target_os = "linux")]
+     let native_session = linux_libs::session_from_env(|name| std::env::var(name).ok());
+@@ -495,7 +498,7 @@ fn main() -> eframe::Result {
+     let created_in_callback = app_created.clone();
+     let started_sentinel = sentinel.clone();
+     let result = eframe::run_native(
+-        "PhotoCraft",
++        photocraft_ui_egui::APP_NAME,
+         options,
+         Box::new(move |cc| {
+             created_in_callback.store(true, std::sync::atomic::Ordering::Relaxed);
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index a8cf267..13033a3 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -44,6 +44,7 @@ impl PhotocraftApp {
+             session,
+             ui: UiState::default(),
+             services,
++            agent_panel: panels::agent_panel::AgentPanelState::default(),
+             canvases: HashMap::new(),
+             navigator_textures: HashMap::new(),
+             display_memo: HashMap::new(),
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index 1b51f3a..a2b8069 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -300,6 +300,14 @@ impl PhotocraftApp {
+         if (chrome || tabbed_in) && self.ui.panels.menu_bar {
+             panels::title_bar(self, ui);
+         }
++        if !ctx.egui_wants_keyboard_input()
++            && ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::A))
++        {
++            self.agent_panel.open = !self.agent_panel.open;
++        }
++        if chrome || tabbed_in {
++            panels::agent_panel::show(self, ui);
++        }
+         // Home is only the menu bar and the Home content; the saved panel prefs are untouched.
+         let home = self.home_screen_up();
+         if ((chrome && self.ui.panels.options_bar) || tabbed_in) && !home {
+diff --git a/crates/ui-egui/src/canvas/start_screen.rs b/crates/ui-egui/src/canvas/start_screen.rs
+index b033500..cfd2486 100644
+--- a/crates/ui-egui/src/canvas/start_screen.rs
++++ b/crates/ui-egui/src/canvas/start_screen.rs
+@@ -55,9 +55,9 @@ fn render_start_actions_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, avail_w:
+         let (new_rect, new_resp) = ui.allocate_exact_size(egui::vec2(btn_w, 32.0), Sense::click());
+         new_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, new_label));
+         let new_resp = new_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+-        let new_bg = if new_resp.hovered() { egui::Color32::from_rgb(41, 131, 245) } else { egui::Color32::from_rgb(26, 115, 232) };
++        let new_bg = if new_resp.hovered() { t.primary_bg.lerp_to_gamma(t.primary_text, 0.10) } else { t.primary_bg };
+         ui.painter().rect_filled(new_rect, 4.0, new_bg);
+-        ui.painter().text(new_rect.center(), egui::Align2::CENTER_CENTER, new_label, crate::theme::semibold(13.0), egui::Color32::WHITE);
++        ui.painter().text(new_rect.center(), egui::Align2::CENTER_CENTER, new_label, crate::theme::semibold(13.0), t.primary_text);
+         if new_resp.clicked() {
+             let fields = app.new_document_fields();
+             app.ui.open_dialog(crate::state::DialogKind::NewDocument, fields);
+@@ -91,9 +91,9 @@ fn render_start_rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, rail_w: f32) {
+     let (new_rect, new_resp) = ui.allocate_exact_size(egui::vec2(rail_w.min(130.0), 32.0), Sense::click());
+     new_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, new_label));
+     let new_resp = new_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+-    let new_bg = if new_resp.hovered() { egui::Color32::from_rgb(41, 131, 245) } else { egui::Color32::from_rgb(26, 115, 232) };
++    let new_bg = if new_resp.hovered() { t.primary_bg.lerp_to_gamma(t.primary_text, 0.10) } else { t.primary_bg };
+     ui.painter().rect_filled(new_rect, 4.0, new_bg);
+-    ui.painter().text(new_rect.center(), egui::Align2::CENTER_CENTER, new_label, crate::theme::semibold(13.0), egui::Color32::WHITE);
++    ui.painter().text(new_rect.center(), egui::Align2::CENTER_CENTER, new_label, crate::theme::semibold(13.0), t.primary_text);
+     if new_resp.clicked() {
+         let fields = app.new_document_fields();
+         app.ui.open_dialog(crate::state::DialogKind::NewDocument, fields);
+@@ -199,18 +199,15 @@ fn render_start_content(app: &mut PhotocraftApp, ui: &mut egui::Ui, recent: &[St
+     let t = crate::theme::Tokens::get(ui.ctx());
+     ui.add_space(8.0);
+ 
+-    // Top Row: [01] PhotoCraft
+     ui.horizontal(|ui| {
+-        let badge_size = egui::vec2(24.0, 19.0);
+-        let (badge_rect, _) = ui.allocate_exact_size(badge_size, Sense::hover());
+-        ui.painter().rect_filled(badge_rect, 3.0, egui::Color32::from_rgb(26, 115, 232));
+-        ui.painter().text(badge_rect.center(), egui::Align2::CENTER_CENTER, "01", crate::theme::semibold(10.5), egui::Color32::WHITE);
+-
+-        ui.add_space(10.0);
+-
+-        let title_galley = ui.painter().layout_no_wrap(tl!("PhotoCraft").into(), crate::theme::semibold(20.0), t.text);
+-        let (title_r, _) = ui.allocate_exact_size(title_galley.size(), Sense::hover());
+-        ui.painter().galley(title_r.min, title_galley, t.text);
++        ui.label(egui::RichText::new("P一下").font(crate::theme::semibold(23.0)).color(t.text));
++        if !app.session.documents().is_empty() {
++            ui.with_layout(crate::direction::trailing(), |ui| {
++                if crate::widgets::secondary_button(ui, tl!("Documents"), 74.0).clicked() {
++                    app.ui.chrome.home = None;
++                }
++            });
++        }
+     });
+ 
+     ui.add_space(18.0);
+@@ -247,11 +244,18 @@ fn render_first_run_content(app: &mut PhotocraftApp, ui: &mut egui::Ui, content_
+         ui.add_space(pad_x);
+ 
+         let (drop_r, drop_resp) = ui.allocate_exact_size(egui::vec2(drop_w, drop_h), Sense::click());
++        drop_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Open…")));
+         let drop_resp = drop_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tl!("Open…"));
+         let is_hov = drop_resp.hovered();
+ 
+-        let border_color = if is_hov { t.text_dim } else { t.separator };
+-        let bg_color = if is_hov { t.hover } else { egui::Color32::TRANSPARENT };
++        let border_color = if drop_resp.has_focus() {
++            t.accent_border
++        } else if is_hov {
++            t.text_dim
++        } else {
++            t.card_border
++        };
++        let bg_color = if is_hov { t.hover } else { t.card };
+         ui.painter().rect_filled(drop_r, 8.0, bg_color);
+         ui.painter().rect_stroke(drop_r, 8.0, egui::Stroke::new(1.0, border_color), egui::StrokeKind::Inside);
+ 
+diff --git a/crates/ui-egui/src/canvas/tabs.rs b/crates/ui-egui/src/canvas/tabs.rs
+index 6eafa7b..6fbaa73 100644
 --- a/crates/ui-egui/src/canvas/tabs.rs
 +++ b/crates/ui-egui/src/canvas/tabs.rs
-@@ -211,9 +211,7 @@
+@@ -211,9 +211,7 @@ pub(super) fn tabs(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> TabStrip {
          .filter_map(|&doc| app.session.documents().get(doc))
          .map(|st| {
              let name = studio_tab_name(app, st);
@@ -11,7 +350,7 @@
          })
          .chain(opening.iter().map(|(_, name, frac)| {
              ui.painter().layout_no_wrap(name.clone(), font.clone(), t.text).size().x
-@@ -226,7 +224,7 @@
+@@ -226,7 +224,7 @@ pub(super) fn tabs(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> TabStrip {
          .focus
          .and_then(|job| opening.iter().position(|(open, _, _)| *open == job))
          .map_or_else(|| app.session.active_index().and_then(|doc| documents.iter().position(|&d| d == doc)).unwrap_or(0), |p| tab_count + p);
@@ -20,7 +359,7 @@
          let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), tab_h), Sense::hover());
          let f = fit_doc_tabs(&natural, selected, row.width());
          let mut x = row.left();
-@@ -242,17 +240,18 @@
+@@ -242,17 +240,18 @@ pub(super) fn tabs(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> TabStrip {
              let Some(st) = app.session.documents().get(doc) else { continue };
              let sel = Some(doc) == active && !focused_open;
              let name = studio_tab_name(app, st);
@@ -46,7 +385,7 @@
                  egui::WidgetInfo::selected(egui::Role::Button, true, sel, label)
              });
              doc_tabs.push((doc, r));
-@@ -266,17 +265,25 @@
+@@ -266,17 +265,25 @@ pub(super) fn tabs(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> TabStrip {
                  drag_over = Some(doc);
                  ui.painter().rect_stroke(r, t.radius_sm, Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
              }
@@ -62,9 +401,6 @@
              let xresp = ui.interact(xr, ui.scope_id().with(("dtabx", doc)), Sense::click());
 -            if xresp.hovered() {
 -                ui.painter().rect_filled(xr, 4.0, t.hover);
--            }
--            crate::icons::paint(ui, xr, "x", 11.0, if xresp.hovered() { t.text } else { t.text_faint });
--            let resp = if cut { resp.on_hover_text(name) } else { resp };
 +            xresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} · {}", tl!("Close"), st.doc.name)));
 +            if xresp.hovered() || xresp.has_focus() {
 +                ui.painter().rect_filled(xr, t.radius_sm, t.hover);
@@ -73,16 +409,18 @@
 +                ui.painter().circle_filled(xr.center(), 2.7, t.accent);
 +            } else if sel || resp.hovered() {
 +                crate::icons::paint(ui, xr, "x", 12.0, t.text_dim);
-+            }
+             }
+-            crate::icons::paint(ui, xr, "x", 11.0, if xresp.hovered() { t.text } else { t.text_faint });
+-            let resp = if cut { resp.on_hover_text(name) } else { resp };
 +            let meta = format!("{}/{}", mode_label(&st.doc), st.doc.depth.bits());
 +            let resp = resp.on_hover_text(format!("{name} · {meta}"));
              if tab_close_clicked(&resp, &xresp) {
                  close = Some(doc);
              } else if resp.clicked() {
-@@ -567,10 +574,10 @@
+@@ -567,10 +574,10 @@ pub(crate) fn tab_title_at(app: &PhotocraftApp, i: usize, zoom: f32) -> String {
      format!("{} @ {}% ({layer}{model}/{}){}{saving}", st.doc.name, fmt_zoom(zoom), st.doc.depth.bits(), if st.is_dirty() { "*" } else { "" })
  }
-
+ 
 -/// The Studio strip's tab name: "name *" when unsaved, "name * - Saving 45%" while it saves (#3389).
 +/// The Studio tab shows saving progress next to the name. Unsaved state has its own indicator.
  fn studio_tab_name(app: &PhotocraftApp, st: &photocraft_engine::DocState) -> String {
@@ -90,85 +428,13 @@
 -    format!("{}{}{saving}", st.doc.name, if st.is_dirty() { " *" } else { "" })
 +    format!("{}{saving}", st.doc.name)
  }
-
+ 
  /// Photoshop document tabs: "name @ 33.3% (RGB/8)" on a dark strip; active tab matches panels.
---- a/crates/ui-egui/src/canvas/start_screen.rs
-+++ b/crates/ui-egui/src/canvas/start_screen.rs
-@@ -55,9 +55,9 @@
-         let (new_rect, new_resp) = ui.allocate_exact_size(egui::vec2(btn_w, 32.0), Sense::click());
-         new_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, new_label));
-         let new_resp = new_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
--        let new_bg = if new_resp.hovered() { egui::Color32::from_rgb(41, 131, 245) } else { egui::Color32::from_rgb(26, 115, 232) };
-+        let new_bg = if new_resp.hovered() { t.primary_bg.lerp_to_gamma(t.primary_text, 0.10) } else { t.primary_bg };
-         ui.painter().rect_filled(new_rect, 4.0, new_bg);
--        ui.painter().text(new_rect.center(), egui::Align2::CENTER_CENTER, new_label, crate::theme::semibold(13.0), egui::Color32::WHITE);
-+        ui.painter().text(new_rect.center(), egui::Align2::CENTER_CENTER, new_label, crate::theme::semibold(13.0), t.primary_text);
-         if new_resp.clicked() {
-             let fields = app.new_document_fields();
-             app.ui.open_dialog(crate::state::DialogKind::NewDocument, fields);
-@@ -91,9 +91,9 @@
-     let (new_rect, new_resp) = ui.allocate_exact_size(egui::vec2(rail_w.min(130.0), 32.0), Sense::click());
-     new_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, new_label));
-     let new_resp = new_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
--    let new_bg = if new_resp.hovered() { egui::Color32::from_rgb(41, 131, 245) } else { egui::Color32::from_rgb(26, 115, 232) };
-+    let new_bg = if new_resp.hovered() { t.primary_bg.lerp_to_gamma(t.primary_text, 0.10) } else { t.primary_bg };
-     ui.painter().rect_filled(new_rect, 4.0, new_bg);
--    ui.painter().text(new_rect.center(), egui::Align2::CENTER_CENTER, new_label, crate::theme::semibold(13.0), egui::Color32::WHITE);
-+    ui.painter().text(new_rect.center(), egui::Align2::CENTER_CENTER, new_label, crate::theme::semibold(13.0), t.primary_text);
-     if new_resp.clicked() {
-         let fields = app.new_document_fields();
-         app.ui.open_dialog(crate::state::DialogKind::NewDocument, fields);
-@@ -199,18 +199,15 @@
-     let t = crate::theme::Tokens::get(ui.ctx());
-     ui.add_space(8.0);
-
--    // Top Row: [01] PhotoCraft
-     ui.horizontal(|ui| {
--        let badge_size = egui::vec2(24.0, 19.0);
--        let (badge_rect, _) = ui.allocate_exact_size(badge_size, Sense::hover());
--        ui.painter().rect_filled(badge_rect, 3.0, egui::Color32::from_rgb(26, 115, 232));
--        ui.painter().text(badge_rect.center(), egui::Align2::CENTER_CENTER, "01", crate::theme::semibold(10.5), egui::Color32::WHITE);
--
--        ui.add_space(10.0);
--
--        let title_galley = ui.painter().layout_no_wrap(tl!("PhotoCraft").into(), crate::theme::semibold(20.0), t.text);
--        let (title_r, _) = ui.allocate_exact_size(title_galley.size(), Sense::hover());
--        ui.painter().galley(title_r.min, title_galley, t.text);
-+        ui.label(egui::RichText::new("P一下").font(crate::theme::semibold(23.0)).color(t.text));
-+        if !app.session.documents().is_empty() {
-+            ui.with_layout(crate::direction::trailing(), |ui| {
-+                if crate::widgets::secondary_button(ui, tl!("Documents"), 74.0).clicked() {
-+                    app.ui.chrome.home = None;
-+                }
-+            });
-+        }
-     });
-
-     ui.add_space(18.0);
-@@ -247,11 +244,18 @@
-         ui.add_space(pad_x);
-
-         let (drop_r, drop_resp) = ui.allocate_exact_size(egui::vec2(drop_w, drop_h), Sense::click());
-+        drop_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Open…")));
-         let drop_resp = drop_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tl!("Open…"));
-         let is_hov = drop_resp.hovered();
-
--        let border_color = if is_hov { t.text_dim } else { t.separator };
--        let bg_color = if is_hov { t.hover } else { egui::Color32::TRANSPARENT };
-+        let border_color = if drop_resp.has_focus() {
-+            t.accent_border
-+        } else if is_hov {
-+            t.text_dim
-+        } else {
-+            t.card_border
-+        };
-+        let bg_color = if is_hov { t.hover } else { t.card };
-         ui.painter().rect_filled(drop_r, 8.0, bg_color);
-         ui.painter().rect_stroke(drop_r, 8.0, egui::Stroke::new(1.0, border_color), egui::StrokeKind::Inside);
-
+diff --git a/crates/ui-egui/src/icons.rs b/crates/ui-egui/src/icons.rs
+index a3c702b..cccf1c0 100644
 --- a/crates/ui-egui/src/icons.rs
 +++ b/crates/ui-egui/src/icons.rs
-@@ -217,6 +217,10 @@
+@@ -217,6 +217,10 @@ pub fn button_with_icon_size(ui: &mut egui::Ui, name: &str, box_size: f32, icon_
  /// [`button_with_icon_size`] whose tooltip shows only when `show_tip`; the tooltip text still
  /// names the button (for screen readers and tests) when it is hidden.
  pub fn button_with_icon_size_tip(ui: &mut egui::Ui, name: &str, box_size: f32, icon_size: f32, selected: bool, tooltip: &str, show_tip: bool) -> Response {
@@ -179,7 +445,7 @@
      let t = Tokens::get(ui.ctx());
      let style = IconButtonStyle {
          normal: ButtonVisuals { fill: Color32::TRANSPARENT, stroke: egui::Stroke::NONE, icon: t.icon },
-@@ -227,7 +231,7 @@
+@@ -227,7 +231,7 @@ pub fn button_with_icon_size_tip(ui: &mut egui::Ui, name: &str, box_size: f32, i
          focus_stroke: egui::Stroke::new(1.0, t.accent),
      };
      let label = if tooltip.is_empty() { name } else { tl!(tooltip) };
@@ -188,9 +454,1043 @@
          paint(ui, rect, name, icon_size, tint);
      });
      if tooltip.is_empty() || !show_tip { resp } else { resp.on_hover_text(label) }
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 7a56e9b..b37a659 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -9,6 +9,8 @@
+ #![recursion_limit = "256"]
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ 
++pub const APP_NAME: &str = "P一下";
++
+ /// PhotoCraft as craft-update knows it, with its 128 px icon and accent colour: the update
+ /// prompt shows both, and an AppImage's menu entry gets the icon.
+ #[cfg(not(target_arch = "wasm32"))]
+@@ -772,6 +774,8 @@ pub struct PhotocraftApp {
+     last_frame_start_ms: f64,
+     /// Background job bookkeeping: opening tabs, control replies waiting on a job.
+     pub jobs: jobs_ui::JobsUi,
++    /// Native P一下 AI Assistant side panel state.
++    pub agent_panel: panels::agent_panel::AgentPanelState,
+     #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+     live_tokens: theme::live::LiveTokens,
+ }
+diff --git a/crates/ui-egui/src/panels.rs b/crates/ui-egui/src/panels.rs
+index 1f660fb..49cf1c9 100644
+--- a/crates/ui-egui/src/panels.rs
++++ b/crates/ui-egui/src/panels.rs
+@@ -13,6 +13,7 @@ use crate::{PhotocraftApp, icons, widgets};
+ 
+ pub mod actions;
+ pub mod adjust_ui;
++pub mod agent_panel;
+ pub mod apply_color;
+ pub(crate) mod blend_preview;
+ pub(super) mod brand;
+diff --git a/crates/ui-egui/src/panels/agent_panel.rs b/crates/ui-egui/src/panels/agent_panel.rs
+new file mode 100644
+index 0000000..c3f9992
+--- /dev/null
++++ b/crates/ui-egui/src/panels/agent_panel.rs
+@@ -0,0 +1,971 @@
++//! P一下 原生 egui「AI 助手」可停靠侧栏面板。
++//!
++//! 特点：
++//! - 零新增 Cargo 依赖：基于 `std::net::TcpStream` 实现本机回环 HTTP/1.1 与 SSE 流式解析；
++//! - 零阻塞渲染线程：所有网络与模型调用都在后台线程完成，通过 `mpsc` 通道增量推送到 egui；
++//! - 实时感知画布上下文：自动读取当前文档名、路径、激活图层与选区状态；
++//! - 完整工作流闭环：快捷设计指令、工具步骤流、高风险内联审批卡、一键撤销、低价开源模型配置与外部 MCP 一键复制。
++
++use std::sync::mpsc::{self, Receiver, Sender};
++
++use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
++use serde_json::{Value, json};
++
++use crate::PhotocraftApp;
++use crate::theme::{self, Tokens};
++
++#[cfg(not(target_arch = "wasm32"))]
++use std::io::{BufRead, BufReader, Read, Write};
++#[cfg(not(target_arch = "wasm32"))]
++use std::net::TcpStream;
++#[cfg(not(target_arch = "wasm32"))]
++use std::path::PathBuf;
++#[cfg(not(target_arch = "wasm32"))]
++use std::time::Duration;
++
++const PRESET_OPTIONS: &[(&str, &str)] = &[
++    ("deepseek", "DeepSeek 官方（主脑极低价）"),
++    ("siliconflow", "硅基流动（单 Key 含 DeepSeek + Qwen-VL）"),
++    ("dashscope", "阿里云百炼（DeepSeek + Qwen-VL）"),
++    ("openrouter", "OpenRouter 聚合"),
++    ("ollama", "本机 Ollama（零费用离线）"),
++];
++
++#[derive(Debug, Clone, Default)]
++pub struct CanvasContext {
++    pub document_path: Option<String>,
++    pub document_name: Option<String>,
++    pub selected_layer: Option<String>,
++    pub has_selection: bool,
++}
++
++#[derive(Debug, Clone)]
++pub enum ChatItem {
++    User(String),
++    Assistant(String),
++    ToolStep {
++        tool: String,
++        detail: String,
++        ok: Option<bool>,
++    },
++    Approval {
++        approval_id: String,
++        reason: String,
++        resolved: Option<bool>,
++    },
++    Notice(String),
++    Error(String),
++}
++
++#[derive(Debug, Clone, Default)]
++pub struct UsageSummary {
++    pub prompt_tokens: u64,
++    pub cache_hit_rate: f64,
++    pub completion_tokens: u64,
++    pub estimated_cost_cny: f64,
++}
++
++#[derive(Debug, Clone)]
++pub enum AgentUiEvent {
++    Session(String),
++    DeltaContent(String),
++    ToolCall { tool: String, detail: String },
++    ToolResult { tool: String, ok: bool, detail: String },
++    ApprovalRequired { approval_id: String, reason: String },
++    Usage(UsageSummary),
++    Done(String),
++    Notice(String),
++    Error(String),
++    ConfigLoaded {
++        preset: String,
++        planner_model: String,
++        planner_base_url: String,
++        planner_has_key: bool,
++        vision_model: String,
++        vision_base_url: String,
++        vision_has_key: bool,
++        allow_external_mcp: bool,
++    },
++    McpConfigLoaded(String),
++    StatusLoaded { mode: String },
++}
++
++pub struct AgentPanelState {
++    pub open: bool,
++    pub show_settings: bool,
++    pub daemon_host: String,
++    pub daemon_port: u16,
++    pub daemon_token: String,
++    pub engine_mode: String,
++    pub session_id: Option<String>,
++    pub input: String,
++    pub busy: bool,
++    pub items: Vec<ChatItem>,
++    pub usage: UsageSummary,
++    pub preset: String,
++    pub planner_base_url: String,
++    pub planner_model: String,
++    pub planner_key_input: String,
++    pub planner_has_key: bool,
++    pub vision_base_url: String,
++    pub vision_model: String,
++    pub vision_key_input: String,
++    pub vision_has_key: bool,
++    pub allow_external_mcp: bool,
++    pub mcp_snippet: String,
++    initialized: bool,
++    rx: Receiver<AgentUiEvent>,
++    tx: Sender<AgentUiEvent>,
++}
++
++impl Default for AgentPanelState {
++    fn default() -> Self {
++        let (tx, rx) = mpsc::channel();
++        let mut state = Self {
++            open: false,
++            show_settings: false,
++            daemon_host: "127.0.0.1".into(),
++            daemon_port: 18421,
++            daemon_token: String::new(),
++            engine_mode: "连接中…".into(),
++            session_id: None,
++            input: String::new(),
++            busy: false,
++            items: vec![ChatItem::Assistant(
++                "你好，我是 P一下 AI 设计助手。可以直接让我改标题、调主体曲线、去杂物、查缺字体或批量出图，所有修改都会保留可编辑图层并支持一键撤销。".into(),
++            )],
++            usage: UsageSummary::default(),
++            preset: "deepseek".into(),
++            planner_base_url: "https://api.deepseek.com/v1".into(),
++            planner_model: "deepseek-chat".into(),
++            planner_key_input: String::new(),
++            planner_has_key: false,
++            vision_base_url: "https://api.siliconflow.cn/v1".into(),
++            vision_model: "Qwen/Qwen2.5-VL-72B-Instruct".into(),
++            vision_key_input: String::new(),
++            vision_has_key: false,
++            allow_external_mcp: true,
++            mcp_snippet: String::new(),
++            initialized: false,
++            rx,
++            tx,
++        };
++        state.reload_local_credentials();
++        state
++    }
++}
++
++impl AgentPanelState {
++    /// 读取 `Agent/config.json` 中由守护进程持久化的端口与本机鉴权 Token。
++    pub fn reload_local_credentials(&mut self) {
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            if let Some(path) = agent_config_path()
++                && let Ok(text) = std::fs::read_to_string(path)
++                && let Ok(v) = serde_json::from_str::<Value>(&text)
++            {
++                if let Some(host) = v.get("daemon_host").and_then(Value::as_str)
++                    && matches!(host, "127.0.0.1" | "localhost" | "::1")
++                {
++                    self.daemon_host = host.to_string();
++                }
++                if let Some(port) = v.get("daemon_port").and_then(Value::as_u64)
++                    && let Ok(p) = u16::try_from(port)
++                    && p > 0
++                {
++                    self.daemon_port = p;
++                }
++                if let Some(tok) = v.get("daemon_token").and_then(Value::as_str)
++                    && !tok.is_empty()
++                {
++                    self.daemon_token = tok.to_string();
++                }
++            }
++        }
++    }
++
++    fn ensure_connected(&mut self, ctx: &egui::Context) {
++        if self.initialized {
++            return;
++        }
++        self.reload_local_credentials();
++        if self.daemon_token.is_empty() {
++            return;
++        }
++        self.initialized = true;
++        self.fetch_remote_state(ctx.clone());
++    }
++
++    fn fetch_remote_state(&self, ctx: egui::Context) {
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let host = self.daemon_host.clone();
++            let port = self.daemon_port;
++            let token = self.daemon_token.clone();
++            let tx = self.tx.clone();
++            std::thread::spawn(move || {
++                if let Ok(st) = http_json(&host, port, "GET", "/api/status", &token, None) {
++                    let mode = st.get("mode").and_then(Value::as_str).unwrap_or("headless").to_string();
++                    let _ = tx.send(AgentUiEvent::StatusLoaded { mode });
++                }
++                if let Ok(cfg) = http_json(&host, port, "GET", "/api/config", &token, None) {
++                    let _ = tx.send(AgentUiEvent::ConfigLoaded {
++                        preset: cfg.get("provider_preset").and_then(Value::as_str).unwrap_or("deepseek").to_string(),
++                        planner_model: cfg.pointer("/planner/model").and_then(Value::as_str).unwrap_or("deepseek-chat").to_string(),
++                        planner_base_url: cfg.pointer("/planner/base_url").and_then(Value::as_str).unwrap_or("").to_string(),
++                        planner_has_key: cfg.pointer("/planner/has_api_key").and_then(Value::as_bool).unwrap_or(false),
++                        vision_model: cfg.pointer("/vision/model").and_then(Value::as_str).unwrap_or("").to_string(),
++                        vision_base_url: cfg.pointer("/vision/base_url").and_then(Value::as_str).unwrap_or("").to_string(),
++                        vision_has_key: cfg.pointer("/vision/has_api_key").and_then(Value::as_bool).unwrap_or(false),
++                        allow_external_mcp: cfg.get("allow_external_mcp").and_then(Value::as_bool).unwrap_or(true),
++                    });
++                }
++                if let Ok(mcp) = http_json(&host, port, "GET", "/api/mcp-config", &token, None)
++                    && let Some(stdio) = mcp.get("stdio_config")
++                    && let Ok(pretty) = serde_json::to_string_pretty(stdio)
++                {
++                    let _ = tx.send(AgentUiEvent::McpConfigLoaded(pretty));
++                }
++                ctx.request_repaint();
++            });
++        }
++        #[cfg(target_arch = "wasm32")]
++        let _ = ctx;
++    }
++
++    fn poll_events(&mut self) {
++        while let Ok(ev) = self.rx.try_recv() {
++            match ev {
++                AgentUiEvent::Session(sid) => self.session_id = Some(sid),
++                AgentUiEvent::DeltaContent(delta) => {
++                    if let Some(ChatItem::Assistant(buf)) = self.items.last_mut() {
++                        buf.push_str(&delta);
++                    } else {
++                        self.items.push(ChatItem::Assistant(delta));
++                    }
++                }
++                AgentUiEvent::ToolCall { tool, detail } => {
++                    self.items.push(ChatItem::ToolStep { tool, detail, ok: None });
++                }
++                AgentUiEvent::ToolResult { tool, ok, detail } => {
++                    self.items.push(ChatItem::ToolStep { tool, detail, ok: Some(ok) });
++                }
++                AgentUiEvent::ApprovalRequired { approval_id, reason } => {
++                    self.items.push(ChatItem::Approval {
++                        approval_id,
++                        reason,
++                        resolved: None,
++                    });
++                }
++                AgentUiEvent::Usage(u) => self.usage = u,
++                AgentUiEvent::Done(reply) => {
++                    self.busy = false;
++                    match self.items.last_mut() {
++                        Some(ChatItem::Assistant(buf)) if buf.is_empty() => {
++                            *buf = if reply.is_empty() { "已完成。".into() } else { reply };
++                        }
++                        _ if !reply.is_empty() => self.items.push(ChatItem::Assistant(reply)),
++                        _ => {}
++                    }
++                }
++                AgentUiEvent::Notice(msg) => self.items.push(ChatItem::Notice(msg)),
++                AgentUiEvent::Error(msg) => {
++                    self.busy = false;
++                    self.items.push(ChatItem::Error(msg));
++                }
++                AgentUiEvent::ConfigLoaded {
++                    preset,
++                    planner_model,
++                    planner_base_url,
++                    planner_has_key,
++                    vision_model,
++                    vision_base_url,
++                    vision_has_key,
++                    allow_external_mcp,
++                } => {
++                    self.preset = preset;
++                    self.planner_model = planner_model;
++                    self.planner_base_url = planner_base_url;
++                    self.planner_has_key = planner_has_key;
++                    self.vision_model = vision_model;
++                    self.vision_base_url = vision_base_url;
++                    self.vision_has_key = vision_has_key;
++                    self.allow_external_mcp = allow_external_mcp;
++                }
++                AgentUiEvent::McpConfigLoaded(snippet) => self.mcp_snippet = snippet,
++                AgentUiEvent::StatusLoaded { mode } => {
++                    self.engine_mode = if mode == "bridge" {
++                        "Bridge 实时画布".into()
++                    } else {
++                        "Headless 引擎".into()
++                    };
++                }
++            }
++        }
++    }
++
++    fn send_prompt(&mut self, prompt: String, canvas: CanvasContext, ctx: egui::Context) {
++        let trimmed = prompt.trim().to_string();
++        if trimmed.is_empty() || self.busy {
++            return;
++        }
++        self.reload_local_credentials();
++        if self.daemon_token.is_empty() {
++            self.items.push(ChatItem::Error("未检测到本机 AI 助手服务，请运行 app/P一下-助手.command 或重开应用。".into()));
++            return;
++        }
++        self.items.push(ChatItem::User(trimmed.clone()));
++        self.items.push(ChatItem::Assistant(String::new()));
++        self.busy = true;
++
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let host = self.daemon_host.clone();
++            let port = self.daemon_port;
++            let token = self.daemon_token.clone();
++            let session_id = self.session_id.clone();
++            let tx = self.tx.clone();
++            std::thread::spawn(move || {
++                let mut ctx_obj = serde_json::Map::new();
++                if let Some(p) = canvas.document_path {
++                    ctx_obj.insert("document_path".into(), Value::String(p));
++                }
++                if let Some(l) = canvas.selected_layer {
++                    ctx_obj.insert("selected_layer".into(), Value::String(l));
++                }
++                ctx_obj.insert("has_selection".into(), Value::Bool(canvas.has_selection));
++                let payload = json!({
++                    "session_id": session_id,
++                    "message": trimmed,
++                    "context": Value::Object(ctx_obj),
++                });
++                if let Err(err) = stream_chat_sse(&host, port, &token, &payload, &tx, &ctx) {
++                    let _ = tx.send(AgentUiEvent::Error(err));
++                    ctx.request_repaint();
++                }
++            });
++        }
++        #[cfg(target_arch = "wasm32")]
++        {
++            let _ = (canvas, ctx);
++            self.busy = false;
++            self.items.push(ChatItem::Error("Web 版本暂不支持连接本机 AI 助手守护进程。".into()));
++        }
++    }
++
++    fn send_approval(&self, approval_id: String, approved: bool, ctx: egui::Context) {
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let host = self.daemon_host.clone();
++            let port = self.daemon_port;
++            let token = self.daemon_token.clone();
++            let tx = self.tx.clone();
++            std::thread::spawn(move || {
++                let payload = json!({"approval_id": approval_id, "approved": approved});
++                if let Err(err) = http_json(&host, port, "POST", "/api/approve", &token, Some(&payload)) {
++                    let _ = tx.send(AgentUiEvent::Error(format!("审批提交失败：{err}")));
++                }
++                ctx.request_repaint();
++            });
++        }
++        #[cfg(target_arch = "wasm32")]
++        let _ = (approval_id, approved, ctx);
++    }
++
++    fn trigger_undo(&self, ctx: egui::Context) {
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let host = self.daemon_host.clone();
++            let port = self.daemon_port;
++            let token = self.daemon_token.clone();
++            let tx = self.tx.clone();
++            std::thread::spawn(move || {
++                match http_json(&host, port, "POST", "/api/undo", &token, Some(&json!({}))) {
++                    Ok(_) => {
++                        let _ = tx.send(AgentUiEvent::Notice("已撤销最近一步 AI 修改。".into()));
++                    }
++                    Err(err) => {
++                        let _ = tx.send(AgentUiEvent::Error(format!("撤销失败：{err}")));
++                    }
++                }
++                ctx.request_repaint();
++            });
++        }
++        #[cfg(target_arch = "wasm32")]
++        let _ = ctx;
++    }
++
++    fn save_settings(&mut self, ctx: egui::Context) {
++        self.reload_local_credentials();
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let host = self.daemon_host.clone();
++            let port = self.daemon_port;
++            let token = self.daemon_token.clone();
++            let tx = self.tx.clone();
++            let mut planner = json!({
++                "base_url": self.planner_base_url,
++                "model": self.planner_model,
++            });
++            if !self.planner_key_input.trim().is_empty()
++                && let Some(obj) = planner.as_object_mut()
++            {
++                obj.insert("api_key".into(), Value::String(self.planner_key_input.trim().to_string()));
++            }
++            let mut vision = json!({
++                "base_url": self.vision_base_url,
++                "model": self.vision_model,
++            });
++            if !self.vision_key_input.trim().is_empty()
++                && let Some(obj) = vision.as_object_mut()
++            {
++                obj.insert("api_key".into(), Value::String(self.vision_key_input.trim().to_string()));
++            }
++            let payload = json!({
++                "provider_preset": self.preset,
++                "planner": planner,
++                "vision": vision,
++                "allow_external_mcp": self.allow_external_mcp,
++            });
++            self.planner_key_input.clear();
++            self.vision_key_input.clear();
++            std::thread::spawn(move || {
++                match http_json(&host, port, "POST", "/api/config", &token, Some(&payload)) {
++                    Ok(cfg) => {
++                        let _ = tx.send(AgentUiEvent::ConfigLoaded {
++                            preset: cfg.get("provider_preset").and_then(Value::as_str).unwrap_or("deepseek").to_string(),
++                            planner_model: cfg.pointer("/planner/model").and_then(Value::as_str).unwrap_or("").to_string(),
++                            planner_base_url: cfg.pointer("/planner/base_url").and_then(Value::as_str).unwrap_or("").to_string(),
++                            planner_has_key: cfg.pointer("/planner/has_api_key").and_then(Value::as_bool).unwrap_or(false),
++                            vision_model: cfg.pointer("/vision/model").and_then(Value::as_str).unwrap_or("").to_string(),
++                            vision_base_url: cfg.pointer("/vision/base_url").and_then(Value::as_str).unwrap_or("").to_string(),
++                            vision_has_key: cfg.pointer("/vision/has_api_key").and_then(Value::as_bool).unwrap_or(false),
++                            allow_external_mcp: cfg.get("allow_external_mcp").and_then(Value::as_bool).unwrap_or(true),
++                        });
++                        let _ = tx.send(AgentUiEvent::Notice("模型与 MCP 配置已保存。".into()));
++                    }
++                    Err(err) => {
++                        let _ = tx.send(AgentUiEvent::Error(format!("保存配置失败：{err}")));
++                    }
++                }
++                ctx.request_repaint();
++            });
++        }
++        #[cfg(target_arch = "wasm32")]
++        let _ = ctx;
++    }
++}
++
++fn capture_canvas_context(app: &PhotocraftApp) -> CanvasContext {
++    let Some(active) = app.session.active() else {
++        return CanvasContext::default();
++    };
++    let selected_layer = active
++        .active_layer
++        .and_then(|id| active.doc.layer(id))
++        .map(|layer| layer.name.clone());
++    CanvasContext {
++        document_path: active.path.clone(),
++        document_name: Some(active.doc.name.clone()),
++        selected_layer,
++        has_selection: active.doc.selection.is_some(),
++    }
++}
++
++/// 在主编辑器框架内渲染右侧可伸缩的原生「AI 助手」面板。
++pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
++    if !app.agent_panel.open {
++        return;
++    }
++    let ctx = ui.ctx().clone();
++    let canvas_ctx = capture_canvas_context(app);
++    let t = Tokens::get(&ctx);
++
++    app.agent_panel.ensure_connected(&ctx);
++    app.agent_panel.poll_events();
++
++    egui::Panel::right("pyixia_agent_panel")
++        .resizable(true)
++        .default_size(340.0)
++        .size_range(280.0..=520.0)
++        .frame(egui::Frame::NONE.fill(t.card).inner_margin(egui::Margin::same(10)))
++        .show(ui, |ui| {
++            let state = &mut app.agent_panel;
++            // 顶部标题栏
++            ui.horizontal(|ui| {
++                ui.label(RichText::new("P一下 AI 助手").font(theme::medium(14.0)).color(t.text));
++                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
++                    if ui.small_button("×").on_hover_text("收起 AI 助手 (⌘⇧A)").clicked() {
++                        state.open = false;
++                    }
++                    let toggle_label = if state.show_settings { "对话" } else { "设置/MCP" };
++                    if ui.small_button(toggle_label).clicked() {
++                        state.show_settings = !state.show_settings;
++                        if state.show_settings {
++                            state.initialized = false;
++                            state.ensure_connected(&ctx);
++                        }
++                    }
++                    if ui.small_button("撤销").on_hover_text("撤销最近一步 AI 修改").clicked() {
++                        state.trigger_undo(ctx.clone());
++                    }
++                });
++            });
++
++            // 引擎模式与画布上下文条
++            ui.horizontal_wrapped(|ui| {
++                ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
++                ui.label(RichText::new(&state.engine_mode).size(11.0).color(t.accent));
++                let doc = canvas_ctx.document_name.as_deref().unwrap_or("未打开文档");
++                ui.label(RichText::new(format!("· {doc}")).size(11.0).color(t.text_dim));
++                if let Some(layer) = &canvas_ctx.selected_layer {
++                    ui.label(RichText::new(format!("· 图层:{layer}")).size(11.0).color(t.text_dim));
++                }
++                if canvas_ctx.has_selection {
++                    ui.label(RichText::new("· 已有选区").size(11.0).color(Color32::from_rgb(235, 175, 65)));
++                }
++            });
++            ui.separator();
++
++            if state.show_settings {
++                show_settings_view(state, ui, &ctx, &t);
++                return;
++            }
++
++            // 快捷设计意图
++            ui.horizontal_wrapped(|ui| {
++                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
++                for (label, prompt) in [
++                    ("查字体/断链", "请检查当前文档的缺失字体和链接素材状态"),
++                    ("去杂物精修", "请先看图定位当前画面的瑕疵或杂物，再用独立修复层移除"),
++                    ("批量出图", "请按默认渠道尺寸批量导出当前文档，并核验尺寸和 sRGB"),
++                ] {
++                    if ui.add_enabled(!state.busy, egui::Button::new(RichText::new(label).size(11.5))).clicked() {
++                        state.send_prompt(prompt.to_string(), canvas_ctx.clone(), ctx.clone());
++                    }
++                }
++            });
++            ui.add_space(4.0);
++
++            // 消息滚动区
++            let footer_h = 112.0;
++            let scroll_h = (ui.available_height() - footer_h).max(120.0);
++            let mut pending_approval: Option<(String, bool)> = None;
++            egui::ScrollArea::vertical()
++                .auto_shrink([false, false])
++                .stick_to_bottom(true)
++                .max_height(scroll_h)
++                .show(ui, |ui| {
++                    ui.spacing_mut().item_spacing.y = 8.0;
++                    for item in &mut state.items {
++                        match item {
++                            ChatItem::User(text) => {
++                                bubble(ui, t.chrome, t.separator, |ui| {
++                                    ui.label(RichText::new("你").size(11.0).color(t.accent));
++                                    ui.label(RichText::new(text.as_str()).size(12.5).color(t.text));
++                                });
++                            }
++                            ChatItem::Assistant(text) => {
++                                bubble(ui, t.canvas, t.separator, |ui| {
++                                    ui.label(RichText::new("P一下 助手").size(11.0).color(t.text_dim));
++                                    let display = if text.is_empty() { "思考与分析中…" } else { text.as_str() };
++                                    ui.label(RichText::new(display).size(12.5).color(t.text));
++                                });
++                            }
++                            ChatItem::ToolStep { tool, detail, ok } => {
++                                let (prefix, col) = match ok {
++                                    None => ("▶", t.accent),
++                                    Some(true) => ("✓", Color32::from_rgb(80, 195, 105)),
++                                    Some(false) => ("✗", Color32::from_rgb(240, 95, 85)),
++                                };
++                                let short = truncate_chars(detail, 140);
++                                ui.label(RichText::new(format!("{prefix} {tool}: {short}")).size(11.0).color(col));
++                            }
++                            ChatItem::Approval { approval_id, reason, resolved } => {
++                                bubble(ui, Color32::from_rgb(50, 38, 20), Color32::from_rgb(210, 153, 34), |ui| {
++                                    ui.label(RichText::new(format!("⚠ 需要确认：{reason}")).size(12.0).color(Color32::from_rgb(245, 200, 95)));
++                                    match *resolved {
++                                        None => {
++                                            ui.horizontal(|ui| {
++                                                if ui.button("确认执行").clicked() {
++                                                    *resolved = Some(true);
++                                                    pending_approval = Some((approval_id.clone(), true));
++                                                }
++                                                if ui.button("取消").clicked() {
++                                                    *resolved = Some(false);
++                                                    pending_approval = Some((approval_id.clone(), false));
++                                                }
++                                            });
++                                        }
++                                        Some(true) => {
++                                            ui.label(RichText::new("已批准执行").size(11.0).color(Color32::from_rgb(80, 195, 105)));
++                                        }
++                                        Some(false) => {
++                                            ui.label(RichText::new("已取消").size(11.0).color(t.text_dim));
++                                        }
++                                    }
++                                });
++                            }
++                            ChatItem::Notice(msg) => {
++                                ui.label(RichText::new(msg.as_str()).size(11.5).color(Color32::from_rgb(80, 195, 105)));
++                            }
++                            ChatItem::Error(err) => {
++                                ui.label(RichText::new(format!("错误：{err}")).size(11.5).color(Color32::from_rgb(240, 95, 85)));
++                            }
++                        }
++                    }
++                });
++
++            if let Some((aid, approved)) = pending_approval {
++                state.send_approval(aid, approved, ctx.clone());
++            }
++
++            ui.separator();
++            ui.label(
++                RichText::new(format!(
++                    "用量：输入 {}（缓存 {:.0}%）· 输出 {} · 估算 ¥{:.4}",
++                    state.usage.prompt_tokens,
++                    state.usage.cache_hit_rate * 100.0,
++                    state.usage.completion_tokens,
++                    state.usage.estimated_cost_cny
++                ))
++                .size(11.0)
++                .color(t.text_dim),
++            );
++
++            ui.add_space(4.0);
++            let resp = ui.add(
++                egui::TextEdit::multiline(&mut state.input)
++                    .desired_rows(2)
++                    .desired_width(f32::INFINITY)
++                    .hint_text("输入设计需求，例如：把标题改成「周末上新」并把主体提亮一点…（⌘/Ctrl+Enter 发送）"),
++            );
++            let shortcut_send = resp.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
++            ui.horizontal(|ui| {
++                if !state.planner_has_key {
++                    ui.label(RichText::new("请先在「设置/MCP」填写 DeepSeek Key").size(11.0).color(Color32::from_rgb(235, 175, 65)));
++                }
++                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
++                    let btn = ui.add_enabled(!state.busy && !state.input.trim().is_empty(), egui::Button::new("发送"));
++                    if btn.clicked() || (shortcut_send && !state.busy && !state.input.trim().is_empty()) {
++                        let text = std::mem::take(&mut state.input);
++                        state.send_prompt(text, canvas_ctx.clone(), ctx.clone());
++                    }
++                });
++            });
++        });
++}
++
++fn show_settings_view(state: &mut AgentPanelState, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
++    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
++        ui.spacing_mut().item_spacing.y = 6.0;
++        ui.label(RichText::new("低成本开源模型设置").font(theme::medium(13.0)).color(t.text));
++        egui::ComboBox::from_id_salt("pyixia_agent_preset")
++            .selected_text(
++                PRESET_OPTIONS
++                    .iter()
++                    .find(|(k, _)| *k == state.preset)
++                    .map_or(state.preset.as_str(), |(_, label)| *label),
++            )
++            .width(ui.available_width())
++            .show_ui(ui, |ui| {
++                for (id, label) in PRESET_OPTIONS {
++                    if ui.selectable_value(&mut state.preset, (*id).to_string(), *label).changed() {
++                        apply_preset_defaults(state, id);
++                    }
++                }
++            });
++
++        ui.label(RichText::new("主脑 API Base URL").size(11.5).color(t.text_dim));
++        ui.text_edit_singleline(&mut state.planner_base_url);
++        ui.label(RichText::new("主脑模型（如 deepseek-chat / deepseek-reasoner）").size(11.5).color(t.text_dim));
++        ui.text_edit_singleline(&mut state.planner_model);
++        let key_hint = if state.planner_has_key { "已配置（留空保持不变）" } else { "输入 DeepSeek 或开源平台 API Key" };
++        ui.label(RichText::new("主脑 API Key").size(11.5).color(t.text_dim));
++        ui.add(egui::TextEdit::singleline(&mut state.planner_key_input).password(true).hint_text(key_hint));
++
++        ui.separator();
++        ui.label(RichText::new("视觉眼睛模型（按需看图/找坐标，如 Qwen-VL）").size(11.5).color(t.text_dim));
++        ui.text_edit_singleline(&mut state.vision_base_url);
++        ui.text_edit_singleline(&mut state.vision_model);
++        let vkey_hint = if state.vision_has_key { "已配置（留空保持不变）" } else { "同供应商可留空自动复用" };
++        ui.add(egui::TextEdit::singleline(&mut state.vision_key_input).password(true).hint_text(vkey_hint));
++
++        ui.checkbox(&mut state.allow_external_mcp, "允许外部智能体通过 MCP 连接本窗口");
++
++        ui.horizontal(|ui| {
++            if ui.button("保存配置").clicked() {
++                state.save_settings(ctx.clone());
++            }
++            if ui.button("刷新连接").clicked() {
++                state.initialized = false;
++                state.ensure_connected(ctx);
++            }
++        });
++
++        ui.separator();
++        ui.label(RichText::new("外部智能体 MCP 接入配置").font(theme::medium(13.0)).color(t.text));
++        ui.label(RichText::new("复制下方 JSON 粘贴到 Claude Desktop / Cursor / Antigravity 等 MCP 客户端：").size(11.0).color(t.text_dim));
++        if ui.button("复制 MCP 配置 JSON").clicked() && !state.mcp_snippet.is_empty() {
++            ctx.copy_text(state.mcp_snippet.clone());
++            state.items.push(ChatItem::Notice("已复制 MCP 配置 JSON 到剪贴板。".into()));
++        }
++        if !state.mcp_snippet.is_empty() {
++            let mut preview = state.mcp_snippet.clone();
++            ui.add(
++                egui::TextEdit::multiline(&mut preview)
++                    .font(egui::TextStyle::Monospace)
++                    .desired_rows(7)
++                    .desired_width(f32::INFINITY)
++                    .interactive(false),
++            );
++        }
++    });
++}
++
++fn apply_preset_defaults(state: &mut AgentPanelState, preset: &str) {
++    match preset {
++        "deepseek" => {
++            state.planner_base_url = "https://api.deepseek.com/v1".into();
++            state.planner_model = "deepseek-chat".into();
++            state.vision_base_url = "https://api.siliconflow.cn/v1".into();
++            state.vision_model = "Qwen/Qwen2.5-VL-72B-Instruct".into();
++        }
++        "siliconflow" => {
++            state.planner_base_url = "https://api.siliconflow.cn/v1".into();
++            state.planner_model = "deepseek-ai/DeepSeek-V3".into();
++            state.vision_base_url = "https://api.siliconflow.cn/v1".into();
++            state.vision_model = "Qwen/Qwen2.5-VL-72B-Instruct".into();
++        }
++        "dashscope" => {
++            state.planner_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();
++            state.planner_model = "deepseek-v3".into();
++            state.vision_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();
++            state.vision_model = "qwen-vl-plus".into();
++        }
++        "openrouter" => {
++            state.planner_base_url = "https://openrouter.ai/api/v1".into();
++            state.planner_model = "deepseek/deepseek-chat-v3-0324".into();
++            state.vision_base_url = "https://openrouter.ai/api/v1".into();
++            state.vision_model = "qwen/qwen2.5-vl-72b-instruct".into();
++        }
++        "ollama" => {
++            state.planner_base_url = "http://127.0.0.1:11434/v1".into();
++            state.planner_model = "qwen2.5:14b".into();
++            state.vision_base_url = "http://127.0.0.1:11434/v1".into();
++            state.vision_model = "qwen2.5vl:7b".into();
++        }
++        _ => {}
++    }
++}
++
++fn bubble(ui: &mut egui::Ui, fill: Color32, stroke: Color32, body: impl FnOnce(&mut egui::Ui)) {
++    egui::Frame::NONE
++        .fill(fill)
++        .stroke(Stroke::new(1.0, stroke))
++        .corner_radius(CornerRadius::same(8))
++        .inner_margin(egui::Margin::same(8))
++        .show(ui, |ui| {
++            ui.set_width(ui.available_width());
++            body(ui);
++        });
++}
++
++fn truncate_chars(text: &str, max_chars: usize) -> String {
++    let mut out = String::new();
++    for (idx, ch) in text.chars().enumerate() {
++        if idx >= max_chars {
++            out.push('…');
++            break;
++        }
++        out.push(ch);
++    }
++    out
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++fn agent_config_path() -> Option<PathBuf> {
++    if let Ok(override_path) = std::env::var("PYIXIA_AGENT_CONFIG")
++        && !override_path.trim().is_empty()
++    {
++        return Some(PathBuf::from(override_path));
++    }
++    if let Ok(home_override) = std::env::var("LAYERLIGHT_HOME")
++        && !home_override.trim().is_empty()
++    {
++        return Some(PathBuf::from(home_override).join("Agent").join("config.json"));
++    }
++    let home = std::env::var_os("HOME").map(PathBuf::from)?;
++    if cfg!(target_os = "macos") {
++        Some(home.join("Library").join("Application Support").join("Layerlight Workbench").join("Agent").join("config.json"))
++    } else {
++        Some(home.join(".local").join("share").join("layerlight-workbench").join("Agent").join("config.json"))
++    }
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++fn http_json(host: &str, port: u16, method: &str, path: &str, token: &str, body: Option<&Value>) -> Result<Value, String> {
++    let mut stream = TcpStream::connect((host, port)).map_err(|e| format!("无法连接本机 AI 服务 ({host}:{port}): {e}"))?;
++    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
++    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
++
++    let payload = match body {
++        Some(v) => serde_json::to_vec(v).map_err(|e| e.to_string())?,
++        None => Vec::new(),
++    };
++    let req = format!(
++        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++        payload.len()
++    );
++    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
++    if !payload.is_empty() {
++        stream.write_all(&payload).map_err(|e| e.to_string())?;
++    }
++    stream.flush().map_err(|e| e.to_string())?;
++
++    let mut raw = Vec::new();
++    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
++    let text = String::from_utf8_lossy(&raw);
++    let Some((head, body_str)) = text.split_once("\r\n\r\n") else {
++        return Err("服务端响应格式无效".into());
++    };
++    let status_code = head
++        .lines()
++        .next()
++        .and_then(|l| l.split_whitespace().nth(1))
++        .and_then(|c| c.parse::<u16>().ok())
++        .unwrap_or(500);
++    if status_code >= 400 {
++        return Err(format!("HTTP {status_code}: {}", truncate_chars(body_str.trim(), 200)));
++    }
++    serde_json::from_str::<Value>(body_str).map_err(|e| format!("解析 JSON 失败：{e}"))
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++fn stream_chat_sse(
++    host: &str,
++    port: u16,
++    token: &str,
++    payload: &Value,
++    tx: &Sender<AgentUiEvent>,
++    ctx: &egui::Context,
++) -> Result<(), String> {
++    let mut stream = TcpStream::connect((host, port)).map_err(|e| format!("无法连接本机 AI 服务 ({host}:{port}): {e}"))?;
++    let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
++    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
++
++    let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
++    let req = format!(
++        "POST /api/chat HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++        body.len()
++    );
++    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
++    stream.write_all(&body).map_err(|e| e.to_string())?;
++    stream.flush().map_err(|e| e.to_string())?;
++
++    let mut reader = BufReader::new(stream);
++    let mut status_line = String::new();
++    reader.read_line(&mut status_line).map_err(|e| e.to_string())?;
++    let status_code = status_line
++        .split_whitespace()
++        .nth(1)
++        .and_then(|c| c.parse::<u16>().ok())
++        .unwrap_or(500);
++    // 跳过响应头
++    loop {
++        let mut hdr = String::new();
++        let n = reader.read_line(&mut hdr).map_err(|e| e.to_string())?;
++        if n == 0 || hdr == "\r\n" || hdr == "\n" {
++            break;
++        }
++    }
++    if status_code >= 400 {
++        let mut err_body = String::new();
++        let _ = reader.read_to_string(&mut err_body);
++        return Err(format!("HTTP {status_code}: {}", truncate_chars(err_body.trim(), 200)));
++    }
++
++    let mut event_name = String::new();
++    let mut data_buf = String::new();
++    let mut line = String::new();
++    loop {
++        line.clear();
++        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
++        if n == 0 {
++            break;
++        }
++        let trimmed = line.trim_end_matches(['\r', '\n']);
++        if trimmed.is_empty() {
++            if !data_buf.is_empty() {
++                dispatch_sse_event(&event_name, &data_buf, tx);
++                ctx.request_repaint();
++            }
++            event_name.clear();
++            data_buf.clear();
++            continue;
++        }
++        if let Some(ev) = trimmed.strip_prefix("event:") {
++            event_name = ev.trim().to_string();
++        } else if let Some(d) = trimmed.strip_prefix("data:") {
++            if !data_buf.is_empty() {
++                data_buf.push('\n');
++            }
++            data_buf.push_str(d.trim());
++        }
++    }
++    Ok(())
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++fn dispatch_sse_event(event: &str, data_str: &str, tx: &Sender<AgentUiEvent>) {
++    let Ok(data) = serde_json::from_str::<Value>(data_str) else {
++        return;
++    };
++    match event {
++        "session" => {
++            if let Some(sid) = data.get("session_id").and_then(Value::as_str) {
++                let _ = tx.send(AgentUiEvent::Session(sid.to_string()));
++            }
++        }
++        "delta" => {
++            if data.get("kind").and_then(Value::as_str) == Some("content")
++                && let Some(text) = data.get("text").and_then(Value::as_str)
++            {
++                let _ = tx.send(AgentUiEvent::DeltaContent(text.to_string()));
++            }
++        }
++        "tool_call" => {
++            let tool = data.get("tool").and_then(Value::as_str).unwrap_or("tool").to_string();
++            let detail = data.get("arguments").map(Value::to_string).unwrap_or_default();
++            let _ = tx.send(AgentUiEvent::ToolCall { tool, detail });
++        }
++        "tool_result" => {
++            let tool = data.get("tool").and_then(Value::as_str).unwrap_or("tool").to_string();
++            let ok = data.get("ok").and_then(Value::as_bool).unwrap_or(false);
++            let detail = data.get("result").map(Value::to_string).unwrap_or_default();
++            let _ = tx.send(AgentUiEvent::ToolResult { tool, ok, detail });
++        }
++        "approval_required" => {
++            let approval_id = data.get("approval_id").and_then(Value::as_str).unwrap_or("").to_string();
++            let reason = data.get("reason").and_then(Value::as_str).unwrap_or("请确认高风险操作").to_string();
++            let _ = tx.send(AgentUiEvent::ApprovalRequired { approval_id, reason });
++        }
++        "usage" => {
++            let _ = tx.send(AgentUiEvent::Usage(UsageSummary {
++                prompt_tokens: data.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
++                cache_hit_rate: data.get("cache_hit_rate").and_then(Value::as_f64).unwrap_or(0.0),
++                completion_tokens: data.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
++                estimated_cost_cny: data.get("estimated_cost_cny").and_then(Value::as_f64).unwrap_or(0.0),
++            }));
++        }
++        "done" => {
++            let reply = data.get("reply").and_then(Value::as_str).unwrap_or("").to_string();
++            let _ = tx.send(AgentUiEvent::Done(reply));
++        }
++        "error" => {
++            let msg = data.get("message").and_then(Value::as_str).unwrap_or("未知错误").to_string();
++            let _ = tx.send(AgentUiEvent::Error(msg));
++        }
++        _ => {}
++    }
++}
+diff --git a/crates/ui-egui/src/panels/brand.rs b/crates/ui-egui/src/panels/brand.rs
+index 1c3a35a..94952e9 100644
+--- a/crates/ui-egui/src/panels/brand.rs
++++ b/crates/ui-egui/src/panels/brand.rs
+@@ -1,13 +1,11 @@
+-//! The PhotoCraft brand mark at the left of the title bar: the app icon (the kitsune,
+-//! `assets/app-icon/`, see its README), where Photoshop shows its "Ps" tile. The PNG carries the
+-//! icon's rounded corners; it is decoded once per context into a mipmapped texture, so it stays
+-//! crisp at the title bar's size on any display scale.
++//! The P一下 icon at the left of the title bar. The PNG carries the rounded corners.
++//! It is decoded once per context into a mipmapped texture to stay crisp at title-bar size.
+ 
+ use egui::{Color32, Context, Id, Rect, TextureHandle, TextureOptions, Ui, pos2};
+ use photocraft_codecs::{ChannelLayout, SampleType};
+ 
+ /// 128 px: sharp at 20 pt on a 3× display, and the mipmaps keep it clean at 1×.
+-const ICON_PNG: &[u8] = include_bytes!("../../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.photocraft.png");
++const ICON_PNG: &[u8] = include_bytes!("../../../../assets/app-icon/pyixia-mark.png");
+ 
+ /// The icon's pixels (one transparent pixel if it couldn't be decoded, which a test rules out).
+ fn decode() -> egui::ColorImage {
+diff --git a/crates/ui-egui/src/panels/dock.rs b/crates/ui-egui/src/panels/dock.rs
+index 9613b0e..812683b 100644
 --- a/crates/ui-egui/src/panels/dock.rs
 +++ b/crates/ui-egui/src/panels/dock.rs
-@@ -14,7 +14,7 @@
+@@ -14,7 +14,7 @@ pub fn dock_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
      if app.ui.panels.rail && !t.pro {
          rail(app, ui, &t);
      }
@@ -199,9 +1499,11 @@
      crate::dock::persist(app, ui.ctx());
      crate::color_panel_ui::persist(app);
  }
+diff --git a/crates/ui-egui/src/panels/layer_row.rs b/crates/ui-egui/src/panels/layer_row.rs
+index d0cd501..23e3cb8 100644
 --- a/crates/ui-egui/src/panels/layer_row.rs
 +++ b/crates/ui-egui/src/panels/layer_row.rs
-@@ -121,17 +121,17 @@
+@@ -121,17 +121,17 @@ fn frame_content_thumb(
      let t = Tokens::get(ctx);
      let target = crate::frame_tool::target(app, l);
      if selected && target != crate::frame_tool::Target::Content {
@@ -222,7 +1524,7 @@
      }
      let pos = resp.interact_pointer_pos();
      let on_content = pos.is_some_and(|p| content_thumb.contains(p));
-@@ -225,7 +225,10 @@
+@@ -225,7 +225,10 @@ pub(super) fn layer_row(
      if resp.hovered() {
          app.hover_layer = Some(l.id);
      }
@@ -234,7 +1536,7 @@
      let mut x = rect.left() + 6.0;
      let eye_resp = eye_column(app, ui, l, row, rect, actions);
      // Everything but the thumbnails, the indentation and the name, so a narrow panel squeezes
-@@ -249,7 +252,7 @@
+@@ -249,7 +252,7 @@ pub(super) fn layer_row(
      }
      let thumb = Rect::from_min_size(pos2(x, rect.center().y - ts / 2.0), vec2(ts, ts));
      if ts > 0.0 {
@@ -243,7 +1545,7 @@
          x += ts + 6.0;
      }
      let mut frame_clicked = false;
-@@ -305,6 +308,16 @@
+@@ -305,6 +308,16 @@ pub(super) fn layer_row(
          let m = ui.input(|i| i.modifiers);
          if load_at(m, p).is_some() {
              thumb_load_cursor(ctx, p, m);
@@ -260,9 +1562,9 @@
          }
      }
      // ⇧-click a mask thumbnail: disable / enable that mask; ⌥-click a layer mask: view it.
-@@ -356,7 +369,8 @@
+@@ -356,7 +369,8 @@ fn eye_cell(rect: Rect) -> Rect {
  }
-
+ 
  /// The row's fill (selection / hover), the label colour behind the eye column and the pro dividers.
 -fn paint_row_background(painter: &egui::Painter, t: &Tokens, l: &Layer, rect: Rect, selected: bool, is_hovered: bool) {
 +fn paint_row_background(painter: &egui::Painter, t: &Tokens, l: &Layer, rect: Rect, row: RowSel, is_hovered: bool) {
@@ -270,7 +1572,7 @@
      if t.pro {
          if selected {
              painter.rect_filled(rect, 0.0, t.row_selected);
-@@ -365,11 +379,10 @@
+@@ -365,11 +379,10 @@ fn paint_row_background(painter: &egui::Painter, t: &Tokens, l: &Layer, rect: Re
              painter.rect_filled(rect, 0.0, t.accent.gamma_multiply(0.12));
          }
      } else if selected {
@@ -285,7 +1587,7 @@
      }
      if l.artboard().is_some() && !selected && !is_hovered {
          // A faint band behind a board's row, so where each board starts stands out in a long
-@@ -378,7 +391,15 @@
+@@ -378,7 +391,15 @@ fn paint_row_background(painter: &egui::Painter, t: &Tokens, l: &Layer, rect: Re
      }
      let eye_cell = eye_cell(rect);
      if let Some((_, background)) = t.layer_label_colors(l.label) {
@@ -302,7 +1604,7 @@
      }
      if t.pro {
          // Paint dividers over the label so the eye column stays distinct.
-@@ -396,11 +417,22 @@
+@@ -396,11 +417,22 @@ fn eye_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, l: &Layer, row: RowSel
      // The whole eye column takes drags too (so a drag starting on it never reorders the row): dragging down
      // the eyes gives every row swept over the visibility the first eye toggled to (#8467).
      let eye_resp = ui.interact(eye_cell, ui.scope_id().with(("eye", l.id.0)), Sense::click_and_drag());
@@ -318,17 +1620,16 @@
      if l.visible {
 -        // Centre the drawing in the column while preserving the visibility hit area.
          icons::paint(ui, eye_cell, "eye", 15.0, t.layer_label_icon(l.label));
--    }
 +    } else if !t.pro && (eye_resp.hovered() || eye_resp.has_focus()) {
 +        icons::paint(ui, eye_cell, "eye-off", 15.0, t.text_dim);
-+    }
+     }
 +    let tip = tl!("Toggle visibility");
 +    eye_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, l.visible, format!("{tip} · {}", l.name)));
 +    let eye_resp = eye_resp.on_hover_text(tip);
      eye_sweep(ctx, l, rect, &eye_resp, actions);
      if eye_resp.clicked() {
          // ⌥-click shows only this layer; ⌥-click it again to restore the others.
-@@ -423,7 +455,7 @@
+@@ -423,7 +455,7 @@ fn paint_target_brackets(app: &PhotocraftApp, painter: &egui::Painter, t: &Token
      let vector_rect = rc.masks.thumb(crate::mask_thumbs_ui::MaskKind::Vector);
      // Photoshop frames the targeted thumbnail (pixels, mask or vector mask) of the active layer
      // with corner brackets.
@@ -337,7 +1638,7 @@
          let target = if app.ui.filter_mask_target == Some(l.id.0) && app.filter_mask_targeted() {
              // The Smart Filters row's filter mask thumbnail carries the brackets.
              None
-@@ -435,7 +467,7 @@
+@@ -435,7 +467,7 @@ fn paint_target_brackets(app: &PhotocraftApp, painter: &egui::Painter, t: &Token
              Some(thumb)
          };
          if let Some(r) = target {
@@ -346,7 +1647,7 @@
          }
      }
  }
-@@ -443,13 +475,12 @@
+@@ -443,13 +475,12 @@ fn paint_target_brackets(app: &PhotocraftApp, painter: &egui::Painter, t: &Token
  /// The layer name (and the kind sub-label of non-pixel rows); returns the name's rect.
  fn paint_row_name(painter: &egui::Painter, t: &Tokens, rc: &RowCtx<'_>, x: f32, name_right: f32) -> Option<Rect> {
      let (l, doc, rect, ts, selected) = (rc.l, rc.doc, rc.rect, rc.ts, rc.row.selected);
@@ -364,7 +1665,7 @@
      } else {
          egui::FontId::proportional(size)
      };
-@@ -458,7 +489,7 @@
+@@ -458,7 +489,7 @@ fn paint_row_name(painter: &egui::Painter, t: &Tokens, rc: &RowCtx<'_>, x: f32,
      // Photoshop rows show only the name; the kind sub-label is a Studio-theme addition.
      let is_pixel = t.pro || ts == 0.0 || matches!(l.content, LayerContent::Raster(_));
      let name_rect = crate::layer_row_ui::truncated(painter, &l.name, font, name_color, italic, name_right - x).map(|galley| {
@@ -373,7 +1674,7 @@
          let r = Rect::from_min_size(text_pos, galley.size());
          painter.galley(text_pos, galley, name_color);
          r
-@@ -470,7 +501,7 @@
+@@ -470,7 +501,7 @@ fn paint_row_name(painter: &egui::Painter, t: &Tokens, rc: &RowCtx<'_>, x: f32,
              LayerContent::Group(g) => crate::i18n::trn(crate::i18n::current(), g.children.len() as u64, "Group · {n} layer", "Group · {n} layers"),
              other => tl!(other.kind_name()).to_string(),
          };
@@ -382,16 +1683,16 @@
      }
      name_rect
  }
-@@ -618,7 +649,7 @@
+@@ -618,7 +649,7 @@ pub(super) fn layer_thumb_fit(cell: Rect, w: u32, h: u32) -> (Rect, Rect) {
      crate::channels_panel::fit_thumb(cell, w, h)
  }
-
+ 
 -fn draw_layer_thumb(app: &mut PhotocraftApp, ctx: &egui::Context, ui: &egui::Ui, doc: &photocraft_doc::Document, l: &Layer, rect: Rect, selected: bool) {
 +fn draw_layer_thumb(app: &mut PhotocraftApp, ctx: &egui::Context, ui: &egui::Ui, doc: &photocraft_doc::Document, l: &Layer, rect: Rect) {
      let t = Tokens::get(ctx);
      let p = ui.painter();
      if let Some(f) = &l.frame {
-@@ -637,14 +668,15 @@
+@@ -637,14 +668,15 @@ fn draw_layer_thumb(app: &mut PhotocraftApp, ctx: &egui::Context, ui: &egui::Ui,
      }
      match &l.content {
          LayerContent::Adjustment(_) | LayerContent::Group(_) => {
@@ -411,7 +1712,7 @@
          }
          // Gradient fills show the gradient itself (Photoshop); solid ones their colour.
          LayerContent::Fill(f) if crate::gradient_ui::paint_thumbnail(ui, l.id, f, rect) => {}
-@@ -667,13 +699,7 @@
+@@ -667,13 +699,7 @@ fn draw_layer_thumb(app: &mut PhotocraftApp, ctx: &egui::Context, ui: &egui::Ui,
              }
          }
      }
@@ -427,9 +1728,11 @@
 +    p.rect_stroke(rect, CornerRadius::same(if t.pro { 0 } else { t.radius_sm.round() as u8 }), stroke, StrokeKind::Outside);
      crate::smart_ui::thumb_badge(ui, l, rect);
  }
+diff --git a/crates/ui-egui/src/panels/layers.rs b/crates/ui-egui/src/panels/layers.rs
+index cc71b68..73018da 100644
 --- a/crates/ui-egui/src/panels/layers.rs
 +++ b/crates/ui-egui/src/panels/layers.rs
-@@ -430,8 +430,11 @@
+@@ -430,8 +430,11 @@ pub(super) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
          // A click follows the selected thumbnail; name that action for screen readers even
          // though dropping a whole layer row onto the same button always deletes the layer.
          trash.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!(label)));
@@ -442,7 +1745,7 @@
          if new_layer.clicked() {
              // A click makes the layer above the selection; ⌥-click asks first (the New Layer
              // dialog) and ⌘/Ctrl-click adds it below, as in Photoshop.
-@@ -497,7 +500,7 @@
+@@ -497,7 +500,7 @@ pub(super) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
              crate::i18n::fmt(tl!("Add a mask  (from the selection; {key} inverts)"), &[("key", &crate::shortcuts::pretty("Alt"))])
          };
          let mask_btn = ui.add_enabled_ui(mask_cmd.is_some(), |ui| icons::button(ui, "layer-mask", 26.0, false, &mask_tip)).inner;
@@ -451,22 +1754,25 @@
          if mask_btn.clicked()
              && let Some(cmd) = mask_cmd
          {
-@@ -606,8 +609,11 @@
+@@ -606,9 +609,12 @@ fn footer_menu_button(ui: &mut egui::Ui, icon: &str, size: f32, tip: &str) -> eg
  pub(crate) fn fx_button(ui: &mut egui::Ui, size: f32, tip: &str) -> egui::Response {
      let t = Tokens::get(ui.ctx());
      let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
 -    if resp.hovered() {
 +    if resp.hovered() || resp.has_focus() {
          ui.painter().rect_filled(r, t.radius_sm, t.hover);
-+    }
+     }
 +    if resp.has_focus() {
 +        ui.painter().rect_stroke(r, t.radius_sm, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
-     }
++    }
      let mut job = egui::text::LayoutJob::default();
      job.append("fx", 0.0, egui::TextFormat { font_id: egui::FontId::proportional(15.0), color: t.icon, italics: true, ..Default::default() });
+     let g = ui.painter().layout_job(job);
+diff --git a/crates/ui-egui/src/panels/layers_panel_ui.rs b/crates/ui-egui/src/panels/layers_panel_ui.rs
+index a7dc5f9..71f7455 100644
 --- a/crates/ui-egui/src/panels/layers_panel_ui.rs
 +++ b/crates/ui-egui/src/panels/layers_panel_ui.rs
-@@ -193,12 +193,12 @@
+@@ -193,12 +193,12 @@ pub(crate) fn thumbnail_geometry(size: LayerThumbnailSize, pro: bool) -> (f32, f
              if pro {
                  24.0
              } else {
@@ -480,10 +1786,12 @@
 +    let row = if thumb == 0.0 { 23.0 } else { (thumb + 8.0).max(32.0) };
      (thumb, row)
  }
-
+ 
+diff --git a/crates/ui-egui/src/panels/options_bar.rs b/crates/ui-egui/src/panels/options_bar.rs
+index 3e90347..15384d8 100644
 --- a/crates/ui-egui/src/panels/options_bar.rs
 +++ b/crates/ui-egui/src/panels/options_bar.rs
-@@ -88,10 +88,8 @@
+@@ -88,10 +88,8 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                  // Include its gutter in the container layout, including right-aligned actions.
                  egui::Frame::NONE.inner_margin(egui::Margin { right: 2, ..Default::default() }).show(ui, |ui| {
                      crate::direction::horizontal_centered(ui, |ui| {
@@ -496,12 +1804,16 @@
                          // The tool preset picker is greyed while warping, as in the reference (#12503).
                          let warping = app.ui.transform.as_ref().is_some_and(|s| s.warp.is_some());
                          let tool_icon = ui
+diff --git a/crates/ui-egui/src/panels/status_bar.rs b/crates/ui-egui/src/panels/status_bar.rs
+index 4313e64..73b7930 100644
 --- a/crates/ui-egui/src/panels/status_bar.rs
 +++ b/crates/ui-egui/src/panels/status_bar.rs
-@@ -38,28 +38,33 @@
+@@ -38,28 +38,33 @@ pub fn status_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                          let animated = app.session.prefs().general.animated_zoom;
                          crate::zoom_levels::set_from_field(&mut app.ui.views[i], field.dragged() || field.drag_started(), pct, animated);
                      }
+-                    widgets::vline(ui, 16.0);
+-                    label(ui, &crate::i18n::fmt(tl!("{mode} Color · {bits} bit"), &[("mode", mode), ("bits", &bits.to_string())]));
 +                    let fit = crate::shortcuts::tip_label(app, "Fit on Screen", "view.fitOnScreen");
 +                    if widgets::compact_button(ui, tl!("Fit"), control_h).on_hover_text(fit).clicked() {
 +                        let _ = app.run("view.fitOnScreen", serde_json::json!({}));
@@ -510,13 +1822,11 @@
 +                    if widgets::compact_button(ui, "100%", control_h).on_hover_text(actual).clicked() {
 +                        let _ = app.run("view.actualPixels", serde_json::json!({}));
 +                    }
+                     widgets::vline(ui, 16.0);
+                     label(ui, &format!("{w} × {h} px"));
+                     widgets::vline(ui, 16.0);
++                    label(ui, &crate::i18n::fmt(tl!("{mode} Color · {bits} bit"), &[("mode", mode), ("bits", &bits.to_string())]));
 +                    widgets::vline(ui, 16.0);
-+                    label(ui, &format!("{w} × {h} px"));
-                     widgets::vline(ui, 16.0);
-                     label(ui, &crate::i18n::fmt(tl!("{mode} Color · {bits} bit"), &[("mode", mode), ("bits", &bits.to_string())]));
--                    widgets::vline(ui, 16.0);
--                    label(ui, &format!("{w} × {h} px"));
-                     widgets::vline(ui, 16.0);
                      label(ui, &crate::i18n::trn(crate::i18n::current(), layers as u64, "{n} layer", "{n} layers"));
                  } else {
                      label(ui, tl!("No document"));
@@ -544,14 +1854,16 @@
                      if app.session.has_jobs() {
                          ui.add_space(6.0);
                          crate::jobs_ui::status_progress(app, ui);
+diff --git a/crates/ui-egui/src/panels/title_bar.rs b/crates/ui-egui/src/panels/title_bar.rs
+index 7da215f..f8d0875 100644
 --- a/crates/ui-egui/src/panels/title_bar.rs
 +++ b/crates/ui-egui/src/panels/title_bar.rs
 @@ -1,3 +1,4 @@
 +use crate::APP_NAME;
  use super::{PhotocraftApp, Sense, Tokens, icons, theme, vec2, widgets};
-
+ 
  // ----------------------------------------------------------------------------- title bar
-@@ -48,8 +49,8 @@
+@@ -48,8 +49,8 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
              let title = app
                  .session
                  .active()
@@ -562,7 +1874,7 @@
              // The menus and the far-end controls are laid out first; the title is centred in
              // whatever room is left between them (`free`, left to right: menus then controls, or
              // controls then menus in a right-to-left UI), shortened or dropped rather than drawn
-@@ -63,7 +64,7 @@
+@@ -63,7 +64,7 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                      ui.add_space(lead + 4.0);
                  }
                  if !system {
@@ -571,7 +1883,38 @@
                      let (mark, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
                      crate::brand::paint_mark(ui, mark);
                      ui.add_space(6.0);
-@@ -107,10 +108,16 @@
+@@ -95,6 +96,7 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+                     // (Preferences), then search (Edit › Search), and narrows the switcher
+                     // (Window › Workspace) before anything runs over.
+                     let room = ui.available_width();
++                    let agent_btn_w = if room >= WORKSPACE_MIN + 2.0 * ICON_SLOT + 72.0 { 66.0 } else { 0.0 };
+                     let icons_shown: u8 = if room >= WORKSPACE_MIN + 2.0 * ICON_SLOT {
+                         2
+                     } else if room >= WORKSPACE_MIN + ICON_SLOT {
+@@ -102,15 +104,38 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+                     } else {
+                         0
+                     };
+-                    let ws_width = (room - f32::from(icons_shown) * ICON_SLOT - 6.0).clamp(WORKSPACE_MIN, 130.0);
++                    let ws_width = (room - f32::from(icons_shown) * ICON_SLOT - agent_btn_w - 6.0).clamp(WORKSPACE_MIN, 130.0);
++                    if agent_btn_w > 0.0 {
++                        let active = app.agent_panel.open;
++                        let fill = if active { t.accent } else { t.card };
++                        let text_col = if active { egui::Color32::from_rgb(12, 16, 22) } else { t.text };
++                        let btn = ui
++                            .add(
++                                egui::Button::new(egui::RichText::new("AI 助手").size(12.0).color(text_col))
++                                    .fill(fill)
++                                    .stroke(egui::Stroke::new(1.0, if active { t.accent } else { t.separator }))
++                                    .corner_radius(egui::CornerRadius::same(6))
++                                    .min_size(vec2(60.0, 24.0)),
++                            )
++                            .on_hover_text("展开/收起 P一下 AI 设计助手 (⌘⇧A)");
++                        if btn.clicked() {
++                            app.agent_panel.open = !app.agent_panel.open;
++                        }
++                    }
+                     if room >= WORKSPACE_MIN && widgets::dropdown(ui, "workspace", tl!("Workspace"), &mut ws, &opts, ws_width) {
                          app.ui.workspace = ws;
                          crate::menus::apply_workspace(app);
                      }
@@ -592,40 +1935,41 @@
                      }
                      let (theme_icon, appearance_label) = match app.session.prefs().interface.appearance_mode {
                          photocraft_engine::prefs::AppearanceMode::Auto => ("monitor", tl!("Auto")),
-@@ -170,9 +177,9 @@
+@@ -170,9 +195,9 @@ pub fn system_title_bar(app: &PhotocraftApp) -> bool {
  /// drops out and only the app name (and the `*`) remains (#5037).
  pub fn window_title(app: &PhotocraftApp) -> String {
      if !app.session.prefs().interface.show_file_name_in_title {
 -        return format!("{}PhotoCraft", if app.session.active().is_some_and(|d| d.is_dirty()) { "*" } else { "" });
--    }
--    app.session.active().map(|d| format!("{}{} \u{2014} PhotoCraft", if d.is_dirty() { "*" } else { "" }, d.doc.name)).unwrap_or_else(|| "PhotoCraft".into())
 +        return format!("{}{APP_NAME}", if app.session.active().is_some_and(|d| d.is_dirty()) { "*" } else { "" });
-+    }
+     }
+-    app.session.active().map(|d| format!("{}{} \u{2014} PhotoCraft", if d.is_dirty() { "*" } else { "" }, d.doc.name)).unwrap_or_else(|| "PhotoCraft".into())
 +    app.session.active().map(|d| format!("{}{} \u{2014} {APP_NAME}", if d.is_dirty() { "*" } else { "" }, d.doc.name)).unwrap_or_else(|| APP_NAME.into())
  }
-
+ 
  /// Keep the OS window title (and the taskbar / Alt-Tab entry) on the active file. Sends
-@@ -186,7 +193,7 @@
+@@ -186,7 +211,7 @@ pub fn sync_window_title(app: &mut PhotocraftApp, ctx: &egui::Context) {
  }
-
+ 
  /// The in-app title line. It reads left to right as a whole, so a right-to-left document name keeps
 -/// "— PhotoCraft" after it, at the right; egui orders the name's own words.
 +/// "— P一下" after it, at the right; egui orders the name's own words.
  pub(crate) fn title_job(title: &str, font: egui::FontId, color: egui::Color32) -> egui::text::LayoutJob {
      let mut job = egui::text::LayoutJob::simple_singleline(title.to_owned(), font, color);
      job.direction = egui::epaint::text::TextDirection::LeftToRight;
+diff --git a/crates/ui-egui/src/panels/toolbar.rs b/crates/ui-egui/src/panels/toolbar.rs
+index a8ed212..e790f55 100644
 --- a/crates/ui-egui/src/panels/toolbar.rs
 +++ b/crates/ui-egui/src/panels/toolbar.rs
-@@ -6,7 +6,7 @@
-
+@@ -6,7 +6,7 @@ use crate::state::ToolbarSide;
+ 
  /// The toolbar's single-column width and its second column's button width, in points.
  pub(crate) fn toolbar_columns(pro: bool) -> (f32, f32) {
 -    if pro { (40.0, 30.0) } else { (50.0, 36.0) }
 +    if pro { (40.0, 30.0) } else { (42.0, 30.0) }
  }
-
+ 
  /// The toolbar panel's width in points: one column, or two when the header chevron asks for them.
-@@ -167,7 +167,7 @@
+@@ -167,7 +167,7 @@ fn more_slot_flyout(app: &mut PhotocraftApp, ui: &mut egui::Ui, button: &egui::R
  pub fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
      let t = Tokens::get(ui.ctx());
      let (_, bx) = toolbar_columns(t.pro);
@@ -634,7 +1978,7 @@
      let sections = visible_sections(&app.session.prefs().toolbar.hidden);
      // Two columns when the header chevron asks for them; a column that doesn't fit scrolls.
      let double = app.ui.panels.toolbar_double;
-@@ -184,7 +184,7 @@
+@@ -184,7 +184,7 @@ pub fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
              let (shrink, grow) = if side == ToolbarSide::Right { ("chevrons-right", "chevrons-left") } else { ("chevrons-left", "chevrons-right") };
              icons::paint(ui, cr, if double { shrink } else { grow }, 11.0, if resp.hovered() { t.text } else { t.text_faint });
              resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Toolbar")));
@@ -643,7 +1987,7 @@
                  app.ui.panels.toolbar_double = !double;
              }
              let other = side.other();
-@@ -202,22 +202,9 @@
+@@ -202,22 +202,9 @@ pub fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
              }
          });
          ui.add_space(4.0);
@@ -669,7 +2013,7 @@
          let flyout_id = egui::Id::unique("tool-flyout");
          let held_id = flyout_id.with("held");
          if ui.input(|i| i.pointer.any_pressed()) {
-@@ -262,7 +249,7 @@
+@@ -262,7 +249,7 @@ pub fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                                      Some(sc) => format!("{}  ({})", tl!(tool.label()), crate::shortcuts::pretty(&sc)),
                                      None => tl!(tool.label()).to_string(),
                                  };
@@ -678,33 +2022,35 @@
                                  if slot.len() > 1 {
                                      paint_toolbar_flyout_indicator(ui, &t, &resp, side);
                                  }
-@@ -449,7 +436,7 @@
+@@ -449,7 +436,7 @@ pub fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
          ui.add_space(if t.pro { 8.0 } else { 14.0 });
          // Centred in the tool column as it is before the tools scroll: a scroll bar widens the
          // UI it is in, and the chips moved over by its width (#7316).
 -        color_chips(app, ui, double, full.width());
 +        color_chips(app, ui, double, content_width);
          ui.add_space(8.0);
-
+ 
          let layout = if double { egui::Layout::left_to_right(egui::Align::Min) } else { egui::Layout::top_down(egui::Align::Min) };
-@@ -530,7 +517,7 @@
+@@ -530,7 +517,7 @@ pub fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
  /// Glyph size of a toolbar tool button. Pro fills two thirds of the button, close to Photoshop's
  /// toolbar glyphs (#2665); the other themes keep the general icon-button proportion.
  pub(super) fn toolbar_icon_size(box_size: f32, pro: bool) -> f32 {
 -    (box_size * if pro { 2.0 / 3.0 } else { 0.52 }).round()
 +    (box_size * if pro { 2.0 / 3.0 } else { 0.60 }).round()
  }
-
+ 
  /// Paints a triangle on the bottom corner of an icon button that faces the canvas (bottom right,
-@@ -555,7 +542,7 @@
+@@ -555,7 +542,7 @@ fn chip_metrics(pro: bool) -> (f32, f32) {
  const CHIP_ICON: f32 = 13.0;
-
+ 
  /// Studio themes: round chip diameter and the background chip's vertical offset (points).
 -pub(super) const STUDIO_CHIP: (f32, f32) = (30.0, 19.0);
 +pub(super) const STUDIO_CHIP: (f32, f32) = (24.0, 14.0);
-
+ 
  /// Room under the round chips for the Default Colors and Switch Colors buttons.
  const STUDIO_ROW: f32 = 15.0;
+diff --git a/crates/ui-egui/src/theme.rs b/crates/ui-egui/src/theme.rs
+index 2c08f63..2a8557b 100644
 --- a/crates/ui-egui/src/theme.rs
 +++ b/crates/ui-egui/src/theme.rs
 @@ -1,8 +1,7 @@
@@ -718,7 +2064,7 @@
  //! - **Classic**: a deliberately Windows-2000-era look (grey bevels, square corners, navy selection)
  //!   for people who prefer it.
  //! - **Adwaita** (Light and Dark): the Studio layout in GNOME's libadwaita palette, so the app sits
-@@ -334,41 +333,41 @@
+@@ -334,41 +333,41 @@ impl Tokens {
              },
              ThemeKind::Studio => Tokens {
                  kind,
@@ -790,7 +2136,7 @@
                  histogram_level: 225,
                  caption_close: Color32::from_rgb(196, 43, 28),
                  caption_close_text: Color32::WHITE,
-@@ -376,39 +375,39 @@
+@@ -376,39 +375,39 @@ impl Tokens {
              },
              ThemeKind::StudioLight => Tokens {
                  kind,
@@ -860,7 +2206,7 @@
                  histogram_level: 240,
                  caption_close: Color32::from_rgb(196, 43, 28),
                  caption_close_text: Color32::WHITE,
-@@ -1021,6 +1020,7 @@
+@@ -1021,6 +1020,7 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
      // including when an integration or restored egui state pinned its own theme preference.
      ctx.set_theme(egui::ThemePreference::System);
      let t = Tokens::for_kind(kind);
@@ -868,7 +2214,7 @@
      ctx.data_mut(|d| d.insert_temp(egui::Id::unique("photocraft-theme"), t));
      let mut v = if t.dark() { Visuals::dark() } else { Visuals::light() };
      v.panel_fill = t.chrome;
-@@ -1064,15 +1064,23 @@
+@@ -1064,15 +1064,23 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
      }
      ctx.set_visuals(v);
      ctx.global_style_mut(|s| {
@@ -897,7 +2243,7 @@
          s.spacing.button_padding = egui::vec2(10.0, 4.0);
          s.spacing.interact_size = egui::vec2(24.0, 24.0);
          s.spacing.slider_width = 150.0;
-@@ -1089,7 +1097,7 @@
+@@ -1089,7 +1097,7 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
          if scroll.floating {
              scroll.interact_handle_opacity = 1.0;
              scroll.interact_background_opacity = 0.4;
@@ -906,11 +2252,13 @@
          }
          s.spacing.scroll = scroll;
          s.spacing.tooltip_width = 280.0;
+diff --git a/crates/ui-egui/src/theme/tests.rs b/crates/ui-egui/src/theme/tests.rs
+index d869649..9eb8c63 100644
 --- a/crates/ui-egui/src/theme/tests.rs
 +++ b/crates/ui-egui/src/theme/tests.rs
-@@ -200,13 +200,18 @@
+@@ -200,13 +200,18 @@ fn studio_dark_keeps_square_colour_chips() {
  }
-
+ 
  #[test]
 -fn studio_text_contrast_is_high() {
 -    let t = Tokens::for_kind(ThemeKind::Studio);
@@ -932,11 +2280,13 @@
 +        assert!(contrast(Color32::WHITE, t.accent) >= 3.0, "{kind:?}: checked control symbol");
 +    }
  }
-
+ 
  /// WCAG 2 contrast ratio, the measure libadwaita's own palette is held to.
+diff --git a/crates/ui-egui/src/tools/retouch_ui.rs b/crates/ui-egui/src/tools/retouch_ui.rs
+index 68abe3d..9f6b50e 100644
 --- a/crates/ui-egui/src/tools/retouch_ui.rs
 +++ b/crates/ui-egui/src/tools/retouch_ui.rs
-@@ -914,22 +914,20 @@
+@@ -914,22 +914,20 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
              crate::widgets::checkbox(ui, &mut o.sample_all.spot_healing, tl!("Sample All Layers"));
          }
          Tool::Remove => {
@@ -969,53 +2319,3 @@
              }
          }
          Tool::Patch => {
---- a/crates/ui-egui/src/lib.rs
-+++ b/crates/ui-egui/src/lib.rs
-@@ -8,6 +8,8 @@
- // `control::inspect` builds the whole UI snapshot in one `json!`, past the default limit of 128.
- #![recursion_limit = "256"]
- #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
-+
-+pub const APP_NAME: &str = "P一下";
-
- /// PhotoCraft as craft-update knows it, with its 128 px icon and accent colour: the update
- /// prompt shows both, and an AppImage's menu entry gets the icon.
---- a/crates/ui-egui/src/panels/brand.rs
-+++ b/crates/ui-egui/src/panels/brand.rs
-@@ -1,13 +1,11 @@
--//! The PhotoCraft brand mark at the left of the title bar: the app icon (the kitsune,
--//! `assets/app-icon/`, see its README), where Photoshop shows its "Ps" tile. The PNG carries the
--//! icon's rounded corners; it is decoded once per context into a mipmapped texture, so it stays
-+//! The P一下 icon at the left of the title bar. The PNG carries the rounded corners.
-+//! It is decoded once per context into a mipmapped texture to stay crisp at title-bar size.
--//! crisp at the title bar's size on any display scale.
-
- use egui::{Color32, Context, Id, Rect, TextureHandle, TextureOptions, Ui, pos2};
- use photocraft_codecs::{ChannelLayout, SampleType};
-
- /// 128 px: sharp at 20 pt on a 3× display, and the mipmaps keep it clean at 1×.
--const ICON_PNG: &[u8] = include_bytes!("../../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.photocraft.png");
-+const ICON_PNG: &[u8] = include_bytes!("../../../../assets/app-icon/pyixia-mark.png");
-
- /// The icon's pixels (one transparent pixel if it couldn't be decoded, which a test rules out).
- fn decode() -> egui::ColorImage {
---- a/apps/photocraft/src/main.rs
-+++ b/apps/photocraft/src/main.rs
-@@ -151,7 +151,7 @@
-     eframe::NativeOptions {
-         viewport: viewport
-             .with_app_id(APP_ID)
--            .with_title("PhotoCraft")
-+            .with_title(photocraft_ui_egui::APP_NAME)
-             .with_inner_size([1440.0, 900.0])
-             .with_min_inner_size(photocraft_ui_egui::MIN_WINDOW_SIZE)
-             .with_drag_and_drop(true)
-@@ -495,7 +495,7 @@
-     let created_in_callback = app_created.clone();
-     let started_sentinel = sentinel.clone();
-     let result = eframe::run_native(
--        "PhotoCraft",
-+        photocraft_ui_egui::APP_NAME,
-         options,
-         Box::new(move |cc| {
-             created_in_callback.store(true, std::sync::atomic::Ordering::Relaxed);
