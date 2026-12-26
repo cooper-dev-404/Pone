@@ -747,6 +747,7 @@ class DesignToolRegistry:
                     'output_path': {'type': 'string', 'description': '可选另存路径；省略时在原路径快照后更新。'},
                     'layer': {'description': '目标文字图层的整数 ID 或唯一名称。'},
                     'text': {'type': 'string', 'description': '新的文字内容。'},
+                    'retry_of': {'type': 'string', 'description': '仅更换图层引用重试同一修改时填原 failed_call_id。'},
                     'font': {'type': 'string', 'description': '可选新字体家族名。'},
                     'size_px': {'type': 'number', 'description': '推荐：直观画布像素字号（自动按文档 DPI 换算 pt）。'},
                     'size': {'type': 'number', 'description': '可选新字号（引擎 pt 单位；300DPI 文档 1pt≈4.17px，请优先用 size_px）。'},

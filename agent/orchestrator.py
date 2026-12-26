@@ -27,7 +27,7 @@ from .model_client import ModelAPIError, OpenAICompatClient, UsageStats
 from .tools_registry import DesignToolRegistry
 from .turn_harness import (
     InvalidToolArguments, TurnGuard, TurnReview, normalize_calls, parse_call, review_message,
-    action_signature, validate_arguments,
+    action_signature, export_count, requests_export, validate_arguments,
 )
 
 
@@ -42,7 +42,7 @@ STATIC_SYSTEM_PROMPT_HEADER = """你是「P一下 AI 设计助手」，内置在
    - 常见排版直接用常驻高阶工具一步完成：画布加高/改尺寸用 `resize_canvas`（自动无缝延展底层背景），改标题/加粗/居中用 `edit_text_layer(size_px, bold, align="center")`，新增副标题/祝福语用 `create_text_layer(text, position="bottom", size_px=26)`，**严禁绕路多次调 `command_search` 和 `command_batch` 猜底层命令**。
    - 磁盘稿另存成功后，后续编辑、读稿、撤销及导出默认使用新稿，省略 document_path 和 sources 即可。只有明确要操作其他文件时才传路径。
    - 互不依赖的操作可合并到同一步。依赖前一步成功的操作应先检查结果，失败时不要继续改原稿。
-   - 写入失败或 verification_warnings 非空时先查明原因。按 layer_id 修正原文字层并核对回读，不能重复创建。因未通过校验而暂停的 batch_export 需在修正后重新调用。未收到交付目录时不能声称已导出。
+   - 写入失败或 verification_warnings 非空时先查明原因。按 layer_id 修正原文字层并核对回读，不能重复创建。若因找不到图层而更换引用重试，edit_text_layer 的 retry_of 填原失败调用的 ID。因未通过校验而暂停的 batch_export 需在修正后重新调用。未收到交付目录时不能声称已导出。
 3. **分层换主体与生图防循环**：
    - 若原主体是独立图层（如 `商品原图`），直接一次调用 `place_generated_layer(prompt, rect, hide_layer="商品原图", remove_background=true)`（或 `generative_fill`）一步完成隐藏旧层、居中缩放与自动去白底抠图，**无需再调 `semantic_matte` 或手动栅格化/解剪贴**。
    - 外部生图工具（`generative_fill` / `place_generated_layer` / `generative_expand`）**每轮最多成功调用 1 次**；生成后仅做位置/明暗微调或直接向用户汇报，严禁看图后循环重调生图！
@@ -477,7 +477,8 @@ class AgentOrchestrator:
         guard = TurnGuard()
         generated_assets: dict[tuple[str, str], bytes] = {}
         cached_request = None
-        review = TurnReview(live_document=canvas_id[0] if canvas_id else None)
+        review = TurnReview(live_document=canvas_id[0] if canvas_id else None,
+                            export_requested=requests_export(raw_user_text), requested_count=export_count(raw_user_text))
         turn_start_cost = session.usage.estimated_cost_cny
         max_steps = max(1, int(self.config.max_steps_per_turn))
         max_turn_cost = max(0.05, float(getattr(self.config, 'max_turn_cost_cny', 0.80)))
@@ -516,9 +517,15 @@ class AgentOrchestrator:
 
             # 待核验时允许模型继续调工具，但不能把未经核实的完成声明流式发给用户。
             pending = review.has_issues()
+            # 导出声明须等完整回复和交付记录核对后才能发给用户。
+            buffered: list[str] = []
 
             def _on_delta(kind: str, piece: str) -> None:
-                if not cancel_ev.is_set() and not (pending and kind == 'content'):
+                if cancel_ev.is_set():
+                    return
+                if kind == 'content':
+                    buffered.append(piece)
+                else:
                     _emit('delta', {'kind': kind, 'text': piece})
 
             try:
@@ -551,9 +558,13 @@ class AgentOrchestrator:
                 stop_reason = 'incomplete'
                 break
             calls = normalize_calls(turn.tool_calls)
-            if pending and not calls:
-                stop_reason = 'needs_review'
-                break
+            if not calls:
+                review.finalize(None if live else session.active_document, turn.content)
+                if review.has_issues():
+                    stop_reason = 'needs_review'
+                    break
+                if buffered:
+                    _emit('delta', {'kind': 'content', 'text': ''.join(buffered)})
             assistant_msg: dict[str, Any] = {'role': 'assistant', 'content': turn.content or ''}
             if calls:
                 assistant_msg['tool_calls'] = calls
@@ -592,8 +603,8 @@ class AgentOrchestrator:
                         (spec is not None and spec.risk != 'safe')
                         or (tool_name == 'snapshot_undo' and parsed_args.get('action') == 'undo')
                     )
-                    if tool_name == 'batch_export' or (doc_write and not payload.get('blocked')):
-                        review.record(tool_name, parsed_args, payload, ok)
+                    if tool_name in ('batch_export', 'canvas_observe') or (doc_write and not payload.get('blocked')):
+                        review.record(tool_name, parsed_args, payload, ok, tc['id'])
                     feedback = payload if model_result is None else model_result
                     if budget_notice and isinstance(feedback, dict):
                         feedback = {**feedback, '_budget_notice': budget_notice}
@@ -713,10 +724,13 @@ class AgentOrchestrator:
                     continue
                 except Exception as err:
                     guard.failures[tool_name] += 1
-                    record(enrich_tool_error(
+                    failure = enrich_tool_error(
                         tool_name, str(err), args=parsed_args, layer_names=session.last_layer_names,
                         required_params=list(spec.input_schema.get('required') or []) if spec else None,
-                    ))
+                    )
+                    if tool_name == 'edit_text_layer':
+                        failure['failed_call_id'] = tc['id']
+                    record(failure)
                     continue
 
                 guard.succeeded(
@@ -807,6 +821,11 @@ class AgentOrchestrator:
             'cancelled': cancelled,
             'stop_reason': stop_reason,
             'pending_issues': issues,
+            'task_progress': {
+                'successful_actions': sorted(review.performed),
+                'export_requested': review.export_requested,
+                'verified_files': review.output_count,
+            },
             'turn_cost_cny': round(session.usage.estimated_cost_cny - turn_start_cost, 6),
             'tool_trace': tool_trace,
             'usage': session.usage.to_dict(),

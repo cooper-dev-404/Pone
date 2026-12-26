@@ -474,10 +474,59 @@ class TurnReplay(unittest.TestCase):
         self.assertEqual(out['stop_reason'], 'incomplete')
         self.assertNotIn('已经', out['reply'])
 
+    def test_export_requires_evidence_and_does_not_leak_unverified_text(self):
+        for index, message in enumerate(['改标题并导出', '请导出', '改标题']):
+            with self.subTest(message=message):
+                events = []
+
+                def chat(messages, on_delta, **kwargs):
+                    if index == 0 and messages[-1]['role'] == 'user':
+                        return batch(call('edit_text_layer', {'layer': 5, 'text': '夏日'}))
+                    on_delta('content', '已改好并导出三个尺寸')
+                    return ChatTurnResult(content='已改好并导出三个尺寸')
+
+                self.planner.chat.side_effect = chat
+                out = self.orch.run_turn(message, emit=lambda e, d: events.append((e, d)))
+                self.assertEqual(out['stop_reason'], 'needs_review')
+                self.assertIn('未导出', out['reply'])
+                self.assertNotIn('已改好并导出', str(events))
+
+    def test_verified_export_and_question(self):
+        file = self.root / 'A.png'
+        file.write_bytes(b'png')
+        self.registry.call.return_value = {
+            'delivery_dir': str(self.root),
+            'manifest': {'documents': [{'outputs': [{'file': file.name, 'bytes': 3}]}]},
+        }
+        for expected in ('completed', 'needs_review'):
+            self.planner.chat.side_effect = [batch(call('batch_export')), ChatTurnResult(content='已导出')]
+            self.assertEqual(self.orch.run_turn('帮我导出')['stop_reason'], expected)
+            file.unlink(missing_ok=True)
+        for text in ('如何导出？', '先不导出'):
+            self.planner.chat.side_effect = [ChatTurnResult(content='收到')]
+            self.assertEqual(self.orch.run_turn(text)['stop_reason'], 'completed')
+
+    def test_distinct_targets_cannot_clear_failure_using_identical_text(self):
+        self.registry.call.side_effect = [ValueError('找不到图层「A」'), {'layer_id': 2}]
+        out = self.replay(batch(call('edit_text_layer', {'layer': 'A', 'text': '上新'}),
+                                call('edit_text_layer', {'layer': 'B', 'text': '上新'}),
+                                call('batch_export')))
+        self.assertEqual(self.registry.call.call_count, 2)
+        self.assertTrue(out['tool_trace'][-1]['deferred'])
+        self.assertIn('找不到图层「A」', out['reply'])
+
+    def test_failed_vision_is_not_a_successful_observation(self):
+        self.registry.call.side_effect = ValueError('没有预览')
+        out = self.replay(batch(call('canvas_observe', {'question': '有重叠吗'})),
+                          ChatTurnResult(content='我看过了，没有重叠'))
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.assertNotIn('我看过了', out['reply'])
+
     def test_model_can_fix_failed_call_after_feedback(self):
         self.registry.call.side_effect = [ValueError('找不到图层'), {'snapshot_id': 's1'}]
-        out = self.replay(batch(call('edit_text_layer', {'layer': '标题', 'text': '新标题'})),
-                          batch(call('edit_text_layer', {'layer': '海报标题', 'text': '新标题'})))
+        out = self.replay(batch(call('edit_text_layer', {'layer': '标题', 'text': '新标题'}, 'missing')),
+                          batch(call('edit_text_layer', {'layer': '海报标题', 'text': '新标题',
+                                                         'retry_of': 'missing'})))
         self.assertEqual([t['ok'] for t in out['tool_trace']], [False, True])
         self.assertEqual(out['tool_trace'][-1]['result']['snapshot_id'], 's1')
         self.assertEqual(out['pending_issues'], [])

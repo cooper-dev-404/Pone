@@ -163,10 +163,59 @@ def _document_key(path: Any) -> str:
         return str(path)
 
 
+def requests_export(text: str) -> bool:
+    """只提取明确的导出请求。保留普通问答和否定指令。"""
+    if re.search(r'怎么|如何|能否|是否|什么|为什么|教我|告诉我|[?？]', text):
+        return False
+    return any(re.search(r'导出|批量出图|\bexport\b', part, re.I)
+               and not re.search(r'(?:不|别|无需|取消|暂缓|不要|不用|do not|don.t)\s*(?:再|立即|自动|批量)?(?:导出|出图|export)', part, re.I)
+               for part in re.split(r'[，。！？,\n]', text))
+
+
+def export_count(text: str) -> int | None:
+    count = re.search(r'导出(?:了|为)?\s*(\d+|[一二两三四五六七八九十])\s*(?:个|种)?尺寸', text)
+    if not count:
+        return None
+    value = count[1].replace('两', '二')
+    return int(value) if value.isdecimal() else '〇一二三四五六七八九十'.index(value)
+
+
+def verified_outputs(result: dict[str, Any], counts: set[int]) -> int:
+    """引擎已解码验证尺寸。完成判定还需核实清单所列文件已发布。"""
+    folder = result.get('delivery_dir')
+    manifest = result.get('manifest')
+    docs = manifest.get('documents') if isinstance(manifest, dict) else None
+    if not folder or not docs:
+        return 0
+    files = set()
+    try:
+        for doc in docs:
+            if not doc.get('outputs'):
+                return 0
+            if counts and counts != {len({tuple(item['pixels']) for item in doc['outputs']})}:
+                return 0
+            for item in doc['outputs']:
+                file = Path(folder) / item['file']
+                if not file.is_file() or file.stat().st_size != item['bytes'] or item['bytes'] <= 0:
+                    return 0
+                files.add(file)
+    except (OSError, KeyError, TypeError, AttributeError):
+        return 0
+    return len(files)
+
+
 @dataclass
 class TurnReview:
     """只跟踪本轮未解决的写入、排版及交付问题。只读查询不能消除写入错误。"""
     live_document: str | None = None
+    export_requested: bool = False
+    requested_count: int | None = None
+    output_count: int = 0
+    performed: set[str] = field(default_factory=set)
+    missing: list[str] = field(default_factory=list)
+    delivered: dict[tuple[str, ...], dict[str, Any]] = field(default_factory=dict)
+    observation_error: str | None = None
+    failed_targets: dict[str, tuple[tuple[str, str, str], str | None]] = field(default_factory=dict)
     failures: dict[tuple[str, str, str], str] = field(default_factory=dict)
     warnings: dict[tuple[str, int], str] = field(default_factory=dict)
     exports: dict[tuple[str, ...], str] = field(default_factory=dict)
@@ -196,12 +245,17 @@ class TurnReview:
                 return f'图层 #{layer} 尚未通过校验。请用 edit_text_layer 修正该层后再导出。{warning}'
         return None
 
-    def record(self, tool: str, args: dict[str, Any], result: dict[str, Any], ok: bool) -> None:
+    def record(self, tool: str, args: dict[str, Any], result: dict[str, Any], ok: bool,
+               call_id: str = '') -> None:
         error = str(result.get('error') or result.get('message') or '未执行')[:300]
+        if tool == 'canvas_observe':
+            self.observation_error = None if ok else error
+            return
         if tool == 'batch_export':
             sources = self._sources(args)
             if ok:
                 self.exports.pop(sources, None)
+                self.delivered[sources] = result
             else:
                 self.exports[sources] = '修正后需要重新导出。' if result.get('deferred') else error
             return
@@ -214,17 +268,23 @@ class TurnReview:
             ref = args.get('layer_name') or args.get('text')
         key = (doc, tool, compact_json(ref))
         if not ok:
-            # 未找到的图层可能要改用另一个名称或 ID，按请求的文案识别这次重试。
-            if tool == 'edit_text_layer' and args.get('text') and ('找不到图层' in error or '同名项' in error):
-                key = (doc, tool, '文案=' + str(args['text']))
             self.failures[key] = error
+            if tool == 'edit_text_layer' and call_id and ('找不到图层' in error or '同名项' in error):
+                self.failed_targets[call_id] = (key, args.get('text'))
             return
 
+        self.performed.add(tool)
         self.failures.pop(key, None)
-        # 参数损坏时没有可用的图层引用。同稿同工具的有效重试即可解除。
         self.failures.pop((doc, tool, 'null'), None)
-        if tool == 'edit_text_layer' and args.get('text'):
-            self.failures.pop((doc, tool, '文案=' + str(args['text'])), None)
+        # 文案相同不能证明是同一目标。换引用重试必须指明失败的调用。
+        retry_id = args.get('retry_of')
+        retry = self.failed_targets.get(retry_id) if isinstance(retry_id, str) else None
+        if retry and retry[0][:2] == (doc, tool) and retry[1] == args.get('text'):
+            self.failures.pop(retry[0], None)
+        for sources in list(self.delivered):
+            if doc in sources:
+                del self.delivered[sources]
+                self.exports[sources] = '导出后又修改了源稿，请重新导出。'
 
         # 同一稿件内按 ID 跟踪排版状态。另存继承源图层告警，撤销恢复快照前的告警。
         snapshot = result.get('snapshot_id')
@@ -265,11 +325,27 @@ class TurnReview:
     def latest_snapshot(self) -> str | None:
         return next(reversed(self.before), None)
 
+    def finalize(self, active: str | None, reply: str) -> None:
+        if not self.performed and not self.failures and re.search(r'已(?:经)?(?:帮你|为你)?(?:修改|改好|编辑|调整|移动|隐藏|置入)了?', reply):
+            self.missing.append('未记录到成功的稿件修改，请检查目标文档。')
+        claimed = re.search(r'(?:已|成功|帮你)[^。！？\n]{0,18}(?<!未)(?<!不)导出|导出(?:了|成功|完成)', reply)
+        if not (self.export_requested or claimed or self.delivered) or self.exports:
+            return
+        doc = self._document(active)
+        receipts = [res for sources, res in self.delivered.items()
+                    if doc in sources or (not active and not self.live_document)]
+        counts = {n for n in (self.requested_count, export_count(reply)) if n is not None}
+        self.output_count = sum(verified_outputs(result, counts) for result in receipts)
+        if not self.output_count and (self.export_requested or claimed):
+            self.exports[(doc,)] = '没有核实当前稿件的文件或尺寸，请检查交付清单并按需重新导出。'
+
     def has_issues(self) -> bool:
-        return bool(self.failures or self.warnings or self.exports)
+        return bool(self.failures or self.warnings or self.exports or self.observation_error or self.missing)
 
     def issues(self) -> list[dict[str, Any]]:
         return [
+            *({'kind': 'missing_action', 'message': error} for error in self.missing),
+            *([{'kind': 'observation_failed', 'message': self.observation_error}] if self.observation_error else []),
             *({'kind': 'write_failed', 'document': doc, 'tool': tool, 'message': error}
               for (doc, tool, _), error in self.failures.items()),
             *({'kind': 'text_layout', 'document': doc, 'layer_id': layer, 'message': warning}
@@ -282,9 +358,13 @@ class TurnReview:
 def review_message(issues: list[dict[str, Any]]) -> str:
     lines = []
     for issue in issues[:4]:
-        if issue['kind'] == 'export_failed':
+        if issue['kind'] == 'missing_action':
+            label = '修改未核实'
+        elif issue['kind'] == 'observation_failed':
+            label = '未能观察画布，无法确认画面'
+        elif issue['kind'] == 'export_failed':
             name = '、'.join(Path(path).name for path in issue['sources'])
-            label = f'{name} 未导出'
+            label = f'{name} 未导出或未核实'
         else:
             name = Path(issue['document']).name
             label = f"{name} 图层 #{issue['layer_id']}" if 'layer_id' in issue else f"{name} 的 {issue['tool']} 未成功"
