@@ -588,6 +588,30 @@ class TurnReplay(unittest.TestCase):
         self.assertEqual(backend.list_snapshots(), [])
         self.assertFalse(list(self.root.glob('.pyixia-edit-*')))
 
+    def test_export_preflight_batches_visible_layers_and_checks_results(self):
+        from agent.tools_registry import _check_export_text
+
+        def title(i):
+            return {'id': i, 'name': '标题', 'kind': 'Type', 'text': {'text': '新品'}}
+
+        info = {'width': 960, 'height': 720, 'layers': [
+            {'visible': False, 'children': [title(90)]},
+            {'opacity': 0, 'children': [title(91)]},
+            {'children': [title(i) for i in range(1, 66)]},
+        ]}
+        source = self.root / '海报.psd'
+        editor = Mock()
+        editor.edit.side_effect = lambda path, commands: [
+            {'result': {'text': '新品', 'bounds': [80, 50, 180, 100]}} for _ in commands
+        ]
+        _check_export_text(editor, source, info)
+        batches = [item.args[1] for item in editor.edit.call_args_list]
+        self.assertEqual([len(commands) for commands in batches], [64, 1])
+        self.assertEqual(batches[-1], [('type.info', {'layer': 65})])
+        editor.edit.side_effect = lambda *_: []
+        with self.assertRaisesRegex(ValueError, '回读不完整'):
+            _check_export_text(editor, source, info)
+
     def test_cover_crop_respects_groups_and_edge_text(self):
         from batch_export import resized, text_safe_crop, visible_text_boxes
 

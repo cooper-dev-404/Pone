@@ -17,7 +17,7 @@ from . import brand_kit
 from .config import AgentConfig, TOOLS_DIR, agent_home, resolve_user_path
 from .context_opt import layer_page
 from .engine_backend import BATCH_RECIPE_JSON, EngineBackend
-from .layer_context import find_layer
+from .layer_context import find_layer, walk_layers
 from .milestone4_ops import (
     GRADING_RECIPES,
     build_rect_mask_png,
@@ -263,6 +263,42 @@ def _text_warnings(
             area = f'画板「{board_name}」' if board_name else '画布'
             warnings.append(f'文字可见范围 {bounds} 超出{area} {w}×{h}。')
     return warnings
+
+
+def _check_export_text(editor: Any, source: Path, info: dict[str, Any]) -> None:
+    """重读当前文件的文字排版，不依赖某一次对话中的检查结果。"""
+    layers = info.get('layers') or []
+    boards = any(layer.get('artboard') for layer in layers)
+    targets = []
+    for layer, parents in walk_layers(layers):
+        if layer.get('kind') != 'Type' or not (layer.get('text') or {}).get('text', '').strip():
+            continue
+        if any(not p.get('visible', True) or p.get('opacity') == 0 for p in (*parents, layer)):
+            continue
+        board = next((p for p in reversed(parents) if p.get('artboard')), None)
+        if boards and board is None:
+            continue  # 分画板出图不包含画板之外的根层
+        targets.append((layer, board))
+
+    # type.info 包含实际排入的字符范围。成批只读，避免每个文字层都启动一次 CLI。
+    for start in range(0, len(targets), 64):
+        batch = targets[start:start + 64]
+        commands = [('type.info', {'layer': layer['id']}) for layer, _ in batch]
+        results = editor.edit(source, commands)
+        if len(results) != len(batch):
+            raise ValueError(f'{source.name} 文字排版回读不完整，已暂停导出。')
+        problems = []
+        for (layer, board), result in zip(batch, results):
+            details = result.get('result') or {}
+            frame = board['artboard']['rect'] if board else [0, 0, info['width'], info['height']]
+            name = board.get('name') if board else None
+            warnings = _text_warnings(details, layer['text']['text'], frame, name)
+            if warnings:
+                label = f"{name} / " if name else ''
+                problems.append(f"{label}#{layer['id']} {layer['name']}，{warnings[0]}")
+        if problems:
+            raise ValueError(f'{source.name} 已暂停导出。' + ' '.join(problems[:3])
+                             + '请按图层 ID 修正后再导出。')
 
 
 def _last_type_info(response: dict[str, Any]) -> dict[str, Any]:
@@ -944,7 +980,7 @@ class DesignToolRegistry:
                     'mode': {'type': 'string', 'enum': ['document', 'layers', 'slices', 'assets']},
                     'scales': {'type': 'string', 'description': '素材倍率（用于 layers/slices/assets），如 "1,2"。'},
                     'prefix': {'type': 'string', 'description': '素材文件名前缀。'},
-                    'protect_text': {'type': 'boolean', 'description': '单画布 cover 默认移动裁切框保留文字，放不下时完整缩放并提示。false 保持居中裁切。'},
+                    'protect_text': {'type': 'boolean', 'description': '默认核对整稿和画板文字，保护单画布裁切。仅有意裁字时设为 false。'},
                     'recipe_path': {'type': 'string', 'description': '自定义尺寸预设 JSON 路径，默认使用 tools/batch_recipe.json。'},
                 },
                 'additionalProperties': False,
@@ -1961,9 +1997,13 @@ class DesignToolRegistry:
             mode = str(args.get('mode') or 'document')
             scales = batch_export.asset_scales(args['scales']) if args.get('scales') else (1, 2)
             prefix = str(args.get('prefix') or '')
+            protect_text = args.get('protect_text', True)
+            if not isinstance(protect_text, bool):
+                raise ValueError('protect_text 必须是布尔值。')
             final = batch_export.deliver(
                 self.backend.editor, sources, variants, formats, out_dir,
-                mode=mode, scales=scales, prefix=prefix, protect_text=args.get('protect_text', True),
+                mode=mode, scales=scales, prefix=prefix, protect_text=protect_text,
+                preflight=_check_export_text if protect_text else None,
             )
             manifest = json.loads((final / '交付清单.json').read_text(encoding='utf-8'))
             return {

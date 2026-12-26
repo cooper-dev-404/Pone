@@ -1985,6 +1985,44 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertNotIn('圣诞树', u2_by_name)
         self.assertTrue(u2_by_name['商品原图']['visible'])
 
+    def test_export_after_restart_checks_current_file_and_manual_correction(self):
+        from unittest.mock import Mock
+        from agent.model_client import ChatTurnResult
+        from agent.orchestrator import AgentOrchestrator
+
+        doc = self.tmp / '续改.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', doc)
+        folder = self.tmp / '出图'
+        registry = self.runtime.registry
+
+        def turn(name, args, context=None):
+            planner = Mock()
+            planner.chat.side_effect = [
+                ChatTurnResult(tool_calls=[{'function': {'name': name, 'arguments': json.dumps(args)}}]),
+                ChatTurnResult(content='已经完成'),
+            ]
+            restarted = AgentOrchestrator(self.cfg, registry, planner, self.tmp / 'sessions')
+            return restarted.run_turn('继续', session_id='draft', context=context)
+
+        first = turn('edit_text_layer', {'layer': 5, 'dx': 865}, {'document_path': str(doc)})
+        self.assertEqual(first['stop_reason'], 'needs_review')
+        changed = doc.read_bytes()
+        export = {'output_dir': str(folder)}
+        failure = turn('batch_export', export)
+        self.assertEqual(failure['stop_reason'], 'needs_review')
+        self.assertIn('#5 海报标题', failure['reply'])
+        self.assertNotIn('已经完成', failure['reply'])
+        self.assertFalse(list(folder.iterdir()))
+        self.assertEqual(doc.read_bytes(), changed)
+        self.assertEqual(len(self.backend.list_snapshots(str(doc))), 1)
+
+        # 在会话外修正，下一轮重新检查文件，不能被过期告警锁死。
+        registry.call('edit_text_layer', {'document_path': str(doc), 'layer': 5, 'align': 'center'})
+        fixed = turn('batch_export', export)
+        self.assertEqual(fixed['stop_reason'], 'completed')
+        self.assertEqual(len(list(folder.iterdir())), 1)
+        self.assertEqual(len(fixed['tool_trace'][0]['result']['manifest']['documents'][0]['outputs']), 3)
+
     def test_recover_clipped_title_before_delivery(self):
         from unittest.mock import Mock
         from agent.model_client import ChatTurnResult
@@ -2125,6 +2163,12 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertFalse(clipped['auto_fitted'])
         self.assertIn('部分内容未显示', str(clipped['verification_warnings']))
         before_fit = doc.read_bytes()
+        with self.assertRaisesRegex(ValueError, '竖版海报 / #24.*部分内容未显示'):
+            self.runtime.registry.call('batch_export', {
+                'sources': [str(doc)], 'output_dir': str(self.tmp / '交付'),
+            })
+        self.assertFalse(list((self.tmp / '交付').iterdir()))
+        self.assertEqual(doc.read_bytes(), before_fit)
         fitted = self.runtime.registry.call('edit_text_layer', args)
         self.assertTrue(fitted['auto_fitted'])
         self.assertFalse(fitted['verification_warnings'])

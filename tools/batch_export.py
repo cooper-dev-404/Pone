@@ -333,7 +333,7 @@ def source_revision(source):
 
 
 def deliver(editor, sources, variants, formats, destination, *, mode='document', scales=(1, 2),
-            prefix='', protect_text=False):
+            prefix='', protect_text=False, preflight=None):
     destination.mkdir(parents=True, exist_ok=True)
     destination = destination.resolve(strict=True)
     run_name = '交付-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + secrets.token_hex(8)
@@ -350,6 +350,9 @@ def deliver(editor, sources, variants, formats, destination, *, mode='document',
         documents = []
         for index, source in enumerate(sources, 1):
             info = editor.info(source)
+            # Check the actual input within the same revision window as rendering.
+            if preflight is not None and mode == 'document':
+                preflight(editor, source, info)
             boards = [layer for layer in info['layers'] if layer.get('artboard')]
             folder = stage / f'{index:03d}-{component(source.stem)}'
             folder.mkdir()
