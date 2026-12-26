@@ -273,6 +273,8 @@ class TurnReview:
                 self.failed_targets[call_id] = (key, args.get('text'))
             return
 
+        if result.get('placement_verified') is False:
+            self.missing.append('置入命令已提交，未能回读新图层边界。请先查看画布，避免重复置入。')
         self.performed.add(tool)
         self.failures.pop(key, None)
         self.failures.pop((doc, tool, 'null'), None)

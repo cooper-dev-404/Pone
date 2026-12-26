@@ -266,6 +266,26 @@ def _text_warnings(
     return warnings
 
 
+def _text_conflicts(layers: list[dict[str, Any]], layer_id: int, bounds: Any) -> list[str]:
+    """在用户明确禁止遮挡时，按实际文字边界与其他可见文字层的矩形求交。"""
+    scope = write_scope.get()
+    if not scope or not scope.protect_text or not isinstance(bounds, list) or len(bounds) != 4:
+        return []
+    left, top, right, bottom = bounds
+    for other, parents in walk_layers(layers):
+        if other.get('id') == layer_id or str(other.get('kind')).lower() not in ('type', 'text'):
+            continue
+        if any(not p.get('visible', True) or p.get('opacity') == 0 for p in (*parents, other)):
+            continue
+        box = other.get('bounds')
+        if not isinstance(box, list) or len(box) != 4:
+            continue
+        x, y, width, height = box
+        if min(right, x + width) > max(left, x) and min(bottom, y + height) > max(top, y):
+            return [f"文字与 #{other.get('id')}「{other.get('name')}」范围重叠，请移开后重新检查。"]
+    return []
+
+
 def _check_export_text(editor: Any, source: Path, info: dict[str, Any]) -> None:
     """重读当前文件的文字排版，不依赖某一次对话中的检查结果。"""
     layers = info.get('layers') or []
@@ -1520,6 +1540,9 @@ class DesignToolRegistry:
 
         expected = str(args['text']) if 'text' in args else None
         warnings = _text_warnings(type_details, expected, frame, board.get('name') if board else None)
+        warnings.extend(_text_conflicts(pre_layers, resolved_ref, type_details.get('bounds')))
+        if any(not p.get('visible', True) or p.get('opacity') == 0 for p in (*parents, entry)):
+            warnings.append('文字层或父组不可见，请确认显隐和不透明度后重新检查文字层。')
         return {
             'mode': exec_res['mode'],
             'output': exec_res.get('output'),
@@ -1667,7 +1690,10 @@ class DesignToolRegistry:
             'layer_name': layer_name,
             'text': type_details.get('text'),
             'auto_fitted': eff_size_pt < round(requested_pt, 2),
-            'verification_warnings': _text_warnings(type_details, text, [0, 0, doc_w, doc_h]),
+            'verification_warnings': (
+                _text_warnings(type_details, text, [0, 0, doc_w, doc_h])
+                + _text_conflicts(layers, new_layer_id, bounds)
+            ),
             'font_used': font,
             'color_used': color,
             'size_pt': eff_size_pt,
@@ -2178,13 +2204,15 @@ class DesignToolRegistry:
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
             'layer_name': layer_name,
-            'layer_bounds': layer_bounds or [round(cx - pw / 2.0), round(cy - ph / 2.0), pw, ph],
+            'layer_bounds': layer_bounds,
+            'estimated_bounds': [round(cx - pw / 2.0), round(cy - ph / 2.0), pw, ph],
+            'placement_verified': layer_bounds is not None,
             'canvas_size': [doc_w, doc_h],
             'auto_cutout': want_cutout,
             'cutout_mode': matte_meta['cutout_mode'],
             'fg_ratio': matte_meta['fg_ratio'],
             'non_destructive': True,
-            'tip': '新主体已精确居中缩放并抠好透明底；若仅需微调，set_layer_props.transform.scaleX/scaleY 单位为百分比(100=原尺寸)。注意 snapshot_id 是置入前快照。',
+            'tip': '已回读新图层边界。' if layer_bounds else '置入命令已提交，未能回读新图层，请检查画布。',
         }
 
     def _generative_fill(self, args: dict[str, Any]) -> dict[str, Any]:

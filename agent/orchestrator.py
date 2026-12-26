@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from http.client import HTTPException
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import threading
@@ -477,6 +478,7 @@ class AgentOrchestrator:
         guard = TurnGuard()
         generated_assets: dict[tuple[str, str], bytes] = {}
         cached_request = None
+        protect_text = bool(re.search(r'(?:不(?:要|能|可|许)?|避免|别|禁止|勿).{0,6}(?:遮|挡|重叠|叠字|盖住)', raw_user_text))
         review = TurnReview(live_document=canvas_id[0] if canvas_id else None,
                             export_requested=requests_export(raw_user_text), requested_count=export_count(raw_user_text))
         turn_start_cost = session.usage.estimated_cost_cny
@@ -502,6 +504,7 @@ class AgentOrchestrator:
             if cancel_ev.is_set():
                 raise InterruptedError('已停止，取消后续写入。')
 
+        scope = WriteScope(session.session_id, check_target, generated_assets, protect_text)
         for step in range(1, max_steps + 1):
             if cancel_ev.is_set():
                 cancelled = True
@@ -709,7 +712,7 @@ class AgentOrchestrator:
                     if tool_name == 'describe_tool':
                         result = self.registry.describe_tools(parsed_args['names'])
                     else:
-                        token = write_scope.set(WriteScope(session.session_id, check_target, generated_assets))
+                        token = write_scope.set(scope)
                         try:
                             result = self.registry.call(tool_name, parsed_args, usage_sink=session.usage)
                         finally:

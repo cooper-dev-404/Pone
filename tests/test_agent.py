@@ -2039,6 +2039,46 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(len(list(folder.iterdir())), 1)
         self.assertEqual(len(fixed['tool_trace'][0]['result']['manifest']['documents'][0]['outputs']), 3)
 
+    def test_hidden_and_overlapping_title_can_be_repaired_before_export(self):
+        from unittest.mock import Mock
+        from agent.model_client import ChatTurnResult
+        from agent.orchestrator import AgentOrchestrator
+
+        doc = self.tmp / '标题.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', doc)
+        registry = self.runtime.registry
+        registry.call('set_layer_props', {'document_path': str(doc), 'layer': 5, 'visible': False})
+        planner = Mock()
+        orch = AgentOrchestrator(self.cfg, registry, planner, self.tmp / 'sessions')
+
+        def call(name, **args):
+            return {'function': {'name': name, 'arguments': json.dumps(args)}}
+
+        export = call('batch_export', output_dir=str(self.tmp / '出图'))
+        planner.chat.side_effect = [
+            ChatTurnResult(tool_calls=[call('edit_text_layer', layer=5, text='夏日新品'), export]),
+            ChatTurnResult(tool_calls=[
+                call('set_layer_props', layer=5, visible=True),
+                call('edit_text_layer', layer=5, text='夏日新品'),
+                call('create_text_layer', text='第二行标题', x=80, y=77, size_px=50), export,
+            ]),
+            ChatTurnResult(tool_calls=[call('edit_text_layer', layer='第二行标题', y=180), export]),
+            ChatTurnResult(content='已导出三个尺寸'),
+        ]
+        out = orch.run_turn('主标题改夏日新品，增加副标题，不能挡住原标题，导出三个尺寸',
+                            context={'document_path': str(doc)})
+        trace = out['tool_trace']
+        self.assertIn('不可见', str(trace[0]['result']['verification_warnings']))
+        self.assertTrue(trace[1]['deferred'])
+        self.assertIn('重叠', str(trace[4]['result']['verification_warnings']))
+        self.assertTrue(trace[5]['deferred'])
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+        self.assertEqual(out['task_progress']['verified_files'], 3)
+        self.assertEqual(len(list((self.tmp / '出图').iterdir())), 1)
+        layers = {layer['name']: layer for layer in self.backend.inspect(str(doc))['layers']}
+        self.assertTrue(layers['海报标题']['visible'])
+        self.assertEqual(layers['第二行标题']['bounds'][1], 180)
+
     def test_recover_clipped_title_before_delivery(self):
         from unittest.mock import Mock
         from agent.model_client import ChatTurnResult
