@@ -18,6 +18,7 @@ from .config import AgentConfig, TOOLS_DIR, agent_home, resolve_user_path
 from .context_opt import layer_page
 from .engine_backend import BATCH_RECIPE_JSON, EngineBackend, CanvasChanged, canvas_identity, check_write, write_scope
 from .turn_harness import validate_arguments
+from .visual_layout import Preview, assess
 from .layer_context import find_layer, walk_layers
 from .milestone4_ops import (
     GRADING_RECIPES,
@@ -1682,7 +1683,40 @@ class DesignToolRegistry:
                 type_details = calibrate([('layer.translate', {'dx': dx, 'dy': dy})])
                 bounds = type_details.get('bounds')
 
+        visual = {}
+        scope = write_scope.get()
+        if scope and scope.auto_layout and target_doc and doc_path:
+            if any(node.get('artboard') for node in layers):
+                raise ValueError('多画板稿请指定画板与文字位置，已取消自动排版。')
+            if type(new_layer_id) is not int or not bounds or len(bounds) != 4:
+                raise ValueError('未能读取新文字层，已取消自动排版。')
+            canvas = (doc_w, doc_h)
+            background = Preview.render(self.backend, doc_path, canvas)
+
+            def overlaps(box: list) -> bool:
+                return bool(_text_conflicts(layers, new_layer_id, box))
+
+            def inspect_layout(box: list) -> dict:
+                rendered = Preview.render(self.backend, target_doc, canvas)
+                return assess(background, rendered, box, overlaps(box))
+
+            initial = final = inspect_layout(bounds)
+            if initial['problems']:
+                for dy in background.candidates(bounds, overlaps)[:1]:
+                    check_write()
+                    type_details = calibrate([('layer.translate', {'dx': 0, 'dy': dy})])
+                    bounds = type_details.get('bounds')
+                    if type_details.get('layer') != new_layer_id or not bounds or len(bounds) != 4:
+                        raise ValueError('移动后无法核实文字层，已取消自动排版。')
+                    final = inspect_layout(bounds)
+            problems = final['problems'] + _text_warnings(type_details, text, [0, 0, doc_w, doc_h])
+            if problems:
+                raise ValueError('自动排版未通过，未写入新文字层。' + '、'.join(problems))
+            visual = {'visual_review': {'initial': initial, 'final': final, 'verified': True,
+                                        'moved': initial['bounds'] != final['bounds']}}
+
         return {
+            **visual,
             'mode': exec_res['mode'],
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
@@ -1775,10 +1809,17 @@ class DesignToolRegistry:
             output_path=args.get('output_path'),
             snapshot_label=f'调整画布尺寸 {old_w}x{old_h}->{new_w}x{new_h}',
         )
+        # 请求尺寸不能作为验收凭据。回读失败时保留已提交的写入及快照，交给编排器暂停交付。
+        try:
+            actual = self.backend.inspect(exec_res.get('output') or doc_path)
+            canvas_size = [int(actual['width']), int(actual['height'])]
+        except Exception:
+            canvas_size = None
         return {
             'mode': exec_res['mode'],
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
+            'canvas_size': canvas_size,
             'old_size': [old_w, old_h],
             'new_size': [new_w, new_h],
             'anchor': anchor,
@@ -1892,11 +1933,12 @@ class DesignToolRegistry:
             out['applied_transform'] = norm_tx
         try:
             after_info = self.backend.inspect(args.get('output_path') or doc_path)
-            lookup_key = args.get('name') if 'name' in args else resolved_ref
-            after_entry = _find_layer_entry(after_info.get('layers') or [], lookup_key)
+            after_entry = _find_layer_entry(after_info.get('layers') or [], resolved_ref)
             if after_entry is not None:
                 if isinstance(after_entry.get('bounds'), list):
                     out['layer_bounds'] = after_entry['bounds']
+                out['layer_id'] = after_entry.get('id')
+                out['layer_name'] = entry.get('name')
                 out['layer_visible'] = after_entry.get('visible')
             if after_info.get('width') and after_info.get('height'):
                 out['canvas_size'] = [int(after_info['width']), int(after_info['height'])]

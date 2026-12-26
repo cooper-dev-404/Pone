@@ -82,6 +82,122 @@ class DeliveryRecovery(unittest.TestCase):
         return self.turn(batch(*calls), ModelAPIError('模拟规划中断'), text=text,
                          context={'document_path': str(self.doc)})
 
+    def test_plan_restores_missing_subtitle_without_repeating_title(self):
+        self.registry.call.return_value = {
+            'layer_id': 5, 'layer_name': '海报标题', 'text': '新款', 'verification_warnings': [],
+        }
+        title = call('edit_text_layer', {'layer': 5, 'text': '新款'})
+        sub = call('create_text_layer', {'text': '限时优惠'})
+        first = self.turn(batch(title, self.export), text='把#5改成「新款」，新增副标题「限时优惠」，自动排版，导出一个尺寸',
+                          context={'document_path': str(self.doc)})
+        self.assertEqual(first['stop_reason'], 'needs_review')
+        self.assertEqual(first['task_progress']['goals'][1]['depends_on'], [1])
+        self.assertIn('限时优惠', first['reply'])
+        self.assertEqual(self.registry.call.call_count, 1)
+        self.assertIn('逐项验收', self.restart().get_or_create_session('draft').messages[1]['content'])
+        self.registry.call.side_effect = [
+            {'layer_id': 6, 'text': '限时优惠', 'verification_warnings': [], 'visual_review': {'verified': True}},
+            self.result,
+        ]
+        out = self.turn(batch(title, sub, self.export))
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+        self.assertTrue(out['tool_trace'][0]['reused'])
+        self.assertEqual(out['task_progress']['verified_files'], 1)
+        self.assertEqual([g['status'] for g in out['task_progress']['goals']], ['verified'] * 3)
+
+    def test_wrong_layer_wrong_value_or_later_overwrite_blocks_completion(self):
+        args = {'layer': 5, 'text': '新款'}
+        title = call('edit_text_layer', args)
+        valid = {'layer_id': 5, 'text': '新款', 'verification_warnings': []}
+        for i, receipts in enumerate([
+            [{**valid, 'layer_id': 4}], [{**valid, 'text': '旧款'}],
+            [valid, {**valid, 'text': '旧款'}], [valid, {'layer_id': 5, 'layer_visible': False}],
+        ]):
+            self.registry.call.side_effect = receipts
+            calls = [title]
+            if len(receipts) == 2:
+                calls.append(call('set_layer_props', {'layer': 5, 'visible': False}) if i == 3 else
+                             call('edit_text_layer', {'layer': 5, 'text': '旧款'}))
+            out = self.turn(batch(*calls, self.export), text='请把#5改为「新款」并导出一个尺寸',
+                            context={'document_path': str(self.doc)}, sid=f'task{i}')
+            self.assertEqual(out['stop_reason'], 'needs_review', out)
+            self.assertTrue(out['tool_trace'][-1]['deferred'])
+            self.assertEqual([g['status'] for g in out['task_progress']['goals']], ['pending', 'blocked'])
+
+    def test_sequence_and_identical_copy_on_distinct_layers(self):
+        a = call('edit_text_layer', {'layer': 5, 'text': '新款'})
+        b = call('edit_text_layer', {'layer': 7, 'text': '新款'})
+        hide = call('set_layer_props', {'layer': 3, 'visible': False})
+        self.registry.call.side_effect = [
+            {'layer_id': 5, 'text': '新款', 'verification_warnings': []},
+            {'layer_id': 7, 'text': '新款', 'verification_warnings': []},
+            {'layer_id': 3, 'layer_visible': False}, self.result,
+        ]
+        out = self.turn(batch(b, a, self.export), batch(b, hide, self.export),
+                        text='先把#5改成「新款」，再把#7改成「新款」，隐藏#3，导出一个尺寸',
+                        context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+        trace = out['tool_trace']
+        self.assertTrue(trace[0]['deferred'])
+        self.assertTrue(trace[2]['deferred'])
+        goals = out['task_progress']['goals']
+        self.assertEqual([g['layer_id'] for g in goals[:-1]], [5, 7, 3])
+        self.assertEqual(goals[-1]['depends_on'], [1, 2, 3])
+
+    def test_plan_undo_save_as_and_foreign_document(self):
+        from agent.task_plan import TaskPlan
+        from agent.turn_harness import TurnReview
+
+        copy = str(self.root / '副本.psd')
+        review = TurnReview(plan=TaskPlan.parse('把「海报标题」改为「新款」', str(self.doc)))
+        result = {'layer_id': 5, 'text': '新款', 'layer_name': '海报标题', 'verification_warnings': []}
+        review.record('edit_text_layer', {'document_path': copy}, result, True)
+        self.assertTrue(review.export_blocker({'sources': [str(self.doc)]}))
+        review.record('edit_text_layer', {'document_path': str(self.doc)}, {**result, 'output': copy}, True)
+        self.assertTrue(review.export_blocker({'sources': [str(self.doc)]}))
+        self.assertIsNone(review.export_blocker({'sources': [copy]}))
+        review.record('edit_text_layer', {'document_path': copy}, {**result, 'text': '错', 'snapshot_id': 's'}, True)
+        self.assertTrue(review.export_blocker({'sources': [copy]}))
+        review.record('snapshot_undo', {'document_path': copy}, {'snapshot_id': 's'}, True)
+        self.assertIsNone(review.export_blocker({'sources': [copy]}))
+
+    def test_resize_requires_readback_before_text_and_delivery(self):
+        size = call('resize_canvas', {'width': 960, 'height': 860})
+        title = call('edit_text_layer', {'layer': 5, 'text': '新款'})
+        self.registry.call.side_effect = [
+            {'new_size': [960, 860], 'canvas_size': [960, 720]},
+            {'canvas_size': [960, 860]},
+            {'layer_id': 5, 'text': '新款', 'verification_warnings': []},
+            self.result,
+        ]
+        out = self.turn(batch(size, title, self.export), batch(size, title, self.export),
+                        text='把画布调整为960×860，#5改成「新款」，导出一个尺寸',
+                        context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+        self.assertTrue(out['tool_trace'][1]['deferred'])
+        self.assertTrue(out['tool_trace'][2]['deferred'])
+        self.assertEqual(out['task_progress']['goals'][1]['depends_on'], [1])
+
+    def test_quoted_export_and_hidden_layer_are_copy(self):
+        label = '导出三个尺寸，隐藏#5？'
+        self.registry.call.return_value = {'layer_id': 9, 'text': label, 'verification_warnings': []}
+        out = self.turn(batch(call('create_text_layer', {'text': label})),
+                        text=f'新增副标题「{label}」', context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'completed')
+        self.assertFalse(out['task_progress']['export_requested'])
+        self.assertEqual(len(out['task_progress']['goals']), 1)
+
+    def test_literal_copy_and_fixed_positions_are_not_commands(self):
+        from agent.task_plan import TaskPlan
+
+        for request in ('不要自动排版', '固定位置，自动排版', '自动排版，y=90', '怎么自动排版？', '不要隐藏#5'):
+            plan = TaskPlan.parse(request, '')
+            self.assertFalse(plan.goals)
+            self.assertFalse(plan.auto_layout)
+        plan = TaskPlan.parse('新增副标题「自动排版，隐藏#5」', '')
+        self.assertFalse(plan.auto_layout)
+        self.assertEqual([g.expected for g in plan.goals], ['自动排版，隐藏#5'])
+
     def test_restart_keeps_goal_after_history_truncation_and_reuses_commits(self):
         stopped = self.interrupt(self.edit)
         self.assertEqual(stopped['stop_reason'], 'planner_error')

@@ -43,6 +43,7 @@ class WriteScope:
     check: Callable[[], None]
     generated_assets: dict[tuple[str, str], bytes]
     protect_text: bool = False
+    auto_layout: bool = False
 
 
 # 工具可嵌套调用引擎。不同会话的取消信号和画布检查不能共用可变字段。

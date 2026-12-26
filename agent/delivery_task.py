@@ -11,6 +11,7 @@ from typing import Any
 
 from .context_opt import compact_json
 from .engine_backend import source_revision
+from .task_plan import Goal, TaskPlan
 from .turn_harness import TurnReview, _document_key, verified_outputs
 
 
@@ -50,6 +51,8 @@ class DeliveryTask:
     requested_count: int | None = None
     protect_text: bool = False
     generated: bool = False
+    goals: list[dict[str, Any]] = field(default_factory=list)
+    auto_layout: bool = False
     observation_error: str | None = None
     edited: bool = False
     failed_output: str | None = None
@@ -72,7 +75,8 @@ class DeliveryTask:
         if not version or not Path(doc).is_file():
             return None
         return cls(doc, version, goal[:800], require_text_edit=review.require_text_edit,
-                   requested_count=review.requested_count, protect_text=protect)
+                   requested_count=review.requested_count, protect_text=protect,
+                   goals=[asdict(g) for g in review.plan.goals], auto_layout=review.plan.auto_layout)
 
     def serialize(self) -> dict[str, Any]:
         return asdict(self)
@@ -117,6 +121,7 @@ class DeliveryTask:
         return True
 
     def save_review(self, review: TurnReview, failed_output: str | None) -> None:
+        self.goals = [asdict(g) for g in review.plan.goals]
         self.edited = self.document in review.edited_text
         self.observation_error = review.observation_error
         self.failed_output = failed_output
@@ -187,6 +192,7 @@ class DeliveryTask:
         return result
 
     def restore(self, review: TurnReview) -> str:
+        review.plan = TaskPlan(self.document, [Goal(**g) for g in self.goals], self.auto_layout)
         review.export_requested = True
         review.requested_count = self.requested_count
         review.require_text_edit = self.require_text_edit

@@ -2089,6 +2089,76 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(doc.read_bytes(), edited)
         self.assertEqual(list(folder.iterdir()), folder_before)
 
+    def test_auto_layout_verified_before_delivery_and_one_step_undo(self):
+        from unittest.mock import Mock
+        from agent.model_client import ChatTurnResult
+        from agent.orchestrator import AgentOrchestrator
+
+        doc = self.tmp / '标题.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', doc)
+        planner = Mock()
+        orch = AgentOrchestrator(self.cfg, self.runtime.registry, planner, self.tmp / 'sessions')
+
+        def call(name, **args):
+            return {'function': {'name': name, 'arguments': json.dumps(args)}}
+
+        edit = call('edit_text_layer', layer=5, text='夏日新品')
+        create = call('create_text_layer', text='限时优惠', size_px=50, x=80, y=77)
+        export = call('batch_export', output_dir=str(self.tmp / '交付'))
+        planner.chat.side_effect = [
+            ChatTurnResult(tool_calls=[create, edit, export]),
+            ChatTurnResult(tool_calls=[create, export]),
+            ChatTurnResult(content='已完成'),
+        ]
+        result = orch.run_turn('把#5改成「夏日新品」，新增副标题「限时优惠」，自动排版，导出三个尺寸',
+                               context={'document_path': str(doc)})
+        self.assertEqual(result['stop_reason'], 'completed', result['reply'])
+        self.assertEqual([t.get('deferred', False) for t in result['tool_trace']], [True, False, True, False, False])
+        self.assertEqual([g['status'] for g in result['task_progress']['goals']], ['verified'] * 3)
+        self.assertEqual(result['task_progress']['verified_files'], 3)
+        created = result['tool_trace'][3]['result']
+        visual = created['visual_review']
+        self.assertTrue(visual['moved'])
+        self.assertIn('与已有文字重叠', visual['initial']['problems'])
+        self.assertGreater(visual['final']['changed_pixels'], 0)
+        self.assertFalse(visual['final']['problems'])
+        layers = {l['id']: l for l in self.backend.inspect(str(doc))['layers']}
+        subtitle = layers[created['layer_id']]
+        self.assertEqual(subtitle['text']['content'], '限时优惠')
+        self.assertEqual(subtitle['bounds'][0], 80)
+        self.assertGreater(subtitle['bounds'][1], layers[5]['bounds'][1] + layers[5]['bounds'][3])
+        self.assertEqual(len(self.backend.list_snapshots(str(doc))), 2)
+        self.backend.undo_snapshot(created['snapshot_id'])
+        layers = {l['id']: l for l in self.backend.inspect(str(doc))['layers']}
+        self.assertNotIn(created['layer_id'], layers)
+        self.assertEqual(layers[5]['text']['content'], '夏日新品')
+
+    def test_render_only_collision_and_failed_recheck_are_atomic(self):
+        from unittest.mock import patch
+        from agent.engine_backend import write_scope, WriteScope
+
+        doc = self.tmp / '镜头.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', doc)
+        original = doc.read_bytes()
+        scope = write_scope.set(WriteScope('render', lambda: None, {}, True, True))
+        self.addCleanup(write_scope.reset, scope)
+        args = {'text': '限时优惠', 'x': 380, 'y': 320, 'size_px': 50, 'document_path': str(doc)}
+        result = self.runtime.registry.call('create_text_layer', args)
+        visual = result['visual_review']
+        self.assertEqual(visual['initial']['problems'], ['背景边缘密集'])
+        self.assertTrue(visual['moved'])
+        self.assertLess(visual['final']['edge_ratio'], visual['initial']['edge_ratio'])
+        self.backend.undo_snapshot(result['snapshot_id'])
+        self.assertEqual(doc.read_bytes(), original)
+        # 两次都看不见字形时，即使引擎能回读新文字，也不能提交。
+        blank = self.backend.render_preview_png(str(doc), max_side=384)
+        with patch.object(self.backend, 'render_preview_png', return_value=blank) as render:
+            with self.assertRaisesRegex(ValueError, '渲染后文字对比不足'):
+                self.runtime.registry.call('create_text_layer', args)
+            self.assertEqual(render.call_count, 3)
+        self.assertEqual(doc.read_bytes(), original)
+        self.assertFalse(self.backend.list_snapshots(str(doc)))
+
     def test_hidden_and_overlapping_title_can_be_repaired_before_export(self):
         from unittest.mock import Mock
         from agent.model_client import ChatTurnResult
@@ -2244,6 +2314,7 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         orch = AgentOrchestrator(self.cfg, registry, planner, self.tmp / 'sessions')
         out = orch.run_turn('只把方图标题改成春日新品并居中', context={'document_path': str(doc)})
         self.assertEqual(len(out['tool_trace']), 3, out['reply'])
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
         for event in out['tool_trace']:
             self.assertTrue(event['ok'], event)
         result = out['tool_trace'][-1]['result']
@@ -2411,6 +2482,7 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
             'extend_background': True,
         })
         self.assertEqual(r_resize['new_size'], [960, 860])
+        self.assertEqual(r_resize['canvas_size'], [960, 860])
         self.assertEqual(r_resize['background_extended'], '新背景')
         after_resize = rt.backend.inspect(str(poster_doc))
         bg_layer = next(l for l in after_resize['layers'] if l['name'] == '新背景')

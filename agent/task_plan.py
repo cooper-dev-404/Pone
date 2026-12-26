@@ -1,0 +1,221 @@
+"""从明确的稿件指令生成验收项。工具回读是唯一的完成凭据。"""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass, field
+import re
+from typing import Any
+
+
+_QUOTE = re.compile(r'「([^」]+)」|“([^”]+)”|"([^"]+)"|『([^』]+)』')
+_REF = r'(?:#\d{1,10}|\x00\d+\x00|海报标题|主标题|副标题|标题|文案)'
+_VALUE = r'(?P<text>\x00\d+\x00|[^\x00，,。；;、\n]{1,80}?(?=\s*(?:并|然后|再|[，,。；;、\n]|$)))'
+_ACTION = re.compile(
+    rf'(?P<edit>{_REF})\s*(?:修改|更换|替换|改|换)(?:为|成)\s*{_VALUE}'
+    r'|(?:新增|新建|增加|添加|加上|加一行|加)(?:一行|一个)?(?:主标题|副标题|标题|文案|文字|小字)\s*(?:为|写上|[：:])?\s*(?P<create>\x00\d+\x00|(?=并|再|$))'
+    r'|画布(?:尺寸)?\s*(?:调整|改|调|设)(?:为|成|到)\s*(?P<w>\d{2,6})\s*[xX×*]\s*(?P<h>\d{2,6})(?!\d)'
+    rf'|(?P<visibility>隐藏|显示)\s*(?:图层)?\s*(?P<layer>{_REF})'
+)
+_AUTO = re.compile(r'(?:自动|智能)(?:排版|避让|纠错|调整位置|修正布局)')
+_NEGATIVE = re.compile(r'不要|不许|不必|不用|不准|不能|无需|禁止|避免|(?<!分)别|勿|取消|暂不|不自动|不改|不隐藏|不显示')
+
+
+def instructions(text: str) -> str:
+    """去掉文案中的动词和问号，供导出、排版意图识别使用。"""
+    return _QUOTE.sub('…', text)
+
+
+@dataclass
+class Goal:
+    tool: str
+    expected: str | bool | list[int]
+    target: str | int | None = None
+    layer_id: int | None = None
+    verified: bool = False
+    depends_on: list[int] = field(default_factory=list)
+    board: str = ''
+
+    def label(self) -> str:
+        ref = f'#{self.target}' if isinstance(self.target, int) else f'「{self.target}」'
+        if self.tool == 'resize_canvas':
+            return f'画布 {self.expected[0]}×{self.expected[1]}'
+        if self.tool == 'set_layer_props':
+            return ('显示' if self.expected else '隐藏') + ref
+        if self.tool == 'create_text_layer':
+            return f'新增文字「{self.expected}」' if self.expected else '新增可编辑文字层'
+        return f'{self.board}{ref} 改为「{self.expected}」'
+
+    def matches(self, layer: int, name: str | None) -> bool:
+        if self.layer_id is not None:
+            return self.layer_id == layer
+        if self.target in ('标题', '主标题'):
+            return name in ('标题', '主标题', '海报标题', '{{title}}')
+        return self.target == layer or self.target == name
+
+
+@dataclass
+class TaskPlan:
+    document: str = ''
+    goals: list[Goal] = field(default_factory=list)
+    auto_layout: bool = False
+    before: dict[str, list[Goal]] = field(default_factory=dict)
+
+    @classmethod
+    def parse(cls, text: str, document: str) -> TaskPlan:
+        plan = cls(document)
+        # 引号内可能含有标点、图层号，甚至完整操作指令。只把它当作数据。
+        values = {}
+
+        def token(match: re.Match) -> str:
+            key = f'\x00{len(values)}\x00'
+            values[key] = next(v for v in match.groups() if v is not None)
+            return key
+
+        request = _QUOTE.sub(token, text.replace('\x00', ''))
+        if re.search(r'怎么|如何|能否|是否|什么|为什么|教我|告诉我|[?？]', request):
+            return plan
+        ordered = bool(re.search(r'先.+(?:再|然后)', request, re.S))
+        for clause in re.split(r'[，,。；;、\n]', request):
+            clause = _NEGATIVE.split(clause, maxsplit=1)[0].strip()
+            if _AUTO.search(clause):
+                plan.auto_layout = True
+            for match in _ACTION.finditer(clause):
+                ref = match['edit'] or match['layer']
+                if ref and ref.startswith('#'):
+                    ref = int(ref[1:])
+                else:
+                    ref = values.get(ref, ref)
+                if match['w']:
+                    goal = Goal('resize_canvas', [int(match['w']), int(match['h'])])
+                elif match['visibility']:
+                    goal = Goal('set_layer_props', match['visibility'] == '显示', ref)
+                elif match['create'] is not None:
+                    goal = Goal('create_text_layer', values.get(match['create'], ''))
+                else:
+                    value = match['text'].strip()
+                    if value not in values and re.search(r'字体|字号|加粗|居中|颜色|[黑白红蓝绿黄]色|^#|\d+\s*(?:px|pt|号)', value):
+                        continue
+                    goal = Goal('edit_text_layer', values.get(value, value), ref)
+                    board = re.search(r'(方图|竖版|横版)(?:的)?$', clause[:match.start()])
+                    if board:
+                        goal.board = board[1]
+                if ordered and plan.goals:
+                    goal.depends_on = [len(plan.goals)]
+                plan.goals.append(goal)
+        if re.search(r'固定|锁定|位置不变|不要移动|不许移动|坐标|[xyXY]\s*[=:：]?\s*\d', request):
+            plan.auto_layout = False
+        if not ordered:
+            sizes = [i for i, goal in enumerate(plan.goals, 1) if goal.tool == 'resize_canvas']
+            edits = [i for i, goal in enumerate(plan.goals, 1) if goal.tool == 'edit_text_layer']
+            for goal in plan.goals:
+                if goal.tool in ('edit_text_layer', 'create_text_layer'):
+                    goal.depends_on = sizes.copy()
+                if plan.auto_layout and goal.tool == 'create_text_layer':
+                    goal.depends_on.extend(edits)
+        return plan
+
+    def prerequisites(self, goal: Goal) -> list[str]:
+        return [self.goals[i-1].label() for i in goal.depends_on if not self.goals[i-1].verified]
+
+    def blocker(self, tool: str, args: dict[str, Any]) -> str | None:
+        for goal in self.goals:
+            if tool != goal.tool or goal.verified:
+                continue
+            if tool == 'set_layer_props':
+                if args.get('visible') is not goal.expected:
+                    continue
+            elif tool != 'resize_canvas' and goal.expected and args.get('text') != goal.expected:
+                continue
+            if type(goal.target) is int and type(args.get('layer')) is int and goal.target != args['layer']:
+                continue
+            pending = self.prerequisites(goal)
+            if pending:
+                return '请先完成并核实：' + '、'.join(pending)
+            break
+        return None
+
+    def progress(self, export: bool, count: int | None, files: int) -> list[dict[str, Any]]:
+        if not self.goals:
+            return []
+        steps = [
+            {'id': i, 'tool': goal.tool, 'acceptance': goal.label(), 'layer_id': goal.layer_id,
+             'status': 'blocked' if self.prerequisites(goal) else ('verified' if goal.verified else 'pending'),
+             'depends_on': goal.depends_on}
+            for i, goal in enumerate(self.goals, 1)
+        ]
+        if export:
+            complete = all(g.verified for g in self.goals)
+            steps.append({'id': len(steps) + 1, 'tool': 'batch_export',
+                          'acceptance': f'核实{count}个尺寸的交付文件' if count else '核实交付文件',
+                          'status': ('verified' if files else 'pending') if complete else 'blocked',
+                          'depends_on': [step['id'] for step in steps]})
+        return steps
+
+    def pending(self, documents: tuple[str, ...]) -> list[str]:
+        if self.goals and self.document not in documents:
+            return ['当前稿件与任务目标不一致。']
+        return [g.label() for g in self.goals if not g.verified]
+
+    def record(self, src: str, doc: str, tool: str, result: dict[str, Any]) -> None:
+        if not self.goals:
+            return
+        if not self.document:
+            self.document = src
+        if src != self.document:
+            if doc == self.document:
+                self.invalidate()
+            return
+        snapshot = result.get('snapshot_id')
+        if tool == 'snapshot_undo':
+            if snapshot in self.before:
+                self.goals = self.before[snapshot]
+            else:
+                self.invalidate()
+            return
+        if src != doc:
+            self.document = doc
+            self.before.clear()
+        elif snapshot:
+            self.before[snapshot] = deepcopy(self.goals)
+        if tool in ('command_batch', 'apply_preset_action'):
+            self.invalidate()
+            return
+        for goal in self.goals:
+            if goal.tool == 'resize_canvas' and tool in ('resize_canvas', 'generative_expand', 'upscale_document'):
+                goal.verified = result.get('canvas_size') == goal.expected and not self.prerequisites(goal)
+        layer = result.get('layer_id')
+        if type(layer) is not int:
+            return
+        name = result.get('layer_name')
+        for goal in self.goals:
+            if goal.tool == 'resize_canvas':
+                continue
+            if goal.board and goal.layer_id is None and goal.board not in ((result.get('artboard') or {}).get('name') or ''):
+                continue
+            if goal.tool == 'create_text_layer' and goal.layer_id is None:
+                if tool != goal.tool or (goal.expected and result.get('text') != goal.expected):
+                    continue
+                # 同文案的两个新增要求不能共用一个图层。
+                if any(g.layer_id == layer and g.tool == tool for g in self.goals):
+                    continue
+            elif not goal.matches(layer, name):
+                continue
+            if goal.tool == 'set_layer_props':
+                if tool == goal.tool:
+                    goal.layer_id = layer
+                    goal.verified = result.get('layer_visible') is goal.expected and not self.prerequisites(goal)
+            elif tool == 'set_layer_props' and result.get('layer_visible') is False:
+                goal.verified = False
+            elif tool == goal.tool or (tool == 'edit_text_layer' and goal.layer_id == layer):
+                goal.layer_id = layer
+                text = result.get('text')
+                visual_ok = (not self.auto_layout or tool != 'create_text_layer'
+                             or (result.get('visual_review') or {}).get('verified') is True)
+                goal.verified = (visual_ok and isinstance(text, str) and bool(text.strip())
+                                 and (not goal.expected or text == goal.expected)
+                                 and result.get('verification_warnings') == [] and not self.prerequisites(goal))
+
+    def invalidate(self) -> None:
+        for goal in self.goals:
+            goal.verified = False
+            goal.layer_id = None

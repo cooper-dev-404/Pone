@@ -27,6 +27,7 @@ from .delivery_task import DeliveryTask, action_key, revision, wants_resume
 from .engine_backend import CanvasChanged, WriteScope, canvas_identity, write_scope
 from .model_client import ModelAPIError, OpenAICompatClient, UsageStats
 from .tools_registry import DesignToolRegistry
+from .task_plan import TaskPlan, instructions
 from .turn_harness import (
     InvalidToolArguments, TurnGuard, TurnReview, normalize_calls, parse_call, review_message,
     _document_key, action_signature, export_count, requests_export, validate_arguments,
@@ -474,17 +475,24 @@ class AgentOrchestrator:
             ctx_lines.append('视觉模型未配（无需调 canvas_observe）')
         if not self.config.image_gen.is_configured():
             ctx_lines.append('生图模型未配（无法凭空生成或替换新主体，遇到生成新物体需求直接引导用户配置开源生图 Key 或提供本地素材图，切勿用内容识别填充冒充生图）')
-        protect_text = bool(re.search(r'(?:不(?:要|能|可|许)?|避免|别|禁止|勿).{0,6}(?:遮|挡|重叠|叠字|盖住)', raw_user_text))
+        intent = instructions(raw_user_text)
+        protect_text = bool(re.search(r'(?:不(?:要|能|可|许)?|避免|别|禁止|勿).{0,6}(?:遮|挡|重叠|叠字|盖住)', intent))
         review = TurnReview(
             live_document=canvas_id[0] if canvas_id else None,
-            export_requested=requests_export(raw_user_text),
-            requested_count=export_count(raw_user_text),
+            export_requested=requests_export(intent),
+            requested_count=export_count(intent),
             require_text_edit=bool(re.search(
                 r'(?:^|[，、。]|请|帮我|先)(?:修改|改|更换)(?:主|海报)?(?:标题|文案|字)(?:并|再|后|为|成|[，、])',
-                raw_user_text,
+                intent,
             )),
         )
         active = _document_key(session.active_document)
+        target = review._document(None) if live else (active if session.active_document else '')
+        review.plan = TaskPlan.parse(raw_user_text, target)
+        protect_text = protect_text or review.plan.auto_layout
+        if live and review.plan.auto_layout:
+            review.plan.auto_layout = False
+            ctx_lines.append('实时画布不支持本地自动移位验收，请检查排版并说明限制。')
         resume = wants_resume(raw_user_text, ctx)
         resumed = False
         conflict = None
@@ -512,6 +520,9 @@ class AgentOrchestrator:
             session.deliveries[task.document] = task
             return self._save_session(session)
 
+        if review.plan.goals:
+            ctx_lines.append('逐项验收，按依赖顺序执行。仅补做未通过的项目，已通过的不要重复写入。'
+                             + compact_json(review.progress(for_planner=True)))
         if ctx_lines:
             user_content = f'[画布上下文：{"；".join(ctx_lines)}]\n{user_content}'
 
@@ -559,7 +570,7 @@ class AgentOrchestrator:
             if cancel_ev.is_set():
                 raise InterruptedError('已停止，取消后续写入。')
 
-        scope = WriteScope(session.session_id, check_target, generated_assets, protect_text)
+        scope = WriteScope(session.session_id, check_target, generated_assets, protect_text, review.plan.auto_layout)
         for step in range(1, max_steps + 1):
             if conflict:
                 stop_reason = 'resume_conflict'
@@ -686,6 +697,8 @@ class AgentOrchestrator:
                         task.in_flight = ''
                         task.save_review(review, failed_output)
                     feedback = payload if model_result is None else model_result
+                    if review.plan.goals and (doc_write or tool_name == 'batch_export') and isinstance(feedback, dict):
+                        feedback = {**feedback, '_goals': review.progress(for_planner=True)}
                     if budget_notice and isinstance(feedback, dict):
                         feedback = {**feedback, '_budget_notice': budget_notice}
                     content = compact_json(feedback)
@@ -758,6 +771,10 @@ class AgentOrchestrator:
                         if tool_name == 'batch_export' and task.delivery_key == key and task.refresh_receipt(review):
                             record({'reused': True, 'delivery_dir': task.delivery_dir}, ok=True, reused=True)
                             continue
+                    prerequisite = review.plan.blocker(tool_name, parsed_args)
+                    if prerequisite:
+                        record({'blocked': True, 'deferred': True, 'error': prerequisite})
+                        continue
                     external = self.registry.uses_image_api(tool_name, parsed_args)
                     signature = action_signature(tool_name, parsed_args, external)
                     blocked = guard.check(tool_name, signature, external)
@@ -973,6 +990,7 @@ class AgentOrchestrator:
                 'resumed': resumed,
                 'reused_calls': sum(bool(t.get('reused')) for t in tool_trace),
                 'successful_actions': sorted(review.performed),
+                'goals': review.progress(),
                 'export_requested': review.export_requested,
                 'verified_files': review.output_count,
                 'delivery_dir': task.delivery_dir if task and review.output_count else None,

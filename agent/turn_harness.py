@@ -11,6 +11,7 @@ import secrets
 from typing import Any
 
 from .config import resolve_user_path
+from .task_plan import TaskPlan, instructions
 from .context_opt import compact_json
 
 
@@ -208,6 +209,7 @@ def verified_outputs(result: dict[str, Any], counts: set[int]) -> int:
 class TurnReview:
     """只跟踪本轮未解决的写入、排版及交付问题。只读查询不能消除写入错误。"""
     live_document: str | None = None
+    plan: TaskPlan = field(default_factory=TaskPlan)
     export_requested: bool = False
     require_text_edit: bool = False
     edited_text: set[str] = field(default_factory=set)
@@ -238,6 +240,14 @@ class TurnReview:
     def exports_live_canvas(self, args: dict[str, Any]) -> bool:
         return not args.get('sources') or self._document(None) in self._sources(args)
 
+    def progress(self, *, for_planner: bool = False) -> list[dict[str, Any]]:
+        files = self.output_count
+        if for_planner and self.plan.goals and self.delivered:
+            counts = {self.requested_count} if self.requested_count is not None else set()
+            files = sum(verified_outputs(result, counts) for sources, result in self.delivered.items()
+                        if self.plan.document in sources)
+        return self.plan.progress(self.export_requested, self.requested_count, files)
+
     def export_blocker(self, args: dict[str, Any]) -> str | None:
         sources = self._sources(args)
         for (doc, tool, _), error in self.failures.items():
@@ -246,6 +256,9 @@ class TurnReview:
         for (doc, layer), warning in self.warnings.items():
             if doc in sources:
                 return f'图层 #{layer} 尚未通过校验。请用 edit_text_layer 修正该层后再导出。{warning}'
+        pending = self.plan.pending(sources)
+        if pending:
+            return '已暂停导出，请先完成并核实：' + '、'.join(pending)
         if self.require_text_edit and self.export_requested and not self.edited_text.intersection(sources):
             return '尚未执行要求的文字修改，已暂停导出。'
         return None
@@ -278,6 +291,7 @@ class TurnReview:
                 self.failed_targets[call_id] = (key, args.get('text'))
             return
 
+        self.plan.record(src, doc, tool, result)
         self.performed.add(tool)
         self.failures.pop(key, None)
         self.failures.pop((doc, tool, 'null'), None)
@@ -339,10 +353,12 @@ class TurnReview:
         return next(reversed(self.before), None)
 
     def finalize(self, active: str | None, reply: str) -> None:
-        if (self.require_text_edit and self.export_requested and not self.failures
+        reply = instructions(reply)
+        self.missing = self.plan.pending((self._document(active),))
+        if (not self.plan.goals and self.require_text_edit and self.export_requested and not self.failures
                 and not self.exports and self._document(active) not in self.edited_text):
             self.missing.append('未核实要求的文字修改。')
-        elif not self.performed and not self.failures and re.search(r'已(?:经)?(?:帮你|为你)?(?:修改|改好|编辑|调整|移动|隐藏|置入)了?', reply):
+        elif not self.missing and not self.performed and not self.failures and re.search(r'已(?:经)?(?:帮你|为你)?(?:修改|改好|编辑|调整|移动|隐藏|置入)了?', reply):
             self.missing.append('未记录到成功的稿件修改，请检查目标文档。')
         claimed = re.search(r'(?:已|成功|帮你)[^。！？\n]{0,18}(?<!未)(?<!不)导出|导出(?:了|成功|完成)', reply)
         if not (self.export_requested or claimed or self.delivered) or self.exports:
