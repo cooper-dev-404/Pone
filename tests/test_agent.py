@@ -424,7 +424,7 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
             replies = [json.loads(line) for line in mcp_proc.stdout.read().splitlines() if line.strip()]
             by_id = {r['id']: r for r in replies}
             self.assertEqual(by_id[1]['result']['serverInfo']['name'], 'pyixia-design-agent')
-            self.assertEqual(len(by_id[2]['result']['tools']), 26)
+            self.assertEqual(len(by_id[2]['result']['tools']), 28)
             preview_blocks = by_id[3]['result']['content']
             self.assertEqual(preview_blocks[0]['type'], 'image')
             self.assertEqual(preview_blocks[0]['mimeType'], 'image/png')
@@ -479,7 +479,7 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
                 )
                 with urllib.request.urlopen(req_mcp) as resp:
                     mcp_data = json.loads(resp.read().decode('utf-8'))
-                self.assertEqual(len(mcp_data['result']['tools']), 26)
+                self.assertEqual(len(mcp_data['result']['tools']), 28)
 
                 # 通过 /api/chat SSE 跑通多步 DeepSeek + Qwen-VL 真实修图闭环
                 req_chat = urllib.request.Request(
@@ -1306,7 +1306,7 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
             self.assertEqual(len(seen_tool_lists), 2)
             # 两步工具列表字节完全一致（KV-Cache 零击穿）且仅为精简常驻工具（含 run_tool / describe_tool）
             self.assertEqual(seen_tool_lists[0], seen_tool_lists[1])
-            self.assertLessEqual(len(seen_tool_lists[0]), 10)
+            self.assertLessEqual(len(seen_tool_lists[0]), 12)
             self.assertIn('run_tool', seen_tool_lists[0])
             self.assertIn('describe_tool', seen_tool_lists[0])
             self.assertEqual(out['tool_trace'][0]['tool'], 'check_fonts')
@@ -1993,6 +1993,138 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         u2_by_name = {l['name']: l for l in u2['current_layers']}
         self.assertNotIn('圣诞树', u2_by_name)
         self.assertTrue(u2_by_name['商品原图']['visible'])
+
+    def test_poster_layout_dpi_text_resize_speckle_and_meta_tool_fixes(self):
+        """回归验证：1) resize_canvas 一键加高并延展背景；2) 300DPI edit_text_layer 自动防爆框/加粗/居中；3) create_text_layer DPI 校准与字体继承；4) 抠底去漂浮碎瓣；5) run_tool(describe_tool) 兼容与 command_search 限流。"""
+        from agent.milestone4_ops import _decode_png_to_rgba, _rgba_to_png_bytes, prepare_subject_rgba_png
+        from agent.model_client import ChatTurnResult
+        from agent.orchestrator import AgentOrchestrator
+
+        # 1~3. 真实 PhotoCraft 引擎 3 步完成「画布加高 + 标题改圣诞快乐加粗居中(误传72pt自动防爆框) + 底部祝福语小字」
+        poster_doc = self.tmp / 'poster_3step.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', poster_doc)
+        rt = AgentRuntime(AgentConfig(), backend=EngineBackend(cli_binary=find_photocraft_cli()))
+
+        r_resize = rt.registry.call('resize_canvas', {
+            'document_path': str(poster_doc),
+            'height': 860,
+            'anchor': 'top',
+            'extend_background': True,
+        })
+        self.assertEqual(r_resize['new_size'], [960, 860])
+        self.assertEqual(r_resize['background_extended'], '新背景')
+        after_resize = rt.backend.inspect(str(poster_doc))
+        bg_layer = next(l for l in after_resize['layers'] if l['name'] == '新背景')
+        self.assertEqual(bg_layer['bounds'], [0, 0, 960, 860])
+
+        # 故意模拟 300DPI 下误传 size=72(pt) + bold=True + align='center'：必须自动 auto_fit 缩到画布内并水平居中
+        r_title = rt.registry.call('edit_text_layer', {
+            'document_path': str(poster_doc),
+            'layer': '海报标题',
+            'text': '圣诞快乐！',
+            'size': 72,
+            'bold': True,
+            'align': 'center',
+        })
+        self.assertEqual(r_title['text'], '圣诞快乐！')
+        self.assertTrue(r_title['auto_fitted'])
+        tb = r_title['bounds']
+        self.assertIsNotNone(tb)
+        self.assertGreaterEqual(tb[0], 0)
+        self.assertLessEqual(tb[2], 960)
+        self.assertLessEqual(abs(((tb[0] + tb[2]) / 2.0) - 480.0), 4.0)
+
+        # 底部新增小字（300DPI 文档按直观 26px 精确换算，不爆框且自动继承中文字体）
+        r_sub = rt.registry.call('create_text_layer', {
+            'document_path': str(poster_doc),
+            'text': '来自zhou第一个智能体的祝福',
+            'position': 'bottom',
+            'size_px': 26,
+            'margin': 44,
+        })
+        self.assertGreater(r_sub['px_per_pt'], 3.5)
+        self.assertEqual(r_sub['font_used'], 'Noto Sans CJK SC')
+        sb = r_sub['bounds']
+        self.assertIsNotNone(sb)
+        sub_h = sb[3] - sb[1]
+        self.assertGreaterEqual(sub_h, 16)
+        self.assertLessEqual(sub_h, 40)  # 绝不是未校准时的 102px 巨字
+        self.assertGreaterEqual(sb[0], 0)
+        self.assertLessEqual(sb[2], 960)
+        self.assertLessEqual(abs(((sb[0] + sb[2]) / 2.0) - 480.0), 4.0)
+        self.assertLessEqual(sb[3], 860)
+
+        # 4. 抠底连通域去孤立漂浮花瓣/彩屑验证
+        w, h = 140, 140
+        buf = bytearray([255, 255, 255, 255] * (w * h))
+        # 中央主体（60×60 橘色方块）
+        for y in range(40, 100):
+            for x in range(40, 100):
+                i = (y * w + x) * 4
+                buf[i:i + 4] = bytes([210, 110, 40, 255])
+        # 周围 4 个孤立小花瓣（各 6×6）
+        for bx, by in [(16, 20), (118, 22), (18, 114), (116, 112)]:
+            for y in range(by, by + 6):
+                for x in range(bx, bx + 6):
+                    i = (y * w + x) * 4
+                    buf[i:i + 4] = bytes([240, 140, 90, 255])
+        cleaned_png, cmeta = prepare_subject_rgba_png(_rgba_to_png_bytes(w, h, buf), 140, 140, remove_bg=True)
+        cw, ch, crgba = _decode_png_to_rgba(cleaned_png)
+        self.assertEqual(cmeta['cutout_mode'], 'corner_flood_alpha')
+        self.assertEqual(cmeta['removed_islands'], 4)
+        # 4 个孤立花瓣位置全部透明，中央主体仍完全不透明
+        self.assertEqual(crgba[(23 * cw + 19) * 4 + 3], 0)
+        self.assertEqual(crgba[(115 * cw + 119) * 4 + 3], 0)
+        self.assertEqual(crgba[(70 * cw + 70) * 4 + 3], 255)
+
+        # 5. run_tool(name='describe_tool') 透明兼容 + command_search 限流（第 4 次拦截）
+        calls = {'n': 0}
+
+        class MetaAndSearchPlanner:
+            def chat(self, messages, tools=None, on_delta=None, cancel_event=None):
+                calls['n'] += 1
+                n = calls['n']
+                if n == 1:
+                    return ChatTurnResult(
+                        content='',
+                        tool_calls=[{
+                            'id': 'c_desc_wrapped',
+                            'type': 'function',
+                            'function': {
+                                'name': 'run_tool',
+                                'arguments': json.dumps({
+                                    'name': 'describe_tool',
+                                    'arguments': {'names': ['place_generated_layer']},
+                                }),
+                            },
+                        }],
+                        model='deepseek-chat',
+                    )
+                if n <= 5:
+                    return ChatTurnResult(
+                        content='',
+                        tool_calls=[{
+                            'id': f'c_search_{n}',
+                            'type': 'function',
+                            'function': {
+                                'name': 'run_tool',
+                                'arguments': json.dumps({
+                                    'name': 'command_search',
+                                    'arguments': {'query': f'type_{n}', 'limit': 3},
+                                }),
+                            },
+                        }],
+                        model='deepseek-chat',
+                    )
+                return ChatTurnResult(content='已完成测试。', tool_calls=[], model='deepseek-chat')
+
+        orch = AgentOrchestrator(rt.config, rt.registry, MetaAndSearchPlanner())  # type: ignore[arg-type]
+        turn = orch.run_turn('测试元工具与查命令限流', session_id='test-meta-search', auto_approve=True)
+        self.assertTrue(turn['tool_trace'][0]['ok'])
+        self.assertEqual(turn['tool_trace'][0]['tool'], 'describe_tool')
+        self.assertIn('place_generated_layer', turn['tool_trace'][0]['result'].get('tools', {}))
+        blocked_searches = [t for t in turn['tool_trace'] if t.get('tool') == 'command_search' and t.get('blocked')]
+        self.assertEqual(len(blocked_searches), 1)
 
 
 if __name__ == '__main__':

@@ -501,14 +501,75 @@ def prepare_subject_rgba_png(
 
     fg_pixels = sum(1 for a in alpha_buf if a >= 128)
     fg_ratio = fg_pixels / float(max(1, total))
+    removed_islands = 0
 
     if 0.08 <= fg_ratio <= 0.94:
-        # 对半透明边缘做 1 轮轻柔抗锯齿平滑
+        # 1. 连通域去孤立漂浮碎片（清除 AI 生图常附带的孤立花瓣/彩屑/飘浮噪点，保留主体及面积>=主体4%的大块）
+        comp_seen = bytearray(total)
+        components: list[list[int]] = []
+        for start in range(total):
+            if alpha_buf[start] >= 64 and not comp_seen[start]:
+                comp_seen[start] = 1
+                stack = [start]
+                pixels: list[int] = []
+                while stack:
+                    cur = stack.pop()
+                    pixels.append(cur)
+                    cx_p = cur % w
+                    cy_p = cur // w
+                    if cx_p > 0:
+                        nb = cur - 1
+                        if not comp_seen[nb] and alpha_buf[nb] >= 64:
+                            comp_seen[nb] = 1
+                            stack.append(nb)
+                    if cx_p + 1 < w:
+                        nb = cur + 1
+                        if not comp_seen[nb] and alpha_buf[nb] >= 64:
+                            comp_seen[nb] = 1
+                            stack.append(nb)
+                    if cy_p > 0:
+                        nb = cur - w
+                        if not comp_seen[nb] and alpha_buf[nb] >= 64:
+                            comp_seen[nb] = 1
+                            stack.append(nb)
+                    if cy_p + 1 < h:
+                        nb = cur + w
+                        if not comp_seen[nb] and alpha_buf[nb] >= 64:
+                            comp_seen[nb] = 1
+                            stack.append(nb)
+                components.append(pixels)
+
+        if len(components) > 1:
+            largest_size = max(len(c) for c in components)
+            keep_min = max(24, int(largest_size * 0.04))
+            for comp in components:
+                if len(comp) < keep_min:
+                    removed_islands += 1
+                    for p in comp:
+                        alpha_buf[p] = 0
+                        # 连带清除紧贴孤立碎片的 1px 半透明残留
+                        cx_p = p % w
+                        cy_p = p // w
+                        if cx_p > 0 and alpha_buf[p - 1] < 64:
+                            alpha_buf[p - 1] = 0
+                        if cx_p + 1 < w and alpha_buf[p + 1] < 64:
+                            alpha_buf[p + 1] = 0
+                        if cy_p > 0 and alpha_buf[p - w] < 64:
+                            alpha_buf[p - w] = 0
+                        if cy_p + 1 < h and alpha_buf[p + w] < 64:
+                            alpha_buf[p + w] = 0
+
+        # 2. 对半透明边缘做抗锯齿平滑 + 去背景溢色净化（消除白底抠图的泛白毛边）
+        bg_r = sum(c[0] for c in refs) // max(1, len(refs))
+        bg_g = sum(c[1] for c in refs) // max(1, len(refs))
+        bg_b = sum(c[2] for c in refs) // max(1, len(refs))
+
         for y in range(1, h - 1):
             row_p = y * w
             for x in range(1, w - 1):
                 p = row_p + x
                 a = alpha_buf[p]
+                pi = p * 4
                 if 0 < a < 255 or (a == 255 and (alpha_buf[p - 1] == 0 or alpha_buf[p + 1] == 0 or alpha_buf[p - w] == 0 or alpha_buf[p + w] == 0)):
                     avg = (
                         a * 4
@@ -517,9 +578,19 @@ def prepare_subject_rgba_png(
                         + alpha_buf[p - w]
                         + alpha_buf[p + w]
                     ) // 8
-                    rgba[p * 4 + 3] = avg
+                    # 轻微收紧低透明噪点并对边缘反混合去白雾
+                    if avg < 24:
+                        rgba[pi + 3] = 0
+                    else:
+                        rgba[pi + 3] = avg
+                        if avg < 242:
+                            af = avg / 255.0
+                            inv = 1.0 - af
+                            rgba[pi] = max(0, min(255, int(round((rgba[pi] - inv * bg_r) / af))))
+                            rgba[pi + 1] = max(0, min(255, int(round((rgba[pi + 1] - inv * bg_g) / af))))
+                            rgba[pi + 2] = max(0, min(255, int(round((rgba[pi + 2] - inv * bg_b) / af))))
                 else:
-                    rgba[p * 4 + 3] = a
+                    rgba[pi + 3] = a
         # 边界行直接写入
         for x in range(w):
             rgba[x * 4 + 3] = alpha_buf[x]
@@ -539,4 +610,5 @@ def prepare_subject_rgba_png(
         'height': h,
         'cutout_mode': cutout_mode,
         'fg_ratio': round(fg_ratio, 3),
+        'removed_islands': removed_islands,
     }

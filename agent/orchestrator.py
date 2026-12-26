@@ -33,11 +33,12 @@ STATIC_SYSTEM_PROMPT_HEADER = """你是「P一下 AI 设计助手」，内置在
 2. **减少无效往返**：
    - 若画布上下文已内联图层微摘要，直接按图层 ID 或名称执行修改，**无需再调 `doc_summary`**。
    - 若画布已有选区，调 `retouch_region` 或 `generative_fill` 可省略 `rect` 直接复用选区。
-   - 无先后依赖的多个检查或修改请**单步并行调用**或用 `command_batch` 打包执行。
+   - 常见排版直接用常驻高阶工具一步完成：画布加高/改尺寸用 `resize_canvas`（自动无缝延展底层背景），改标题/加粗/居中用 `edit_text_layer(size_px, bold, align="center")`，新增副标题/祝福语用 `create_text_layer(text, position="bottom", size_px=26)`，**严禁绕路多次调 `command_search` 和 `command_batch` 猜底层命令**。
+   - 无先后依赖的多个检查或修改请**单步并行调用**。
 3. **分层换主体与生图防循环**：
    - 若原主体是独立图层（如 `商品原图`），直接一次调用 `place_generated_layer(prompt, rect, hide_layer="商品原图", remove_background=true)`（或 `generative_fill`）一步完成隐藏旧层、居中缩放与自动去白底抠图，**无需再调 `semantic_matte` 或手动栅格化/解剪贴**。
    - 外部生图工具（`generative_fill` / `place_generated_layer` / `generative_expand`）**每轮最多成功调用 1 次**；生成后仅做位置/明暗微调或直接向用户汇报，严禁看图后循环重调生图！
-4. **专业扩展工具**：高频核心工具已直接挂载；下方目录中的扩展工具可通过 `run_tool(name, arguments)` 调用（不确定参数时先调 `describe_tool(names)` 查询）：
+4. **专业扩展工具**：高频核心工具已直接挂载；下方目录中的扩展工具可通过 `run_tool(name, arguments)` 调用（不确定参数时直接调 `describe_tool(names)` 查询，不要把 `describe_tool` 包在 `run_tool` 里）：
 {specialist_catalog}
 5. **遇缺失立即停**：工具返回「找不到文件」或「未找到 CLI」时不要盲目猜路径重试，直接汇报原因。
 6. **极简中文汇报**：完成后仅用 3~5 行清晰中文总结改了哪层、校验告警与撤销方式，不复述冗长过程。
@@ -45,14 +46,17 @@ STATIC_SYSTEM_PROMPT_HEADER = """你是「P一下 AI 设计助手」，内置在
 
 MAX_PERSISTED_UI_ITEMS = 80
 IMAGE_GEN_TOOLS = frozenset({'generative_fill', 'generative_expand', 'place_generated_layer'})
-READ_ONLY_TOOLS = frozenset({'doc_summary', 'render_preview', 'canvas_observe', 'check_fonts', 'check_links', 'list_presets', 'brand_kit_get', 'describe_tool'})
+READ_ONLY_TOOLS = frozenset({'doc_summary', 'render_preview', 'canvas_observe', 'check_fonts', 'check_links', 'list_presets', 'brand_kit_get', 'describe_tool', 'command_search'})
 MAX_IMAGE_GEN_SUCCESS_PER_TURN = 1
 MAX_VISION_OBSERVE_PER_TURN = 2
+MAX_COMMAND_SEARCH_PER_TURN = 3
+MAX_COMMAND_BATCH_PER_TURN = 6
 MAX_CONSECUTIVE_PAID_FAILURES = 2
 MAX_CONSECUTIVE_LOCAL_FAILURES = 3
 MAX_DUPLICATE_CALL_REPEATS = 2
 DOC_PATH_AUTO_FILL_TOOLS = frozenset({
     'doc_summary', 'render_preview', 'canvas_observe', 'edit_text_layer',
+    'create_text_layer', 'resize_canvas',
     'adjust_layer_color', 'replace_smart_object', 'set_layer_props',
     'apply_preset_action', 'retouch_region', 'command_batch', 'check_fonts',
     'check_links', 'package_links', 'place_generated_layer',
@@ -430,6 +434,8 @@ class AgentOrchestrator:
         budget_stopped = False
         image_gen_success_count = 0
         vision_observe_count = 0
+        command_search_count = 0
+        command_batch_count = 0
         consecutive_failures: dict[str, int] = {}
         recent_signatures: dict[str, int] = {}
         turn_start_cost = session.usage.estimated_cost_cny
@@ -444,9 +450,9 @@ class AgentOrchestrator:
             if turn_cost >= max_turn_cost:
                 budget_stopped = True
                 break
-            # 长链条（≥8 步）触发轮内工作记忆检查点压缩，防止长上下文注意力漂移
-            if step >= 8 and step % 4 == 0:
-                if maybe_compact_intra_turn(session.messages, turn_user_idx):
+            # 长链条（≥6 步）触发轮内工作记忆检查点压缩，防止长上下文膨胀与注意力漂移
+            if step >= 6 and step % 3 == 0:
+                if maybe_compact_intra_turn(session.messages, turn_user_idx, char_threshold=24_000):
                     session.epoch_compactions += 1
             _emit('step_start', {'step': step, 'max_steps': max_steps})
 
@@ -506,8 +512,15 @@ class AgentOrchestrator:
                     })
                     continue
 
-                # 渐进披露元工具 1：describe_tool（只读零风险，直接返回精简参数定义）
-                if raw_tool_name == 'describe_tool':
+                # 渐进披露元工具 1：run_tool 透明解包（先解包再识别 describe_tool，彻底避免 run_tool(name="describe_tool") 报错）
+                tool_name = raw_tool_name
+                if raw_tool_name == 'run_tool':
+                    tool_name = str(parsed_args.get('name') or '').strip()
+                    inner = parsed_args.get('arguments')
+                    parsed_args = dict(inner) if isinstance(inner, dict) else {}
+
+                # 渐进披露元工具 2：describe_tool（只读零风险，直接返回精简参数定义）
+                if tool_name == 'describe_tool':
                     names = parsed_args.get('names') or []
                     if isinstance(names, str):
                         names = [names]
@@ -521,13 +534,6 @@ class AgentOrchestrator:
                         'content': compact_json(desc_res),
                     })
                     continue
-
-                # 渐进披露元工具 2：run_tool（透明解包为真实专业工具，走完全一致的审批门禁与安全执行）
-                tool_name = raw_tool_name
-                if raw_tool_name == 'run_tool':
-                    tool_name = str(parsed_args.get('name') or '').strip()
-                    inner = parsed_args.get('arguments')
-                    parsed_args = dict(inner) if isinstance(inner, dict) else {}
 
                 if (
                     session.active_document
@@ -608,6 +614,39 @@ class AgentOrchestrator:
                     })
                     continue
 
+                # 防循环硬熔断 5：禁止反复查命令 / 零散拼装底层 command_batch 消耗 20+ 步
+                if tool_name == 'command_search' and command_search_count >= MAX_COMMAND_SEARCH_PER_TURN:
+                    block_payload = {
+                        'blocked': True,
+                        'doom_loop': True,
+                        'error': f'本轮已检索引擎命令 {command_search_count} 次，达到上限。',
+                        'hint': '常见画布/文字/图层操作请直接使用常驻高阶工具（resize_canvas / edit_text_layer / create_text_layer / set_layer_props / place_generated_layer），无需再查底层命令。',
+                    }
+                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'blocked': True, 'error': block_payload['error']})
+                    _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': block_payload})
+                    session.messages.append({
+                        'role': 'tool',
+                        'tool_call_id': tc_id,
+                        'content': compact_json(block_payload),
+                    })
+                    continue
+
+                if tool_name == 'command_batch' and command_batch_count >= MAX_COMMAND_BATCH_PER_TURN:
+                    block_payload = {
+                        'blocked': True,
+                        'doom_loop': True,
+                        'error': f'本轮已调用底层 command_batch {command_batch_count} 次，达到单轮上限。',
+                        'hint': '请改用高阶常驻工具（resize_canvas / edit_text_layer / create_text_layer / set_layer_props）一步完成，或直接向用户汇报当前进展。',
+                    }
+                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'blocked': True, 'error': block_payload['error']})
+                    _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': block_payload})
+                    session.messages.append({
+                        'role': 'tool',
+                        'tool_call_id': tc_id,
+                        'content': compact_json(block_payload),
+                    })
+                    continue
+
                 recent_signatures[call_sig] = recent_signatures.get(call_sig, 0) + 1
                 _emit('tool_call', {'tool': tool_name, 'arguments': parsed_args})
 
@@ -663,6 +702,10 @@ class AgentOrchestrator:
                         image_gen_success_count += 1
                     if tool_name == 'canvas_observe':
                         vision_observe_count += 1
+                    if tool_name == 'command_search':
+                        command_search_count += 1
+                    if tool_name == 'command_batch':
+                        command_batch_count += 1
                     if tool_name == 'doc_summary' and isinstance(result, dict) and isinstance(result.get('layers'), list):
                         session.last_layer_names = _collect_layer_names(result['layers'])
                     stripped = _strip_large_blobs(result)

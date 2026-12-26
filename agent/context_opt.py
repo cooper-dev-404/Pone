@@ -22,8 +22,8 @@ from .config import agent_home
 
 
 OFFLOAD_CHAR_THRESHOLD = 1400
-EPOCH_COMPACT_CHAR_THRESHOLD = 48000  # ~18k-22k tokens（中英混合）
-EPOCH_COMPACT_MIN_USER_TURNS = 10
+EPOCH_COMPACT_CHAR_THRESHOLD = 28000  # ~12k-15k tokens（中英混合）
+EPOCH_COMPACT_MIN_USER_TURNS = 4
 
 
 def compact_json(obj: Any) -> str:

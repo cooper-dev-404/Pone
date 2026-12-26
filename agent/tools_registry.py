@@ -6,6 +6,7 @@ import csv
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import secrets
 import struct
 import sys
@@ -321,8 +322,10 @@ def _bounds_collapsed(bounds: Any, expected_w: float, expected_h: float, min_rat
 CORE_RESIDENT_TOOLS = (
     'adjust_layer_color',
     'command_batch',
+    'create_text_layer',
     'doc_summary',
     'edit_text_layer',
+    'resize_canvas',
     'retouch_region',
     'set_layer_props',
     'snapshot_undo',
@@ -625,7 +628,7 @@ class DesignToolRegistry:
 
         self._add(ToolSpec(
             name='edit_text_layer',
-            description='非破坏修改可编辑文字图层的内容、字体、字号或颜色，并自动核验文字是否溢出排版框或超出画板边界。',
+            description='非破坏修改可编辑文字图层的内容、字体、字号、颜色、对齐与水平居中/位置，并自动按文档 DPI 换算像素字号与核验越界。',
             input_schema={
                 'type': 'object',
                 'properties': {
@@ -634,14 +637,81 @@ class DesignToolRegistry:
                     'layer': {'description': '目标文字图层的整数 ID 或精确名称。'},
                     'text': {'type': 'string', 'description': '新的文字内容。'},
                     'font': {'type': 'string', 'description': '可选新字体家族名。'},
-                    'size': {'type': 'number', 'description': '可选新字号（pt/px）。'},
+                    'size_px': {'type': 'number', 'description': '推荐：直观画布像素字号（自动按文档 DPI 换算 pt）。'},
+                    'size': {'type': 'number', 'description': '可选新字号（引擎 pt 单位；300DPI 文档 1pt≈4.17px，请优先用 size_px）。'},
+                    'bold': {'type': 'boolean', 'description': '是否加粗（自动设置 weight=700 与 fauxBold，无需猜测粗体字体名）。'},
                     'color': {'type': 'string', 'description': '可选新颜色（如 #FFFFFF）。'},
+                    'align': {'type': 'string', 'enum': ['left', 'center', 'right'], 'description': '段落对齐方式；传 center 时默认同时水平居中到画布。'},
+                    'center_horizontal': {'type': 'boolean', 'description': '是否将文字图层水平居中对齐到画布。'},
+                    'auto_fit': {'type': 'boolean', 'description': '文字超出画布 90% 宽度时是否自动等比缩字号防裁切（默认 true）。'},
+                    'y': {'type': 'number', 'description': '可选目标顶部 Y 像素位置。'},
+                    'dx': {'type': 'number', 'description': '可选水平位移像素。'},
+                    'dy': {'type': 'number', 'description': '可选垂直位移像素。'},
                 },
                 'required': ['layer'],
                 'additionalProperties': False,
             },
             risk='editable_write',
             handler=self._edit_text_layer,
+        ))
+
+        self._add(ToolSpec(
+            name='create_text_layer',
+            description='一步新建可编辑文字图层（副标题/祝福语/角标/水印）：自动继承稿件中文字体与 DPI 精确像素字号、自动水平居中与防超出画布，置于图层栈顶层。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'text': {'type': 'string', 'description': '文字内容。'},
+                    'layer_name': {'type': 'string', 'description': '可选图层名称（默认取文字前 16 字）。'},
+                    'position': {
+                        'type': 'string',
+                        'enum': ['bottom', 'top', 'center', 'custom'],
+                        'description': '快捷摆放位置（默认 bottom 底部居中，top 顶部居中，center 画面居中，custom 使用 x/y）。',
+                    },
+                    'margin': {'type': 'number', 'description': 'position 为 top/bottom 时距画布边缘的像素留白（默认 44）。'},
+                    'x': {'type': 'number', 'description': '自定义 X 像素坐标（省略则水平居中）。'},
+                    'y': {'type': 'number', 'description': '自定义基线/顶部 Y 像素坐标。'},
+                    'size_px': {'type': 'number', 'description': '直观画布像素字号（小字推荐 22~28，标题推荐 48~68；自动按文档 DPI 换算，绝不因 300DPI 放大爆框）。'},
+                    'size': {'type': 'number', 'description': '可选 pt 单位字号（若不确定 DPI 请直接传 size_px）。'},
+                    'bold': {'type': 'boolean', 'description': '是否加粗（默认 false）。'},
+                    'font': {'type': 'string', 'description': '可选字体家族名（省略则自动继承稿件现有中文字体）。'},
+                    'color': {'type': 'string', 'description': '可选文字颜色 #rrggbb（省略则继承稿件文字色或深色）。'},
+                    'align': {'type': 'string', 'enum': ['left', 'center', 'right'], 'description': '文字对齐（默认 center）。'},
+                    'center_horizontal': {'type': 'boolean', 'description': '是否水平居中对齐画布（默认 true）。'},
+                },
+                'required': ['text'],
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._create_text_layer,
+        ))
+
+        self._add(ToolSpec(
+            name='resize_canvas',
+            description='一步调整画布尺寸（加高/加宽/改比例）并可选自动延展底层背景图层无缝填满新画布，无需手动查命令拼装。',
+            input_schema={
+                'type': 'object',
+                'properties': {
+                    'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
+                    'output_path': {'type': 'string', 'description': '可选另存路径。'},
+                    'width': {'type': 'integer', 'description': '新画布目标宽度（像素；省略则保持原宽）。'},
+                    'height': {'type': 'integer', 'description': '新画布目标高度（像素；省略则保持原高）。'},
+                    'delta_width': {'type': 'integer', 'description': '相对宽度增量像素（如 +120）。'},
+                    'delta_height': {'type': 'integer', 'description': '相对高度增量像素（如 +140 表示加高 140px）。'},
+                    'anchor': {
+                        'type': 'string',
+                        'enum': ['top', 'center', 'bottom', 'left', 'right', 'topLeft', 'topRight', 'bottomLeft', 'bottomRight'],
+                        'description': '原内容锚点（默认 top，向下加高时顶部标题与主体自然保持原位）。',
+                    },
+                    'extend_background': {'type': 'boolean', 'description': '是否自动无缝延展底层背景图层填满新画布（默认 true）。'},
+                    'extension_color': {'type': 'string', 'description': '画布底色：transparent/white/black/#rrggbb（默认 transparent）。'},
+                },
+                'additionalProperties': False,
+            },
+            risk='editable_write',
+            handler=self._resize_canvas,
         ))
 
         self._add(ToolSpec(
@@ -1149,37 +1219,193 @@ class DesignToolRegistry:
             'assets': assets,
         }
 
+    def _probe_type_info_readonly(self, doc_path: str | None, layer_id: Any) -> dict[str, Any]:
+        """只读获取文字图层的 type.info（pxPerPt、字体、颜色、bounds），不修改原文档、不创建快照。"""
+        try:
+            if self.backend._should_use_bridge(doc_path) and self.backend._bridge is not None:
+                res = self.backend._bridge.call('engine.execute', {
+                    'command': 'type.info',
+                    'params': {'layer': layer_id},
+                })
+                return res if isinstance(res, dict) else {}
+            if doc_path:
+                with tempfile.TemporaryDirectory(prefix='pyixia-typeinfo-') as td:
+                    tmp_out = str(Path(td) / 'probe.psd')
+                    res = self.backend.execute_commands(
+                        [('type.info', {'layer': layer_id})],
+                        document_path=doc_path,
+                        output_path=tmp_out,
+                        snapshot_label=None,
+                    )
+                    items = res.get('results') or []
+                    if items and isinstance(items[-1], dict) and isinstance(items[-1].get('result'), dict):
+                        return items[-1]['result']
+        except Exception:
+            pass
+        return {}
+
+    def _probe_doc_type_defaults(
+        self,
+        doc_path: str | None,
+        layers: list[dict[str, Any]],
+        preferred_layer_id: Any = None,
+    ) -> tuple[float, str | None, str | None]:
+        """探测文档当前文字排版的 (pxPerPt, 默认中文字体, 默认文字色 #rrggbb)。"""
+        target_id = preferred_layer_id
+        if target_id is None:
+            for l in layers:
+                if isinstance(l, dict) and str(l.get('kind') or '') == 'Type' and l.get('id') is not None:
+                    target_id = l['id']
+                    break
+        if target_id is None:
+            return 1.0, None, None
+        ti = self._probe_type_info_readonly(doc_path, target_id)
+        px_per_pt = float(ti.get('pxPerPt') or 1.0)
+        if px_per_pt <= 0:
+            px_per_pt = 1.0
+        font: str | None = None
+        color_hex: str | None = None
+        runs = ti.get('runs') or []
+        if runs and isinstance(runs[0], dict):
+            st = runs[0].get('style') or {}
+            if isinstance(st, dict):
+                if st.get('font_family'):
+                    font = str(st['font_family'])
+                col = st.get('color')
+                if isinstance(col, dict) and isinstance(col.get('c'), list) and len(col['c']) >= 3:
+                    r, g, b = [max(0, min(255, round(float(v) * 255))) for v in col['c'][:3]]
+                    color_hex = f'#{r:02x}{g:02x}{b:02x}'
+        return px_per_pt, font, color_hex
+
     def _edit_text_layer(self, args: dict[str, Any]) -> dict[str, Any]:
+        doc_path = args.get('document_path')
         layer = args['layer']
-        commands: list[tuple[str, dict[str, Any]]] = [('layer.select', {'layer': layer})]
+        resolved_ref: Any = layer
+        pre_layers: list[dict[str, Any]] = []
+        doc_w = doc_h = 0
+        try:
+            pre_info = self.backend.inspect(doc_path)
+            doc_w, doc_h = int(pre_info.get('width') or 0), int(pre_info.get('height') or 0)
+            pre_layers = pre_info.get('layers') or []
+            entry = _find_layer_entry(pre_layers, layer)
+            if entry is not None and entry.get('id') is not None:
+                resolved_ref = entry['id']
+        except Exception:
+            pass
+
+        px_per_pt = 1.0
+        if args.get('size_px') is not None or args.get('size') is not None:
+            px_per_pt, _, _ = self._probe_doc_type_defaults(doc_path, pre_layers, preferred_layer_id=resolved_ref)
+
+        commands: list[tuple[str, dict[str, Any]]] = [
+            ('layer.select', {'layer': resolved_ref}),
+            ('channel.target.composite', {}),
+        ]
         if 'text' in args:
-            commands.append(('type.edit', {'layer': layer, 'text': str(args['text'])}))
-        style: dict[str, Any] = {'layer': layer}
+            commands.append(('type.edit', {'layer': resolved_ref, 'text': str(args['text'])}))
+        style: dict[str, Any] = {'layer': resolved_ref}
         if args.get('font'):
             style['font'] = str(args['font'])
-        if args.get('size') is not None:
+        if args.get('size_px') is not None:
+            style['size'] = round(max(1.0, float(args['size_px']) / px_per_pt), 2)
+        elif args.get('size') is not None:
             style['size'] = float(args['size'])
+        if 'bold' in args and args['bold'] is not None:
+            is_bold = bool(args['bold'])
+            style['weight'] = 700 if is_bold else 400
+            style['fauxBold'] = is_bold
         if args.get('color'):
             style['color'] = str(args['color'])
+        if args.get('align'):
+            style['align'] = str(args['align'])
         if len(style) > 1:
             commands.append(('type.setStyle', style))
-        commands.append(('type.info', {'layer': layer}))
+
+        want_center_h = args.get('center_horizontal')
+        if want_center_h is None and str(args.get('align') or '').lower() == 'center':
+            want_center_h = True
+        if want_center_h:
+            commands.append(('layer.align.horizontalCenters', {'to': 'canvas'}))
+
+        dx = int(round(float(args['dx']))) if args.get('dx') is not None else 0
+        dy = int(round(float(args['dy']))) if args.get('dy') is not None else 0
+        if dx != 0 or dy != 0:
+            commands.append(('layer.translate', {'layer': resolved_ref, 'dx': dx, 'dy': dy}))
+
+        commands.append(('type.info', {'layer': resolved_ref}))
 
         exec_res = self.backend.execute_commands(
             commands,
-            document_path=args.get('document_path'),
+            document_path=doc_path,
             output_path=args.get('output_path'),
             snapshot_label=f'修改文字图层 {layer}',
         )
 
-        # 程序化硬校验：复用 template_batch 思路检查排版框溢出与画布/画板越界
-        warnings: list[str] = []
+        # 读取真实排版结果：自动防溢出缩字号（解决 300DPI pt/px 误传 72pt 爆框切边）+ 可选纵向定位
+        target_doc = args.get('output_path') or doc_path
         type_details: dict[str, Any] = {}
         raw_results = exec_res.get('results')
         if isinstance(raw_results, list) and raw_results:
             last = raw_results[-1]
-            if isinstance(last, dict):
-                type_details = last.get('result') or {}
+            if isinstance(last, dict) and isinstance(last.get('result'), dict):
+                type_details = last['result']
+
+        auto_fitted = False
+        if (
+            bool(args.get('auto_fit', True))
+            and doc_w > 0
+            and isinstance(type_details.get('bounds'), list)
+            and len(type_details['bounds']) == 4
+        ):
+            cur_w = float(type_details['bounds'][2] - type_details['bounds'][0])
+            max_w = doc_w * 0.90
+            if cur_w > max_w > 0:
+                runs = type_details.get('runs') or []
+                cur_pt = None
+                if runs and isinstance(runs[0], dict):
+                    cur_pt = (runs[0].get('style') or {}).get('size_pt')
+                if cur_pt is None and 'size' in style:
+                    cur_pt = style['size']
+                if cur_pt and float(cur_pt) > 1.0:
+                    fit_pt = round(max(1.0, float(cur_pt) * ((doc_w * 0.86) / cur_w)), 2)
+                    fit_cmds: list[tuple[str, dict[str, Any]]] = [
+                        ('layer.select', {'layer': resolved_ref}),
+                        ('type.setStyle', {'layer': resolved_ref, 'size': fit_pt}),
+                    ]
+                    if want_center_h:
+                        fit_cmds.append(('layer.align.horizontalCenters', {'to': 'canvas'}))
+                    fit_cmds.append(('type.info', {'layer': resolved_ref}))
+                    fit_res = self.backend.execute_commands(
+                        fit_cmds,
+                        document_path=target_doc,
+                        output_path=target_doc,
+                        snapshot_label=None,
+                    )
+                    fit_items = fit_res.get('results') or []
+                    if fit_items and isinstance(fit_items[-1], dict) and isinstance(fit_items[-1].get('result'), dict):
+                        type_details = fit_items[-1]['result']
+                        auto_fitted = True
+
+        if args.get('y') is not None and isinstance(type_details.get('bounds'), list) and len(type_details['bounds']) == 4:
+            cur_top = float(type_details['bounds'][1])
+            delta_y = int(round(float(args['y']) - cur_top))
+            if abs(delta_y) >= 1:
+                adj = self.backend.execute_commands(
+                    [
+                        ('layer.select', {'layer': resolved_ref}),
+                        ('layer.translate', {'layer': resolved_ref, 'dx': 0, 'dy': delta_y}),
+                        ('type.info', {'layer': resolved_ref}),
+                    ],
+                    document_path=target_doc,
+                    output_path=target_doc,
+                    snapshot_label=None,
+                )
+                adj_res = adj.get('results') or []
+                if adj_res and isinstance(adj_res[-1], dict) and isinstance(adj_res[-1].get('result'), dict):
+                    type_details = adj_res[-1]['result']
+
+        # 程序化硬校验：检查排版框溢出与画布越界
+        warnings: list[str] = []
         if type_details:
             warnings.extend(type_details.get('warnings') or [])
             if 'Box' in str(type_details.get('shape', '')):
@@ -1189,13 +1415,12 @@ class DesignToolRegistry:
                     warnings.append('文字排版框空间不足，部分内容未显示，建议缩小字号、加宽文本框或精简文案。')
             bounds = type_details.get('bounds')
             if bounds and len(bounds) == 4:
-                target_doc = args.get('output_path') or args.get('document_path')
                 try:
                     doc_info = self.backend.inspect(target_doc)
-                    w, h = doc_info.get('width') or 0, doc_info.get('height') or 0
+                    doc_w, doc_h = int(doc_info.get('width') or doc_w), int(doc_info.get('height') or doc_h)
                     left, top, right, bottom = bounds
-                    if w and h and (left < 0 or top < 0 or right > w or bottom > h):
-                        warnings.append(f'文字可见范围 {bounds} 超出画布 {w}×{h}。')
+                    if doc_w and doc_h and (left < 0 or top < 0 or right > doc_w or bottom > doc_h):
+                        warnings.append(f'文字可见范围 {bounds} 超出画布 {doc_w}×{doc_h}。')
                 except Exception:
                     pass
 
@@ -1205,7 +1430,255 @@ class DesignToolRegistry:
             'snapshot_id': exec_res.get('snapshot_id'),
             'text': type_details.get('text'),
             'bounds': type_details.get('bounds'),
+            'canvas_size': [doc_w, doc_h] if (doc_w and doc_h) else None,
+            'px_per_pt': type_details.get('pxPerPt', px_per_pt),
+            'auto_fitted': auto_fitted,
             'verification_warnings': warnings,
+        }
+
+    def _create_text_layer(self, args: dict[str, Any]) -> dict[str, Any]:
+        doc_path = args.get('document_path')
+        text = str(args['text']).strip()
+        if not text:
+            raise ValueError('text 不能为空。')
+
+        info = self.backend.inspect(doc_path)
+        doc_w, doc_h = int(info['width']), int(info['height'])
+        layers = info.get('layers') or []
+        existing_names = _collect_all_layer_names(layers)
+        raw_name = str(args.get('layer_name') or text[:16]).strip() or '文字图层'
+        layer_name = _unique_layer_name(raw_name, existing_names)
+
+        px_per_pt, inherited_font, inherited_color = self._probe_doc_type_defaults(doc_path, layers)
+        font = str(args['font']).strip() if args.get('font') else (
+            inherited_font or ('PingFang SC' if sys.platform == 'darwin' else 'Noto Sans CJK SC')
+        )
+        color = str(args['color']).strip() if args.get('color') else (inherited_color or '#1E3329')
+        align = str(args.get('align') or 'center')
+        position = str(args.get('position') or ('custom' if args.get('y') is not None else 'bottom'))
+        margin = max(8.0, float(args.get('margin', 44.0)))
+        center_h = bool(args.get('center_horizontal', args.get('x') is None or align == 'center'))
+
+        size_px_req = float(args['size_px']) if args.get('size_px') is not None else None
+        if size_px_req is not None:
+            size_pt = round(max(1.0, size_px_req / px_per_pt), 2)
+        elif args.get('size') is not None:
+            size_pt = max(1.0, float(args['size']))
+        else:
+            size_px_req = max(18.0, min(32.0, round(min(doc_w, doc_h) * 0.036)))
+            size_pt = round(max(1.0, size_px_req / px_per_pt), 2)
+
+        x_pos = float(args['x']) if args.get('x') is not None else (doc_w / 2.0)
+        if args.get('y') is not None:
+            y_pos = float(args['y'])
+        elif position == 'top':
+            y_pos = margin + (size_px_req or size_pt * px_per_pt)
+        elif position == 'center':
+            y_pos = doc_h / 2.0
+        else:
+            y_pos = max(margin, doc_h - margin)
+
+        commands: list[tuple[str, dict[str, Any]]] = []
+        # 选定最顶层图层再新建文字，确保文字稳稳落在最上方不被遮挡或剪贴
+        top_id = next((l.get('id') for l in layers if isinstance(l, dict) and l.get('id') is not None), None)
+        if top_id is not None:
+            commands.append(('layer.select', {'layer': top_id}))
+        commands.append(('channel.target.composite', {}))
+        create_params: dict[str, Any] = {
+            'x': round(x_pos, 1),
+            'y': round(y_pos, 1),
+            'text': text,
+            'name': layer_name,
+            'font': font,
+            'size': size_pt,
+            'color': color,
+            'align': align,
+        }
+        if args.get('bold'):
+            create_params['weight'] = 700
+            create_params['fauxBold'] = True
+        commands.append(('type.create', create_params))
+        if center_h:
+            commands.append(('layer.align.horizontalCenters', {'to': 'canvas'}))
+        commands.append(('type.info', {}))
+
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=doc_path,
+            output_path=args.get('output_path'),
+            snapshot_label=f'新建文字图层：{layer_name}',
+        )
+
+        target_doc = args.get('output_path') or doc_path
+        type_details: dict[str, Any] = {}
+        raw_results = exec_res.get('results')
+        if isinstance(raw_results, list) and raw_results:
+            last = raw_results[-1]
+            if isinstance(last, dict) and isinstance(last.get('result'), dict):
+                type_details = last['result']
+
+        new_layer_id = type_details.get('layer')
+        real_px_per_pt = float(type_details.get('pxPerPt') or px_per_pt or 1.0)
+        bounds = type_details.get('bounds') if isinstance(type_details.get('bounds'), list) else None
+
+        # 二次校准（零新增快照）：
+        # 1) 若文档此前无文字层导致创建时未获知真实 DPI，按实测 pxPerPt 校准像素字号
+        # 2) 若文字过宽超过画布 90%，自动等比缩字号防溢出
+        # 3) 按 position='bottom'/'top'/'center' 精确对齐纵向边距
+        calib_cmds: list[tuple[str, dict[str, Any]]] = []
+        eff_size_pt = size_pt
+        if size_px_req is not None and abs(real_px_per_pt - px_per_pt) > 0.05:
+            eff_size_pt = round(max(1.0, size_px_req / real_px_per_pt), 2)
+            calib_cmds.append(('type.setStyle', {'size': eff_size_pt}))
+        elif bounds and len(bounds) == 4:
+            cur_w = float(bounds[2] - bounds[0])
+            max_w = doc_w * 0.90
+            if cur_w > max_w > 0:
+                eff_size_pt = round(max(1.0, eff_size_pt * (max_w / cur_w)), 2)
+                calib_cmds.append(('type.setStyle', {'size': eff_size_pt}))
+
+        if calib_cmds:
+            if center_h:
+                calib_cmds.append(('layer.align.horizontalCenters', {'to': 'canvas'}))
+            calib_cmds.append(('type.info', {}))
+            if new_layer_id is not None:
+                calib_cmds.insert(0, ('layer.select', {'layer': new_layer_id}))
+            c_res = self.backend.execute_commands(
+                calib_cmds,
+                document_path=target_doc,
+                output_path=target_doc,
+                snapshot_label=None,
+            )
+            c_items = c_res.get('results') or []
+            if c_items and isinstance(c_items[-1], dict) and isinstance(c_items[-1].get('result'), dict):
+                type_details = c_items[-1]['result']
+                bounds = type_details.get('bounds') if isinstance(type_details.get('bounds'), list) else bounds
+
+        # 纵向精调：确保 bottom/top 留白准确、绝不贴边或出画布
+        if bounds and len(bounds) == 4 and args.get('y') is None:
+            left, top, right, bottom = [float(v) for v in bounds]
+            delta_y = 0
+            if position == 'bottom':
+                target_bottom = doc_h - margin
+                delta_y = int(round(target_bottom - bottom))
+            elif position == 'top':
+                delta_y = int(round(margin - top))
+            elif position == 'center':
+                delta_y = int(round((doc_h / 2.0) - ((top + bottom) / 2.0)))
+            if abs(delta_y) >= 2:
+                pos_cmds: list[tuple[str, dict[str, Any]]] = []
+                if new_layer_id is not None:
+                    pos_cmds.append(('layer.select', {'layer': new_layer_id}))
+                pos_cmds.append(('layer.translate', {'dx': 0, 'dy': delta_y}))
+                pos_cmds.append(('type.info', {}))
+                p_res = self.backend.execute_commands(
+                    pos_cmds,
+                    document_path=target_doc,
+                    output_path=target_doc,
+                    snapshot_label=None,
+                )
+                p_items = p_res.get('results') or []
+                if p_items and isinstance(p_items[-1], dict) and isinstance(p_items[-1].get('result'), dict):
+                    type_details = p_items[-1]['result']
+                    bounds = type_details.get('bounds') if isinstance(type_details.get('bounds'), list) else bounds
+
+        return {
+            'mode': exec_res['mode'],
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'layer_id': new_layer_id,
+            'layer_name': layer_name,
+            'text': type_details.get('text', text),
+            'font_used': font,
+            'color_used': color,
+            'size_pt': eff_size_pt,
+            'size_px_effective': round(eff_size_pt * real_px_per_pt, 1),
+            'px_per_pt': real_px_per_pt,
+            'bounds': bounds,
+            'canvas_size': [doc_w, doc_h],
+        }
+
+    def _resize_canvas(self, args: dict[str, Any]) -> dict[str, Any]:
+        doc_path = args.get('document_path')
+        info = self.backend.inspect(doc_path)
+        old_w, old_h = int(info['width']), int(info['height'])
+        layers = info.get('layers') or []
+
+        if args.get('width') is not None:
+            new_w = int(args['width'])
+        elif args.get('delta_width') is not None:
+            new_w = old_w + int(args['delta_width'])
+        else:
+            new_w = old_w
+
+        if args.get('height') is not None:
+            new_h = int(args['height'])
+        elif args.get('delta_height') is not None:
+            new_h = old_h + int(args['delta_height'])
+        else:
+            new_h = old_h
+
+        if new_w < 16 or new_h < 16:
+            raise ValueError(f'目标画布尺寸 {new_w}×{new_h} 过小。')
+        if new_w == old_w and new_h == old_h:
+            raise ValueError(f'目标画布尺寸与当前画布 {old_w}×{old_h} 相同，请传入 width/height 或 delta_width/delta_height。')
+
+        anchor = str(args.get('anchor') or ('top' if new_h > old_h and new_w == old_w else 'center'))
+        ext_color = str(args.get('extension_color') or 'transparent')
+        extend_bg = bool(args.get('extend_background', True))
+
+        commands: list[tuple[str, dict[str, Any]]] = [
+            ('image.canvasSize', {
+                'width': new_w,
+                'height': new_h,
+                'anchor': anchor,
+                'extensionColor': ext_color,
+            }),
+        ]
+
+        bg_extended_layer: str | None = None
+        if extend_bg and (new_w > old_w or new_h > old_h):
+            # 查找最底层可见像素背景层（覆盖原画布 >=85% 面积），无缝拉伸铺满新画布
+            bg_candidate: dict[str, Any] | None = None
+            for l in reversed(layers):
+                if not isinstance(l, dict) or not l.get('visible', True) or l.get('id') is None:
+                    continue
+                kind = str(l.get('kind') or '')
+                if kind in ('Pixel', 'Background', 'SmartObject') and not l.get('hasMask'):
+                    b = l.get('bounds')
+                    if isinstance(b, list) and len(b) == 4 and b[2] >= old_w * 0.85 and b[3] >= old_h * 0.85:
+                        bg_candidate = l
+                        break
+            if bg_candidate is not None:
+                bg_id = bg_candidate['id']
+                bw = max(1.0, float(bg_candidate['bounds'][2]))
+                bh = max(1.0, float(bg_candidate['bounds'][3]))
+                sx = round(max(100.0, (new_w / bw) * 100.0), 2)
+                sy = round(max(100.0, (new_h / bh) * 100.0), 2)
+                commands.extend([
+                    ('layer.select', {'layer': bg_id}),
+                    ('channel.target.composite', {}),
+                    ('edit.transform', {'scaleX': sx, 'scaleY': sy, 'reference': 'center', 'target': 'pixels'}),
+                    ('layer.align.horizontalCenters', {'to': 'canvas'}),
+                    ('layer.align.verticalCenters', {'to': 'canvas'}),
+                ])
+                bg_extended_layer = str(bg_candidate.get('name') or bg_id)
+
+        exec_res = self.backend.execute_commands(
+            commands,
+            document_path=doc_path,
+            output_path=args.get('output_path'),
+            snapshot_label=f'调整画布尺寸 {old_w}x{old_h}->{new_w}x{new_h}',
+        )
+        return {
+            'mode': exec_res['mode'],
+            'output': exec_res.get('output'),
+            'snapshot_id': exec_res.get('snapshot_id'),
+            'old_size': [old_w, old_h],
+            'new_size': [new_w, new_h],
+            'anchor': anchor,
+            'background_extended': bg_extended_layer,
+            'steps_executed': len(commands),
         }
 
     def _adjust_layer_color(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1507,7 +1980,8 @@ class DesignToolRegistry:
         doc_path = args.get('document_path')
         prompt = str(args['prompt']).strip()
         size = str(args.get('size') or '1024x1024')
-        raw_name = str(args.get('layer_name') or 'AI生成素材').strip()
+        default_name = re.split(r'[，,。.;；\n]', prompt)[0].strip()[:12] or 'AI生成素材'
+        raw_name = str(args.get('layer_name') or default_name).strip()
         want_cutout = bool(args.get('remove_background', True))
 
         info = self.backend.inspect(doc_path)
@@ -1539,7 +2013,7 @@ class DesignToolRegistry:
 
         t2i_prompt = prompt
         if want_cutout and not any(k in t2i_prompt.lower() for k in ('background', '背景', '纯白', '白底', 'isolated')):
-            t2i_prompt = f'{t2i_prompt}，独立主体居中，干净纯白棚拍背景，主体完整无裁切，柔和自然光影'
+            t2i_prompt = f'{t2i_prompt}，单个独立主体居中，纯白无缝棚拍背景(#FFFFFF)，无漂浮花瓣粒子彩屑，无多余装饰杂物与投影，边缘清晰完整'
 
         img_bytes = self.model_client.generate_image(t2i_prompt, size=size)
         gw, gh = _probe_image_size(img_bytes)
