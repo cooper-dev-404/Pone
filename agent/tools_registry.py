@@ -13,7 +13,7 @@ import sys
 import tempfile
 from typing import Any, Callable
 
-from . import brand_kit
+from . import brand_kit, matte
 from .config import AgentConfig, TOOLS_DIR, agent_home, resolve_user_path
 from .context_opt import layer_page
 from .engine_backend import BATCH_RECIPE_JSON, EngineBackend, CanvasChanged, canvas_identity, check_write, write_scope
@@ -590,6 +590,8 @@ class DesignToolRegistry:
             return False, ''
         if not self.config.require_approval_for_destructive:
             return False, ''
+        if name == 'semantic_matte' and args.get('visual_review') and args.get('target') != 'sky':
+            return True, '视觉验收会向已配置的视觉模型发送原图层（含蒙版遮挡部分）和候选缩略图，可能产生费用。'
         if spec.risk == 'confirm_required':
             return True, f'工具 {name} 涉及外部付费生成或高风险写操作，请确认执行。'
         if self.uses_image_api(name, args):
@@ -617,6 +619,8 @@ class DesignToolRegistry:
         )
         source = args.get('document_path')
         output = args.get('output_path')
+        if name == 'semantic_matte' and args.get('target') != 'sky':
+            return self._semantic_matte(args, usage_sink)
         if multi_step and source and not self.backend._should_use_bridge(source, output):
             dest = resolve_user_path(output or source, must_exist=False)
             label = {
@@ -1147,7 +1151,7 @@ class DesignToolRegistry:
 
         self._add(ToolSpec(
             name='semantic_matte',
-            description='语义主体抠图、去背景与天空蒙版/替换（PS-16/PS-18/PS-63）：输出带可编辑灰阶蒙版的独立新图层，支持智能边缘半径与去边色，保留原图。',
+            description='语义主体抠图、去背景与天空蒙版/替换。主体抠图从原层对比本地候选，只提交一个可编辑蒙版。可用 visual_review 做语义验收。',
             input_schema={
                 'type': 'object',
                 'properties': {
@@ -1156,8 +1160,9 @@ class DesignToolRegistry:
                     'target': {'type': 'string', 'enum': ['subject', 'remove_background', 'sky'], 'description': '抠取目标：subject 主体、remove_background 去背景、sky 语义天空。'},
                     'layer': {'description': '可选，指定目标图层 ID 或名称。'},
                     'refine_radius': {'type': 'number', 'description': '细化边缘智能半径（默认 4，0 表示不额外细化）。'},
-                    'decontaminate': {'type': 'boolean', 'description': '是否开启去边色减轻背景溢色（默认 false）。'},
-                    'decontaminate_amount': {'type': 'number', 'description': '去边色强度 0~100（默认 75）。'},
+                    'decontaminate': {'type': 'boolean', 'description': '只对像素副本执行去边色，智能对象保留原始内容。'},
+                    'decontaminate_amount': {'type': 'number', 'minimum': 0, 'maximum': 100, 'description': '去边色强度 0~100（默认 75）。'},
+                    'visual_review': {'type': 'boolean', 'description': '使用已配置的视觉模型比较原片和候选拼图。仅在允许发送原图层预览时启用。'},
                     'sky_threshold': {'type': 'integer', 'description': 'target=sky 时的阈值 0~100（默认 50）。'},
                     'replace_sky_path': {'type': 'string', 'description': '可选，target=sky 时将此天空图作为带天空蒙版的独立智能对象置入。'},
                 },
@@ -1701,18 +1706,44 @@ class DesignToolRegistry:
                 return assess(background, rendered, box, overlaps(box))
 
             initial = final = inspect_layout(bounds)
+            trials = []
+
+            def move_to(y):
+                check_write()
+                info = calibrate([('layer.translate', {'dx': 0, 'dy': round(y - bounds[1])})])
+                if info.get('layer') != new_layer_id or len(info.get('bounds') or []) != 4:
+                    raise ValueError('移动后无法核实文字层，已取消自动排版。')
+                return info
+
             if initial['problems']:
-                for dy in background.candidates(bounds, overlaps)[:1]:
-                    check_write()
-                    type_details = calibrate([('layer.translate', {'dx': 0, 'dy': dy})])
-                    bounds = type_details.get('bounds')
-                    if type_details.get('layer') != new_layer_id or not bounds or len(bounds) != 4:
-                        raise ValueError('移动后无法核实文字层，已取消自动排版。')
+                # 试两处相隔至少一行的留白，低对比度背景不能仅按空白面积选中。
+                for dy in background.candidates(bounds, overlaps):
+                    y = initial['bounds'][1] + dy
+                    if trials and abs(y - trials[0]['bounds'][1]) < initial['bounds'][3] - initial['bounds'][1]:
+                        continue
+                    type_details = move_to(y)
+                    bounds = type_details['bounds']
                     final = inspect_layout(bounds)
+                    trials.append(final)
+                    if len(trials) >= 2:
+                        break
+                valid = [t for t in trials if not t['problems']]
+                if valid:
+                    def score(trial):
+                        offset = trial['bounds'][1] - initial['bounds'][1]
+                        # 文字重叠时优先保留从上到下的阅读顺序。
+                        penalty = 0.04 if offset < 0 and overlaps(initial['bounds']) else 0
+                        return min(0.25, trial['visible_ratio']) - trial['edge_ratio'] - 0.2 * abs(offset) / doc_h - penalty
+
+                    winner = max(valid, key=score)
+                    if winner is not final:
+                        type_details = move_to(winner['bounds'][1])
+                        bounds = type_details['bounds']
+                        final = inspect_layout(bounds)
             problems = final['problems'] + _text_warnings(type_details, text, [0, 0, doc_w, doc_h])
             if problems:
                 raise ValueError('自动排版未通过，未写入新文字层。' + '、'.join(problems))
-            visual = {'visual_review': {'initial': initial, 'final': final, 'verified': True,
+            visual = {'visual_review': {'initial': initial, 'trials': trials, 'final': final, 'verified': True,
                                         'moved': initial['bounds'] != final['bounds']}}
 
         return {
@@ -2612,137 +2643,38 @@ class DesignToolRegistry:
             'non_destructive': True,
         }
 
-    def _semantic_matte(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _semantic_matte(self, args: dict[str, Any], usage: UsageStats | None = None) -> dict[str, Any]:
+        if args['target'] != 'sky':
+            endpoint = self.config.vision if args.get('visual_review') else None
+            if endpoint and not endpoint.is_configured():
+                raise ValueError('尚未配置视觉模型，无法进行语义验收。')
+            return matte.run(self.backend, args, self.model_client, endpoint, usage)
+
         doc_path = args.get('document_path')
-        target = str(args['target'])
         refine_radius = float(args.get('refine_radius', 4.0))
-        decontaminate = bool(args.get('decontaminate', False))
-        decontam_amount = float(args.get('decontaminate_amount', 75.0))
-        commands: list[tuple[str, dict[str, Any]]] = []
-        pre_info: dict[str, Any] | None = None
-        target_entry: dict[str, Any] | None = None
-        auto_rasterized = False
-
-        if target == 'remove_background':
-            pre_info = self.backend.inspect(doc_path)
-            pre_layers = pre_info.get('layers') or []
-            if args.get('layer') is not None:
-                target_entry = _find_layer_entry(pre_layers, args['layer'])
-                if not target_entry or target_entry.get('id') is None:
-                    raise ValueError(f"找不到图层「{args['layer']}」，请重新读取文档。")
-            else:
-                target_entry = next((l for l in pre_layers if isinstance(l, dict) and l.get('selected')), None)
-
+        commands = []
         if args.get('layer') is not None:
-            layer_id = target_entry['id'] if target_entry else self._resolve_layer_id(doc_path, args['layer'])
-            args = {**args, 'layer': layer_id}
-            commands.append(('layer.select', {'layer': layer_id}))
-
-        if target == 'remove_background':
-            # 智能对象层无法直接执行 layer.removeBackground，先自动栅格化避免报错和额外往返
-            if target_entry and (
-                str(target_entry.get('kind') or '').lower().startswith('smart')
-                or target_entry.get('smartSource') is not None
-            ):
-                commands.append(('layer.rasterize.layer', {}))
-                auto_rasterized = True
-            params: dict[str, Any] = {'sampleAllLayers': False, 'refine': refine_radius > 0}
-            if args.get('layer') is not None:
-                params['layer'] = args['layer']
-            commands.append(('layer.removeBackground', params))
-        elif target == 'subject':
-            commands.append(('select.subject', {'sampleAllLayers': True, 'mode': 'replace'}))
+            commands.append(('layer.select', {'layer': self._resolve_layer_id(doc_path, args['layer'])}))
+        threshold = int(args.get('sky_threshold', 50))
+        commands.append(('select.sky', {'sampleAllLayers': True, 'threshold': threshold, 'softness': 50}))
+        if args.get('replace_sky_path'):
+            sky_asset = resolve_user_path(args['replace_sky_path'], must_exist=True)
+            commands.append(('file.placeEmbedded', {'path': str(sky_asset), 'smartObject': True}))
+            commands.append(('layer.layerMask.revealSelection', {}))
+            commands.append(('layer.setProps', {'name': '天空替换 · 可编辑蒙版'}))
+            commands.append(('select.deselect', {}))
+        else:
             commands.append(('select.refineEdge', {
                 'radius': refine_radius,
                 'smartRadius': refine_radius > 0,
-                'decontaminate': decontaminate,
-                'amount': decontam_amount,
                 'output': 'newLayerWithMask',
                 'sampleAllLayers': False,
             }))
-            commands.append(('layer.setProps', {'name': '语义主体 · 可编辑蒙版'}))
-        elif target == 'sky':
-            threshold = int(args.get('sky_threshold', 50))
-            commands.append(('select.sky', {'sampleAllLayers': True, 'threshold': threshold, 'softness': 50}))
-            if args.get('replace_sky_path'):
-                sky_asset = resolve_user_path(args['replace_sky_path'], must_exist=True)
-                commands.append(('file.placeEmbedded', {'path': str(sky_asset), 'smartObject': True}))
-                commands.append(('layer.layerMask.revealSelection', {}))
-                commands.append(('layer.setProps', {'name': '天空替换 · 可编辑蒙版'}))
-                commands.append(('select.deselect', {}))
-            else:
-                commands.append(('select.refineEdge', {
-                    'radius': refine_radius,
-                    'smartRadius': refine_radius > 0,
-                    'output': 'newLayerWithMask',
-                    'sampleAllLayers': False,
-                }))
-                commands.append(('layer.setProps', {'name': '语义天空 · 可编辑蒙版'}))
-        else:
-            raise ValueError(f'不支持的语义抠图目标：{target}')
-
-        exec_res = self.backend.execute_commands(
-            commands,
-            document_path=doc_path,
-            output_path=args.get('output_path'),
-            snapshot_label=f'语义抠图({target})',
-        )
-        fallback_used = False
-        result_bounds: list[int] | None = None
-        if target == 'remove_background' and pre_info is not None:
-            try:
-                out_doc = args.get('output_path') or doc_path
-                after_info = self.backend.inspect(out_doc)
-                lookup_ref = args.get('layer') if args.get('layer') is not None else (target_entry.get('name') if target_entry else None)
-                after_entry = _find_layer_entry(after_info.get('layers') or [], lookup_ref)
-                pre_bounds = target_entry.get('bounds') if target_entry else None
-                exp_w = float(pre_bounds[2]) if isinstance(pre_bounds, list) and len(pre_bounds) == 4 and pre_bounds[2] > 0 else float(pre_info['width']) * 0.5
-                exp_h = float(pre_bounds[3]) if isinstance(pre_bounds, list) and len(pre_bounds) == 4 and pre_bounds[3] > 0 else float(pre_info['height']) * 0.5
-                if after_entry and isinstance(after_entry.get('bounds'), list):
-                    result_bounds = after_entry['bounds']
-                # 防呆：若内置启发式 removeBackground 把主体坍缩成极小点（如 6×6 px），自动撤销改用四角魔棒抠底
-                if after_entry and _bounds_collapsed(result_bounds, exp_w, exp_h) and exec_res.get('snapshot_id'):
-                    self.backend.undo_snapshot(exec_res['snapshot_id'])
-                    bx = float(pre_bounds[0]) if isinstance(pre_bounds, list) and len(pre_bounds) == 4 else 0.0
-                    by = float(pre_bounds[1]) if isinstance(pre_bounds, list) and len(pre_bounds) == 4 else 0.0
-                    fb_cmds: list[tuple[str, dict[str, Any]]] = []
-                    if args.get('layer') is not None:
-                        fb_cmds.append(('layer.select', {'layer': args['layer']}))
-                    if auto_rasterized:
-                        fb_cmds.append(('layer.rasterize.layer', {}))
-                    fb_cmds.extend(_corner_magic_wand_cutout_commands(
-                        bx + exp_w / 2.0,
-                        by + exp_h / 2.0,
-                        exp_w,
-                        exp_h,
-                        int(pre_info['width']),
-                        int(pre_info['height']),
-                    ))
-                    exec_res = self.backend.execute_commands(
-                        fb_cmds,
-                        document_path=doc_path,
-                        output_path=args.get('output_path'),
-                        snapshot_label='语义抠图(四角魔棒回退)',
-                    )
-                    fallback_used = True
-                    rechecked = self.backend.inspect(out_doc)
-                    after_entry2 = _find_layer_entry(rechecked.get('layers') or [], lookup_ref)
-                    if after_entry2 and isinstance(after_entry2.get('bounds'), list):
-                        result_bounds = after_entry2['bounds']
-            except Exception:
-                pass
-
-        return {
-            'mode': exec_res['mode'],
-            'output': exec_res.get('output'),
-            'snapshot_id': exec_res.get('snapshot_id'),
-            'target': target,
-            'auto_rasterized': auto_rasterized,
-            'magic_wand_fallback': fallback_used,
-            'layer_bounds': result_bounds,
-            'editable_mask_preserved': True,
-            'steps_executed': len(commands),
-        }
+            commands.append(('layer.setProps', {'name': '语义天空 · 可编辑蒙版'}))
+        result = self.backend.execute_commands(commands, document_path=doc_path,
+                                               output_path=args.get('output_path'), snapshot_label='天空蒙版')
+        return {'mode': result['mode'], 'output': result.get('output'), 'snapshot_id': result.get('snapshot_id'),
+                'target': 'sky', 'editable_mask_preserved': True, 'steps_executed': len(commands)}
 
     def _upscale_document(self, args: dict[str, Any]) -> dict[str, Any]:
         doc_path = args.get('document_path')

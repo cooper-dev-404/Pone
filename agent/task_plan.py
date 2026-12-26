@@ -14,10 +14,15 @@ _ACTION = re.compile(
     rf'(?P<edit>{_REF})\s*(?:修改|更换|替换|改|换)(?:为|成)\s*{_VALUE}'
     r'|(?:新增|新建|增加|添加|加上|加一行|加)(?:一行|一个)?(?:主标题|副标题|标题|文案|文字|小字)\s*(?:为|写上|[：:])?\s*(?P<create>\x00\d+\x00|(?=并|再|$))'
     r'|画布(?:尺寸)?\s*(?:调整|改|调|设)(?:为|成|到)\s*(?P<w>\d{2,6})\s*[xX×*]\s*(?P<h>\d{2,6})(?!\d)'
+    r'|(?P<matte>重新[抠扣]|抠图|抠出|抠掉背景|去除背景|移除背景|去背景|抠下来|抠出来)'
     rf'|(?P<visibility>隐藏|显示)\s*(?:图层)?\s*(?P<layer>{_REF})'
 )
 _AUTO = re.compile(r'(?:自动|智能)(?:排版|避让|纠错|调整位置|修正布局)')
-_NEGATIVE = re.compile(r'不要|不许|不必|不用|不准|不能|无需|禁止|避免|(?<!分)别|勿|取消|暂不|不自动|不改|不隐藏|不显示')
+_NEGATIVE = re.compile(r'不要|不许|不必|不用|不准|不能|无需|禁止|避免|(?<!分)别|勿|取消|暂不|不自动|不改|不隐藏|不显示|不抠|不去背景')
+
+
+def local_matte_only(text: str) -> bool:
+    return bool(re.search(r'仅本地|只在本地|本地离线|离线抠图|(?:不|勿|禁止|无需|别).{0,5}(?:上传|外发|联网|视觉模型|视觉验收)', text))
 
 
 def instructions(text: str) -> str:
@@ -37,6 +42,8 @@ class Goal:
 
     def label(self) -> str:
         ref = f'#{self.target}' if isinstance(self.target, int) else f'「{self.target}」'
+        if self.tool == 'semantic_matte':
+            return '独立可编辑主体蒙版通过' + ('视觉验收' if self.expected else '结构检查')
         if self.tool == 'resize_canvas':
             return f'画布 {self.expected[0]}×{self.expected[1]}'
         if self.tool == 'set_layer_props':
@@ -85,7 +92,12 @@ class TaskPlan:
                     ref = int(ref[1:])
                 else:
                     ref = values.get(ref, ref)
-                if match['w']:
+                if match['matte']:
+                    if any(g.tool == 'semantic_matte' for g in plan.goals):
+                        continue
+                    visual = bool(re.search(r'视觉(?:模型)?(?:验收|复查|检查|审核)', request))
+                    goal = Goal('semantic_matte', visual and not local_matte_only(request))
+                elif match['w']:
                     goal = Goal('resize_canvas', [int(match['w']), int(match['h'])])
                 elif match['visibility']:
                     goal = Goal('set_layer_props', match['visibility'] == '显示', ref)
@@ -124,7 +136,7 @@ class TaskPlan:
             if tool == 'set_layer_props':
                 if args.get('visible') is not goal.expected:
                     continue
-            elif tool != 'resize_canvas' and goal.expected and args.get('text') != goal.expected:
+            elif tool not in ('resize_canvas', 'semantic_matte') and goal.expected and args.get('text') != goal.expected:
                 continue
             if type(goal.target) is int and type(args.get('layer')) is int and goal.target != args['layer']:
                 continue
@@ -133,6 +145,11 @@ class TaskPlan:
                 return '请先完成并核实：' + '、'.join(pending)
             break
         return None
+
+    def next_actions(self) -> list[dict[str, Any]]:
+        """依赖与实测状态变更后重新计算当前可执行项，不重放已通过的写入。"""
+        return [{'id': i, 'tool': goal.tool, 'acceptance': goal.label(), 'layer_id': goal.layer_id}
+                for i, goal in enumerate(self.goals, 1) if not goal.verified and not self.prerequisites(goal)]
 
     def progress(self, export: bool, count: int | None, files: int) -> list[dict[str, Any]]:
         if not self.goals:
@@ -189,6 +206,16 @@ class TaskPlan:
         name = result.get('layer_name')
         for goal in self.goals:
             if goal.tool == 'resize_canvas':
+                continue
+            if goal.tool == 'semantic_matte':
+                if tool == goal.tool and result.get('target') in ('subject', 'remove_background'):
+                    evidence = result.get('matte_review') or {}
+                    goal.layer_id = layer
+                    goal.verified = (result.get('editable_mask_preserved') is True and evidence.get('verified') is True
+                                     and (not goal.expected or evidence.get('semantic') is True)
+                                     and not self.prerequisites(goal))
+                elif tool == 'set_layer_props' and layer == goal.layer_id and result.get('layer_visible') is False:
+                    goal.verified = False
                 continue
             if goal.board and goal.layer_id is None and goal.board not in ((result.get('artboard') or {}).get('name') or ''):
                 continue

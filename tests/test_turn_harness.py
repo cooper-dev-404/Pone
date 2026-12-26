@@ -41,6 +41,69 @@ def check_history(test, messages):
     test.assertFalse(pending)
 
 
+class MatteQuality(unittest.TestCase):
+    def test_paired_holes_and_detached_tail_fail_closed(self):
+        from agent.matte_review import Candidate, choose, inspect_mask
+
+        pixels = bytearray(100 * 100 * 4)
+
+        def box(x, y, w, h, a):
+            for i in range(y, y+h):
+                pixels[4*(100*i+x)+3:4*(100*i+x+w):4] = bytes([a]) * w
+
+        def candidate():
+            return Candidate('subject', Path('trial'), b'', inspect_mask(100, 100, pixels))
+
+        box(10, 10, 60, 80, 255)
+        box(20, 20, 6, 5, 0)
+        box(50, 20, 6, 5, 0)
+        broken = candidate()
+        self.assertEqual(broken.metrics['holes'], 2)
+        with self.assertRaisesRegex(ValueError, '孔洞'):
+            choose([broken], None)
+        box(10, 10, 60, 80, 220)
+        box(20, 20, 6, 5, 80)
+        box(50, 20, 6, 5, 80)
+        intact = candidate()
+        self.assertFalse(intact.metrics['holes'])
+        box(80, 55, 10, 30, 255)
+        self.assertIs(choose([candidate(), intact], None), intact)
+        with self.assertRaisesRegex(ValueError, '分离'):
+            choose([candidate()], None)
+
+    def test_visual_votes_must_correspond_to_real_candidates(self):
+        from agent.matte_review import Candidate, choose, evaluate
+        from agent.milestone4_ops import build_rect_mask_png
+        from agent.model_client import UsageStats
+
+        preview = build_rect_mask_png(64, 64, (12, 12, 30, 30))
+        metrics = {'coverage': 0.5, 'holes': 0, 'detached': 0}
+        candidates = [Candidate(key, Path(key), preview, metrics) for key in ('isnet', 'subject')]
+        client, usage = Mock(), UsageStats()
+        bad = {'id': 'isnet', 'complete': False, 'clean': True, 'score': 98, 'reason': '尾部缺失'}
+        good = {**bad, 'id': 'subject', 'complete': True, 'score': 85, 'reason': '轮廓完整'}
+        for rows in [[bad, good], [good, good], [bad], [bad, {**good, 'score': True}],
+                     [bad, {**good, 'id': 'injected'}]]:
+            client.chat.return_value = ChatTurnResult(content=json.dumps(rows), model='vision')
+            if rows == [bad, good]:
+                votes = evaluate(client, None, usage, preview, candidates)
+                self.assertEqual(choose(candidates, votes).method, 'subject')
+            else:
+                with self.assertRaises(ValueError):
+                    evaluate(client, None, usage, preview, candidates)
+        self.assertEqual(usage.calls, 5)
+        with self.assertRaisesRegex(ValueError, '未通过'):
+            choose(candidates, {'subject': {**good, 'clean': False}, 'isnet': bad})
+
+    def test_retry_uses_original_below_prior_masks(self):
+        from agent.matte import NAME, original_layer
+        layer = {'id': 7, 'name': NAME, 'hasMask': True, 'visible': True, 'selected': True}
+        source = {'id': 2, 'kind': 'Pixel', 'name': 'Layer 0', 'visible': True, 'hasMask': True}
+        original, previous = original_layer([{**layer, 'id': 8, 'visible': False, 'selected': False}, layer, source], None)
+        self.assertIs(original, source)
+        self.assertEqual(previous, [7])
+
+
 class DeliveryRecovery(unittest.TestCase):
     """真实会话文件与受控工具。每次 run_turn 都重建编排器。"""
 
@@ -82,13 +145,71 @@ class DeliveryRecovery(unittest.TestCase):
         return self.turn(batch(*calls), ModelAPIError('模拟规划中断'), text=text,
                          context={'document_path': str(self.doc)})
 
+    def test_premature_completion_replans_only_remaining_goals_once(self):
+        self.registry.call.side_effect = [
+            {'layer_id': 5, 'text': '新款', 'verification_warnings': []},
+            {'layer_id': 6, 'text': '折扣', 'verification_warnings': []},
+            self.result,
+        ]
+        title = call('edit_text_layer', {'layer': 5, 'text': '新款'})
+        sub = call('create_text_layer', {'text': '折扣'})
+        out = self.turn(batch(title), ChatTurnResult(content='已完成'), batch(sub, self.export),
+                        text='把#5改为「新款」，新增副标题「折扣」，导出一个尺寸',
+                        context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+        update, = out['task_progress']['replans']
+        self.assertEqual([g['id'] for g in update['remaining']], [2])
+        self.assertEqual(self.registry.call.call_count, 3)
+        self.assertEqual(out['task_progress']['verified_files'], 1)
+
+    def test_partial_plan_does_not_replan_over_a_question(self):
+        self.registry.call.return_value = {'layer_id': 5, 'text': '新款', 'verification_warnings': []}
+        title = call('edit_text_layer', {'layer': 5, 'text': '新款'})
+        out = self.turn(batch(title), ChatTurnResult(content='标题已完成，副标题写什么？'),
+                        text='把#5改为「新款」，新增副标题', context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.assertFalse(out['task_progress']['replans'])
+
+    def test_matte_requires_verified_result_and_blocks_repeat(self):
+        matte = call('semantic_matte', {'target': 'subject'})
+        self.registry.call.return_value = {'layer_id': 7, 'target': 'subject', 'editable_mask_preserved': True}
+        failed = self.turn(batch(matte, self.export), text='把猫抠出来并导出一个尺寸',
+                           context={'document_path': str(self.doc)})
+        self.assertEqual(failed['stop_reason'], 'needs_review')
+        self.assertTrue(failed['tool_trace'][1]['deferred'])
+        self.registry.call.side_effect = [
+            {'layer_id': 8, 'target': 'subject', 'editable_mask_preserved': True, 'matte_review': {'verified': True}},
+            self.result,
+        ]
+        ok = self.turn(batch(matte, call('semantic_matte', {'target': 'remove_background'}), self.export),
+                       text='重新抠图并导出一个尺寸', context={'document_path': str(self.doc)}, sid='retry')
+        self.assertTrue(ok['tool_trace'][1]['blocked'])
+        self.assertEqual(ok['stop_reason'], 'completed', ok['reply'])
+
+    def test_local_matte_does_not_send_a_preview_even_if_planner_requests_it(self):
+        self.registry.call.return_value = {'target': 'subject', 'layer_id': 9, 'editable_mask_preserved': True,
+                                           'matte_review': {'verified': True, 'semantic': False}}
+        request = call('semantic_matte', {'target': 'subject', 'visual_review': True})
+        out = self.turn(batch(request), text='抠图，不要上传原图，不用视觉验收',
+                        context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+        self.assertFalse(self.registry.call.call_args.args[1]['visual_review'])
+
+    def test_visual_review_requires_permission_and_proof(self):
+        matte = call('semantic_matte', {'target': 'subject'})
+        out = self.turn(batch(matte), text='抠图并做视觉验收', context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.assertTrue(out['tool_trace'][0]['args']['visual_review'])
+        self.registry.call.assert_not_called()
+
     def test_plan_restores_missing_subtitle_without_repeating_title(self):
         self.registry.call.return_value = {
             'layer_id': 5, 'layer_name': '海报标题', 'text': '新款', 'verification_warnings': [],
         }
         title = call('edit_text_layer', {'layer': 5, 'text': '新款'})
         sub = call('create_text_layer', {'text': '限时优惠'})
-        first = self.turn(batch(title, self.export), text='把#5改成「新款」，新增副标题「限时优惠」，自动排版，导出一个尺寸',
+        first = self.turn(batch(title, self.export), ChatTurnResult(content='已完成'),
+                          text='把#5改成「新款」，新增副标题「限时优惠」，自动排版，导出一个尺寸',
                           context={'document_path': str(self.doc)})
         self.assertEqual(first['stop_reason'], 'needs_review')
         self.assertEqual(first['task_progress']['goals'][1]['depends_on'], [1])

@@ -27,7 +27,7 @@ from .delivery_task import DeliveryTask, action_key, revision, wants_resume
 from .engine_backend import CanvasChanged, WriteScope, canvas_identity, write_scope
 from .model_client import ModelAPIError, OpenAICompatClient, UsageStats
 from .tools_registry import DesignToolRegistry
-from .task_plan import TaskPlan, instructions
+from .task_plan import TaskPlan, instructions, local_matte_only
 from .turn_harness import (
     InvalidToolArguments, TurnGuard, TurnReview, normalize_calls, parse_call, review_message,
     _document_key, action_signature, export_count, requests_export, validate_arguments,
@@ -44,6 +44,7 @@ STATIC_SYSTEM_PROMPT_HEADER = """你是「P一下 AI 设计助手」，内置在
    - 若画布已有选区，调 `retouch_region` 或 `generative_fill` 可省略 `rect` 直接复用选区。
    - 常见排版直接用常驻高阶工具一步完成：画布加高/改尺寸用 `resize_canvas`（自动无缝延展底层背景），改标题/加粗/居中用 `edit_text_layer(size_px, bold, align="center")`，新增副标题/祝福语用 `create_text_layer(text, position="bottom", size_px=26)`，**严禁绕路多次调 `command_search` 和 `command_batch` 猜底层命令**。
    - 磁盘稿另存成功后，后续编辑、读稿、撤销及导出默认使用新稿，省略 document_path 和 sources 即可。只有明确要操作其他文件时才传路径。
+   - 抠图或重新抠图只调用一次 semantic_matte，目标 subject 或 remove_background。工具从原图层比较候选，失败不要在旧蒙版上叠加。用户要求视觉验收或希望重抠缺损的主体时，如已配置视觉模型可申请 visual_review=true。只有 matte_review.semantic 为真才能声称经过视觉验收。未安装本地分割模型且结果不佳时，可提示运行 app/安装本地抠图.command。
    - 互不依赖的操作可合并到同一步。依赖前一步成功的操作应先检查结果，失败时不要继续改原稿。
    - 写入失败或 verification_warnings 非空时先查明原因。按 layer_id 修正原文字层并核对回读，不能重复创建。若因找不到图层而更换引用重试，edit_text_layer 的 retry_of 填原失败调用的 ID。因未通过校验而暂停的 batch_export 需在修正后重新调用。未收到交付目录时不能声称已导出。
 3. **分层换主体与生图防循环**：
@@ -538,6 +539,7 @@ class AgentOrchestrator:
         cancelled = False
         stop_reason = 'completed'
         stalled_batches = 0
+        replans = []
         failed_output = task.failed_output if task and resumed else None
         replay_keys = set(task.actions) if task and resumed else set()
         guard = TurnGuard(generated=bool(resumed and task and task.generated))
@@ -570,7 +572,8 @@ class AgentOrchestrator:
             if cancel_ev.is_set():
                 raise InterruptedError('已停止，取消后续写入。')
 
-        scope = WriteScope(session.session_id, check_target, generated_assets, protect_text, review.plan.auto_layout)
+        scope = WriteScope(session.session_id, check_target, generated_assets, protect_text,
+                           review.plan.auto_layout, cost_limit_reached)
         for step in range(1, max_steps + 1):
             if conflict:
                 stop_reason = 'resume_conflict'
@@ -636,6 +639,24 @@ class AgentOrchestrator:
             if not calls:
                 if task and task.delivery_dir:
                     task.refresh_receipt(review)
+                # 首次过早收尾时给规划器一次补做机会。拒绝、取消、错误及预算上限不触发追问。
+                remaining = review.plan.next_actions()
+                if (review.plan.goals and not remaining and review.export_requested
+                        and not review.delivered and not review.exports):
+                    remaining = [review.progress()[-1]]
+                if (remaining and not replans and step + 1 < max_steps and not review.failures and not cost_limit_reached()
+                        and not review.warnings and not review.observation_error and not guard.declined
+                        and dispatched < self.config.max_tool_calls_per_turn and writes < self.config.max_writes_per_turn
+                        and any(g.verified for g in review.plan.goals)
+                        and re.search(r'已(?:经)?(?:完成|处理|修改|导出|做好)|全部完成', turn.content)
+                        and not re.search(r'[?？]|请确认|需要你|无法', turn.content)):
+                    update = {'remaining': remaining, 'export_afterwards': review.export_requested}
+                    replans.append(update)
+                    _emit('replan', update)
+                    session.messages.append({'role': 'user', 'content': '[系统验收反馈] 尚有未完成目标。'
+                                             '仅补齐以下项目，按需重新导出。不得重复已通过的修改。'
+                                             + compact_json(update)})
+                    continue
                 review.finalize(None if live else session.active_document, turn.content)
                 if review.has_issues():
                     stop_reason = 'needs_review'
@@ -698,7 +719,8 @@ class AgentOrchestrator:
                         task.save_review(review, failed_output)
                     feedback = payload if model_result is None else model_result
                     if review.plan.goals and (doc_write or tool_name == 'batch_export') and isinstance(feedback, dict):
-                        feedback = {**feedback, '_goals': review.progress(for_planner=True)}
+                        feedback = {**feedback, '_goals': review.progress(for_planner=True),
+                                    '_ready': review.plan.next_actions()}
                     if budget_notice and isinstance(feedback, dict):
                         feedback = {**feedback, '_budget_notice': budget_notice}
                     content = compact_json(feedback)
@@ -762,6 +784,14 @@ class AgentOrchestrator:
                         if blocker:
                             record({'blocked': True, 'deferred': True, 'error': blocker})
                             continue
+                    if tool_name == 'semantic_matte' and parsed_args.get('target') != 'sky':
+                        if any(g.tool == tool_name and g.verified for g in review.plan.goals):
+                            record({'blocked': True, 'error': '原图已完成候选择优，请勿在结果上重复叠加蒙版。'})
+                            continue
+                        if local_matte_only(intent) or (resumed and task and local_matte_only(instructions(task.goal))):
+                            parsed_args['visual_review'] = False
+                        elif any(g.tool == tool_name and g.expected for g in review.plan.goals):
+                            parsed_args['visual_review'] = True
                     if task and is_write and task.matches(tool_name, parsed_args):
                         key = action_key(tool_name, parsed_args)
                         if key in replay_keys:
@@ -991,6 +1021,7 @@ class AgentOrchestrator:
                 'reused_calls': sum(bool(t.get('reused')) for t in tool_trace),
                 'successful_actions': sorted(review.performed),
                 'goals': review.progress(),
+                'replans': replans,
                 'export_requested': review.export_requested,
                 'verified_files': review.output_count,
                 'delivery_dir': task.delivery_dir if task and review.output_count else None,

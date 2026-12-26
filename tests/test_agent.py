@@ -615,6 +615,92 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         reverted_info = self.backend.inspect(str(exp_doc))
         self.assertEqual((reverted_info['width'], reverted_info['height']), (960, 720))
 
+    def test_matte_bridge_rechecks_version_and_recovers_pixels_under_old_masks(self):
+        from unittest.mock import Mock, patch
+        from agent import matte
+        from agent.engine_backend import CanvasChanged
+
+        doc = self.tmp / '旧蒙版.pcraft'
+        self.backend.editor.edit(PRACTICE / '半透明边缘练习.pcraft', [
+            ('layer.layerMask.hideAll', {}),
+            ('layer.duplicate', {'name': matte.NAME}),
+            ('layer.duplicate', {'name': matte.NAME}),
+            ('layer.setProps', {'visible': False}),
+        ], doc)
+        original = doc.read_bytes()
+        bridge = Mock(wraps=self.backend)
+        bridge._should_use_bridge.return_value = True
+        bridge.export_live_canvas_copy.side_effect = lambda: shutil.copy2(doc, self.tmp / 'live-copy.pcraft')
+        info = self.backend.inspect(str(doc))
+        bridge.inspect.side_effect = [{**info, 'revision': 4}, {**info, 'revision': 5}]
+        args = {'target': 'remove_background'}
+        with patch('agent.matte.agent_home', return_value=self.tmp):
+            with self.assertRaises(CanvasChanged):
+                matte.run(bridge, args, None, None, None)
+            bridge.execute_commands.assert_not_called()
+            self.assertFalse((self.tmp / 'live-copy.pcraft').exists())
+            bridge.inspect.side_effect = lambda _: self.backend.inspect(str(doc))
+            bridge.execute_commands.side_effect = lambda steps, **kw: self.backend.execute_commands(
+                steps, document_path=str(doc), **kw)
+            bridge.render_preview_png.side_effect = lambda path, **kw: self.backend.render_preview_png(
+                path or str(doc), **kw)
+            result = matte.run(bridge, args, None, None, None)
+        self.assertEqual(result['source_layer_id'], 7)
+        self.assertGreater(result['matte_review']['render_iou'], 0.96)
+        visible = [l for l in self.backend.inspect(str(doc))['layers'] if l['visible']]
+        self.assertEqual([l['id'] for l in visible], [result['layer_id']])
+        self.backend.undo_snapshot(result['snapshot_id'])
+        self.assertEqual(doc.read_bytes(), original)
+
+    def test_matte_retries_from_original_and_checks_render_before_commit(self):
+        from unittest.mock import patch
+        from agent.matte import NAME
+
+        doc = self.tmp / '重复抠图.pcraft'
+        shutil.copy2(PRACTICE / '半透明边缘练习.pcraft', doc)
+        registry = self.runtime.registry
+        original = doc.read_bytes()
+        a = registry.call('semantic_matte', {'document_path': str(doc), 'target': 'subject'})
+        self.assertTrue(a['editable_mask_preserved'])
+        self.assertGreater(a['matte_review']['render_iou'], 0.96)
+        self.assertGreaterEqual(len(a['matte_review']['candidates']), 2)
+        first = doc.read_bytes()
+        b = registry.call('semantic_matte', {'document_path': str(doc), 'target': 'remove_background'})
+        self.assertEqual(b['source_layer_id'], a['source_layer_id'])
+        layers = self.backend.inspect(str(doc))['layers']
+        self.assertEqual([l['id'] for l in layers if l['name'] == NAME and l['visible']], [b['layer_id']])
+        self.backend.undo_snapshot(b['snapshot_id'])
+        self.assertEqual(doc.read_bytes(), first)
+        self.backend.undo_snapshot(a['snapshot_id'])
+        self.assertEqual(doc.read_bytes(), original)
+        with patch('agent.matte.verify_render', side_effect=ValueError('透明度错位')):
+            with self.assertRaisesRegex(ValueError, '错位'):
+                registry.call('semantic_matte', {'document_path': str(doc), 'target': 'subject'})
+        self.assertEqual(doc.read_bytes(), original)
+        self.assertFalse(self.backend.list_snapshots(str(doc)))
+
+    def test_matte_semantic_rejection_never_commits(self):
+        from unittest.mock import Mock, patch
+        from agent.model_client import ChatTurnResult, UsageStats
+
+        doc = self.tmp / '待验收.pcraft'
+        shutil.copy2(PRACTICE / '半透明边缘练习.pcraft', doc)
+        original = doc.read_bytes()
+        registry = self.runtime.registry
+        registry.config.vision.api_key = 'mock'
+        answers = [{'id': key, 'complete': False, 'clean': True, 'reason': '主体有缺损', 'score': 15}
+                   for key in ['subject', 'background']]
+        usage = UsageStats()
+        client = Mock()
+        client.chat.return_value = ChatTurnResult(content=json.dumps(answers), model='vision')
+        with patch.object(registry, 'model_client', client), patch('agent.matte.agent_home', return_value=self.tmp):
+            with self.assertRaisesRegex(ValueError, '主体有缺损'):
+                registry.call('semantic_matte', {'document_path': str(doc), 'target': 'subject',
+                                                  'visual_review': True}, usage_sink=usage)
+        self.assertEqual(usage.calls, 1)
+        self.assertEqual(doc.read_bytes(), original)
+        self.assertFalse(self.backend.list_snapshots(str(doc)))
+
     def test_milestone4_matte_upscale_grade_and_brand_kit(self) -> None:
         # 1. 语义抠图输出带可编辑蒙版的独立层
         matte_doc = self.tmp / 'matte.pcraft'
@@ -626,6 +712,7 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
             'decontaminate': True,
         })
         self.assertTrue(res_matte['editable_mask_preserved'])
+        self.assertTrue(res_matte['decontaminate_applied'])
         matte_layers = {l['name']: l for l in self.backend.inspect(str(matte_doc))['layers']}
         self.assertIn('语义主体 · 可编辑蒙版', matte_layers)
         self.assertTrue(matte_layers['语义主体 · 可编辑蒙版']['hasMask'])
@@ -2121,6 +2208,7 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertTrue(visual['moved'])
         self.assertIn('与已有文字重叠', visual['initial']['problems'])
         self.assertGreater(visual['final']['changed_pixels'], 0)
+        self.assertEqual(len(visual['trials']), 2)
         self.assertFalse(visual['final']['problems'])
         layers = {l['id']: l for l in self.backend.inspect(str(doc))['layers']}
         subtitle = layers[created['layer_id']]
@@ -2155,7 +2243,7 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         with patch.object(self.backend, 'render_preview_png', return_value=blank) as render:
             with self.assertRaisesRegex(ValueError, '渲染后文字对比不足'):
                 self.runtime.registry.call('create_text_layer', args)
-            self.assertEqual(render.call_count, 3)
+            self.assertEqual(render.call_count, 4)
         self.assertEqual(doc.read_bytes(), original)
         self.assertFalse(self.backend.list_snapshots(str(doc)))
 
