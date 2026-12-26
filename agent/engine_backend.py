@@ -285,14 +285,27 @@ class EngineBackend:
     # ------------------------------------------------------------------
     def inspect(self, document_path: str | None = None) -> dict[str, Any]:
         if self._should_use_bridge(document_path) and self._bridge is not None:
+            index = None
             if self._bridge.kind == 'desktop':
                 ui_state = self._bridge.call('ui.inspect', {})
                 raw = ui_state.get('document') if isinstance(ui_state, dict) else None
                 if not isinstance(raw, dict):
                     raise ValueError('当前 P一下 窗口尚未打开任何设计稿，请先打开一份 .psd / .pcraft 或图片。')
+                active = ui_state.get('session') or {}
+                index = active.get('active')
+                documents = active.get('documents') or []
+                tab = next((d for d in documents if index is not None and d.get('index') == index), {})
+                raw = {**tab, **raw}
+                if 'layers' not in raw and isinstance(ui_state.get('layers'), list):
+                    raw['layers'] = ui_state['layers']
             else:
                 raw = self._bridge.call('doc.inspect', {})
-            return summarize_document_info(raw, raw.get('path') or document_path)
+            summary = summarize_document_info(raw, raw.get('path') or raw.get('name') or document_path)
+            if raw.get('revision') is not None:
+                summary['revision'] = raw['revision']
+            if index is not None:
+                summary['tab_index'] = index
+            return summary
         if not document_path:
             raise ValueError('当前未连接到运行中的 P一下 桌面画布，请提供 document_path（.pcraft / .psd / 图片路径）。')
         path = resolve_user_path(document_path, must_exist=True)

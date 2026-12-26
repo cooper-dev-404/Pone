@@ -79,6 +79,115 @@ class TurnReplay(unittest.TestCase):
         self.assertEqual(len(out['tool_trace']), sum(e == 'tool_result' for e, _ in self.events))
         return out
 
+    def test_document_index_pages_and_nested_search(self):
+        from agent.context_opt import compact_json, layer_page, offload_large_tool_result
+        from agent.layer_context import find_layer
+
+        children = [{'id': i, 'name': f'题注 {i}', 'kind': 'Type'} for i in range(1, 106)]
+        children[-1]['text'] = {'content': '春日新品'}
+        children[0]['name'] = '105'
+        doc = {'layers': [{'id': 0, 'name': '商品组', 'kind': 'Group', 'children': children}]}
+        self.assertEqual(find_layer(doc['layers'], 105)[0]['id'], 105)
+        self.assertEqual(find_layer(doc['layers'], '105')[0]['id'], 1)
+        self.assertIsNone(find_layer(doc['layers'], 106)[0])
+        page = offload_large_tool_result('doc_summary', doc)
+        seen = []
+        while True:
+            self.assertEqual(page['offset'], len(seen))
+            self.assertEqual(page['match_count'], 106)
+            self.assertLessEqual(len(compact_json(page)), 1400)
+            seen.extend(int(line.split('#')[1].split()[0]) for line in page['layers_dsl'].splitlines())
+            if 'next_offset' not in page:
+                break
+            self.assertGreater(page['next_offset'], page['offset'])
+            page = layer_page(doc, offset=page['next_offset'])
+        self.assertEqual(seen, list(range(106)))
+        self.assertEqual(layer_page(doc, '商品组')['match_count'], 106)
+        for query in ['#105', '春日']:
+            data = layer_page(doc, query)
+            self.assertEqual(data['match_count'], 1)
+            self.assertIn('商品组 / #105 Type', data['layers_dsl'])
+            self.assertIn('春日新品', data['layers_dsl'])
+        with self.assertRaises(ValueError):
+            layer_page(doc, offset=-1)
+
+    def test_live_canvas_refresh_after_edits_compaction_and_restart(self):
+        from agent.engine_backend import EngineBackend
+
+        bridge = Mock(kind='desktop')
+        state = {
+            'session': {'active': 0, 'documents': [{'index': i, 'revision': 3} for i in range(2)]},
+            'document': {'name': '未命名', 'width': 800, 'height': 600, 'selectedLayers': [1]},
+            'layers': [{'id': 1, 'name': '标题', 'kind': 'Type', 'text': {'text': '春日新品'}}],
+        }
+        bridge.call.return_value = state
+        self.registry.backend = EngineBackend(bridge=bridge, snapshot_dir=self.root / 'snapshots')
+        self.planner.chat.return_value = ChatTurnResult(content='收到')
+
+        def turn():
+            self.orch.run_turn('继续改稿', session_id='live')
+            messages = self.orch.get_or_create_session('live').messages
+            check_history(self, messages)
+            self.assertEqual(messages[-2]['role'], 'user')
+            return messages[-2]['content']
+
+        first = turn()
+        self.assertIn('rev=3', first)
+        self.assertIn('春日新品', first)
+        self.assertNotIn('春日新品', turn())
+        state['layers'][0]['text']['text'] = '夏日新品'
+        self.assertIn('夏日新品', turn())
+        state['document']['selectionBounds'] = [20, 10, 80, 40]
+        self.assertIn('选区=[20, 10, 80, 40]', turn())
+        del state['document']['selectionBounds']
+        self.assertIn('无选区', turn())
+        state['document']['selectedLayers'] = [2]
+        self.assertIn('选中图层=[2]', turn())
+        state['session']['active'] = 1
+        self.assertIn('夏日新品', turn())
+        self.assertNotIn('夏日新品', turn())
+        session = self.orch.get_or_create_session('live')
+        self.assertEqual(session.epoch_compactions, 0)
+        session.messages[2]['content'] = 'A' * 30000
+        self.assertIn('夏日新品', turn())
+        self.assertEqual(session.epoch_compactions, 1)
+        self.assertIn('继续改稿', session.messages[1]['content'])
+        self.assertNotIn('春日新品', session.messages[1]['content'])
+        self.orch = AgentOrchestrator(self.cfg, self.registry, self.planner, self.root)
+        self.assertIn('夏日新品', turn())
+        bridge.call.side_effect = RuntimeError('断开')
+        self.assertIn('勿沿用旧图层 ID', turn())
+        bridge.call.side_effect = None
+        self.assertIn('夏日新品', turn())
+
+    def test_switch_during_approval_stops_remaining_writes(self):
+        state = {'document': '未命名', 'tab_index': 0, 'layers': [{'name': '标题', 'id': 1}]}
+        self.registry.backend = SimpleNamespace(is_bridge=True, inspect=Mock(return_value=state))
+
+        def approve(event, data):
+            if event == 'approval_required':
+                state['tab_index'] = 1
+                self.orch.resolve_approval(data['approval_id'], True)
+
+        out = self.replay(batch(call('place_generated_layer', {'prompt': '树'}),
+                                call('edit_text_layer', {'layer': 1, 'text': '新款'})), emit=approve)
+        self.registry.call.assert_not_called()
+        self.assertEqual(out['stop_reason'], 'canvas_changed')
+        self.assertEqual(len(out['tool_trace']), 2)
+        self.assertTrue(all(item['blocked'] for item in out['tool_trace']))
+
+    def test_disconnect_during_planning_does_not_fall_back_to_disk(self):
+        state = {'document': '测试稿.psd', 'layers': [{'name': '标题', 'id': 1}]}
+        self.registry.backend = SimpleNamespace(is_bridge=True, inspect=Mock(return_value=state))
+
+        def disconnect(event, data):
+            if event == 'step_start':
+                self.registry.backend.is_bridge = False
+
+        out = self.replay(batch(call('edit_text_layer', {'layer': 1, 'text': '新款'})), emit=disconnect)
+        self.registry.call.assert_not_called()
+        self.assertEqual(out['stop_reason'], 'canvas_changed')
+
     def test_repair_ids_and_recover_args(self):
         out = self.replay(batch(
             call('doc_summary', 'null'), call('run_tool', '[]', 'same'),

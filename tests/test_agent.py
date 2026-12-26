@@ -1985,6 +1985,87 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertNotIn('圣诞树', u2_by_name)
         self.assertTrue(u2_by_name['商品原图']['visible'])
 
+    def test_artboard_edit_from_planner_visible_index(self):
+        import re
+        from unittest.mock import Mock
+        from agent.layer_context import find_layer
+        from agent.model_client import ChatTurnResult
+        from agent.orchestrator import AgentOrchestrator
+
+        doc = self.tmp / '商品上新.pcraft'
+        shutil.copy2(TEMPLATES / '商品上新模板.pcraft', doc)
+        original = doc.read_bytes()
+        registry = self.runtime.registry
+        for tool, params in [('edit_text_layer', {'text': '春日新品'}), ('set_layer_props', {'visible': False})]:
+            with self.assertRaisesRegex(ValueError, '社媒方图.*#37.*竖版海报.*#24.*横版横幅.*#12'):
+                registry.call(tool, dict(params, document_path=str(doc), layer='{{title}}'))
+        with self.assertRaisesRegex(ValueError, '同名项'):
+            registry.call('replace_smart_object', {
+                'document_path': str(doc), 'layer': '{{product}}', 'replacement_path': str(doc),
+            })
+        self.assertEqual(doc.read_bytes(), original)
+
+        def request(name, **args):
+            return ChatTurnResult(tool_calls=[{'function': {'name': name, 'arguments': json.dumps(args)}}])
+
+        def chat(messages, **kwargs):
+            results = [json.loads(m['content']) for m in messages if m['role'] == 'tool']
+            if not results:
+                return request('doc_summary')
+            if len(results) == 1:
+                index = results[0]['layers_dsl']
+                self.assertEqual(len(index.splitlines()), 31)
+                self.assertEqual(index.count('{{title}}'), 3)
+                return request('doc_summary', query='{{title}}')
+            if len(results) == 2:
+                self.assertEqual(results[-1]['match_count'], 3)
+                target = re.search(r'社媒方图 / #(\d+) Type', results[-1]['layers_dsl'])
+                self.assertIsNotNone(target)
+                return request('edit_text_layer', layer=int(target[1]), text='春日新品', align='center')
+            return ChatTurnResult(content='完成')
+
+        planner = Mock()
+        planner.chat.side_effect = chat
+        orch = AgentOrchestrator(self.cfg, registry, planner, self.tmp / 'sessions')
+        out = orch.run_turn('只把方图标题改成春日新品并居中', context={'document_path': str(doc)})
+        self.assertEqual(len(out['tool_trace']), 3, out['reply'])
+        for event in out['tool_trace']:
+            self.assertTrue(event['ok'], event)
+        result = out['tool_trace'][-1]['result']
+        self.assertEqual(result['layer_id'], 37)
+        self.assertEqual(result['artboard']['name'], '社媒方图')
+        self.assertFalse(result['verification_warnings'])
+        layers = self.backend.inspect(str(doc))['layers']
+        title = find_layer(layers, 37)[0]
+        self.assertEqual(title['text']['content'], '春日新品')
+        x, _, w, _ = title['bounds']
+        self.assertAlmostEqual(x + w / 2, 1840, delta=1)
+        for layer in (24, 12):
+            self.assertEqual(find_layer(layers, layer)[0]['text']['content'], '把日常拍成故事')
+        registry.call('snapshot_undo', {'action': 'undo', 'snapshot_id': result['snapshot_id']})
+        self.assertEqual(doc.read_bytes(), original)
+
+    def test_artboard_box_fit_and_opt_out(self):
+        doc = self.tmp / '竖版.pcraft'
+        shutil.copy2(TEMPLATES / '商品上新模板.pcraft', doc)
+        args = dict(document_path=str(doc), layer=24, text='把日常拍成故事，让春日如约而至',
+                    align='center', dx=6)
+        clipped = self.runtime.registry.call('edit_text_layer', dict(args, auto_fit=False))
+        self.assertFalse(clipped['auto_fitted'])
+        self.assertIn('部分内容未显示', str(clipped['verification_warnings']))
+        before_fit = doc.read_bytes()
+        fitted = self.runtime.registry.call('edit_text_layer', args)
+        self.assertTrue(fitted['auto_fitted'])
+        self.assertFalse(fitted['verification_warnings'])
+        self.assertEqual(fitted['text'], args['text'])
+        left, _, right, _ = fitted['bounds']
+        self.assertAlmostEqual((left + right) / 2, 1246, delta=1)
+        self.assertLessEqual(right - left, 480 * 0.90)
+        self.runtime.registry.call('snapshot_undo', {'action': 'undo'})
+        self.assertEqual(doc.read_bytes(), before_fit)
+        self.runtime.registry.call('snapshot_undo', {'action': 'undo'})
+        self.assertEqual(doc.read_bytes(), (TEMPLATES / '商品上新模板.pcraft').read_bytes())
+
     def test_save_as_then_edit_and_export_uses_copy(self):
         from unittest.mock import Mock
         from agent.model_client import ChatTurnResult

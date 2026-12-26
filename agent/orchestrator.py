@@ -32,7 +32,7 @@ STATIC_SYSTEM_PROMPT_HEADER = """你是「P一下 AI 设计助手」，内置在
 核心准则：
 1. **非破坏性优先**：保留可编辑文字/调整/蒙版/智能对象层；修复与生成一律输出到独立新图层。
 2. **减少无效往返**：
-   - 若画布上下文已内联图层微摘要，直接按图层 ID 或名称执行修改，**无需再调 `doc_summary`**。
+   - 若画布上下文已提供目标图层，直接按整数 ID 修改。多画板同名图层须核对所属画板，不确定时用 `doc_summary(query="名称或文案")`，必要时问用户要改哪一版。
    - 若画布已有选区，调 `retouch_region` 或 `generative_fill` 可省略 `rect` 直接复用选区。
    - 常见排版直接用常驻高阶工具一步完成：画布加高/改尺寸用 `resize_canvas`（自动无缝延展底层背景），改标题/加粗/居中用 `edit_text_layer(size_px, bold, align="center")`，新增副标题/祝福语用 `create_text_layer(text, position="bottom", size_px=26)`，**严禁绕路多次调 `command_search` 和 `command_batch` 猜底层命令**。
    - 磁盘稿另存成功后，后续编辑、读稿、撤销及导出默认使用新稿，省略 document_path 和 sources 即可。只有明确要操作其他文件时才传路径。
@@ -58,6 +58,11 @@ DOC_PATH_AUTO_FILL_TOOLS = frozenset({
     'generative_fill', 'generative_expand', 'semantic_matte',
     'upscale_document', 'smart_relight_and_grade',
 })
+
+
+def _canvas_identity(summary: dict[str, Any]) -> tuple[str, int | None]:
+    # revision 会被本轮成功写入更新，不能用作跨步骤的文档标识。
+    return str(summary.get('document') or ''), summary.get('tab_index')
 
 
 def build_static_system_prompt(specialist_catalog: str) -> str:
@@ -200,7 +205,8 @@ class AgentOrchestrator:
                 ui_items=list(raw.get('ui_items') or [])[-MAX_PERSISTED_UI_ITEMS:],
                 usage=usage,
                 active_document=raw.get('active_document'),
-                last_doc_fingerprint=str(raw.get('last_doc_fingerprint') or ''),
+                # 持久化只保留部分消息，重启后下一次读取必须重新提供最新画布。
+                last_doc_fingerprint='',
                 prefix_hash=str(raw.get('prefix_hash') or ''),
                 epoch_compactions=int(raw.get('epoch_compactions') or 0),
                 offloaded_count=int(raw.get('offloaded_count') or 0),
@@ -359,34 +365,24 @@ class AgentOrchestrator:
                 with self._lock:
                     self._cancel_events.pop(session.session_id, None)
 
-    def _collect_live_canvas_outline(self, session: AgentSession, ctx: dict[str, Any]) -> str | None:
+    def _collect_live_canvas_outline(
+        self, session: AgentSession,
+    ) -> tuple[str | None, tuple[str, int | None] | None]:
         """在实时 Bridge 模式下自动内联 ≤30 层画布微摘要，并用 doc_revision 防切页/手动修改后的脏上下文。"""
-        backend = self.registry.backend
-        if not backend.is_bridge:
-            return None
         try:
-            revision: Any = None
-            raw_doc: dict[str, Any] | None = None
-            if backend._bridge is not None and backend._bridge.kind == 'desktop':
-                ui_state = backend._bridge.call('ui.inspect', {})
-                if isinstance(ui_state, dict):
-                    raw_doc = ui_state.get('document') if isinstance(ui_state.get('document'), dict) else None
-                    if raw_doc:
-                        revision = raw_doc.get('revision')
-            if raw_doc is not None:
-                from .engine_backend import summarize_document_info
-                doc_sum = summarize_document_info(raw_doc, raw_doc.get('path') or ctx.get('document_path'))
-            else:
-                doc_sum = backend.inspect(None)
-            outline, fp = build_inline_canvas_outline(doc_sum, revision=revision, max_layers=30)
+            doc_sum = self.registry.backend.inspect(None)
+            outline, fp = build_inline_canvas_outline(doc_sum, revision=doc_sum.get('revision'), max_layers=30)
             session.last_layer_names = _collect_layer_names(doc_sum.get('layers') or [])
+            identity = _canvas_identity(doc_sum)
             if fp == session.last_doc_fingerprint:
-                return None  # 画布未变动，不重复灌入相同图层骨架，进一步省 Token
-            changed_tag = '（画布/标签页已更新，请以以下最新图层为准）' if session.last_doc_fingerprint else ''
+                return None, identity  # 画布未变动，不重复灌入相同图层骨架，进一步省 Token
+            changed_tag = '（画布已更新，以当前图层及选区为准）' if session.last_doc_fingerprint else ''
             session.last_doc_fingerprint = fp
-            return f'{changed_tag}{outline}'
+            return f'{changed_tag}{outline}', identity
         except Exception:
-            return None
+            session.last_doc_fingerprint = ''
+            session.last_layer_names = []
+            return '暂时无法获取画布，请先用 doc_summary 重新确认，勿沿用旧图层 ID。', None
 
     def _run_turn_inner(
         self,
@@ -403,6 +399,7 @@ class AgentOrchestrator:
         if ctx.get('document_path') and str(ctx['document_path']) != session.active_document:
             session.active_document = str(ctx['document_path'])
             session.last_layer_names = []
+            session.last_doc_fingerprint = ''
 
         # 冻结本会话的工具前缀，严格遵守 Manus KV-Cache 静态前缀铁律（会话中途绝不动态增删 tools）
         if session.frozen_tools_schema is None:
@@ -413,11 +410,15 @@ class AgentOrchestrator:
         # 严格 Append-Only：仅在触达高水位阈值时触发一次纪元压缩（绝不每轮原地改写旧消息！）
         if maybe_compact_epoch(session.messages):
             session.epoch_compactions += 1
+            session.last_doc_fingerprint = ''
 
         raw_user_text = user_message.strip()
         user_content = raw_user_text
         ctx_lines: list[str] = []
         live = self.registry.backend.is_bridge
+        canvas_id = None
+        if not live:
+            session.last_doc_fingerprint = ''
         if session.active_document and not live:
             ctx_lines.append(f'当前文档：{session.active_document}')
         if ctx:
@@ -440,7 +441,7 @@ class AgentOrchestrator:
             ctx_lines.append(f'品牌规范：{brand_summary}')
         if live:
             ctx_lines.append('实时画布已直连（编辑当前画布省略 document_path）')
-            live_outline = self._collect_live_canvas_outline(session, ctx)
+            live_outline, canvas_id = self._collect_live_canvas_outline(session)
             if live_outline:
                 ctx_lines.append(live_outline)
         if not self.config.vision.is_configured():
@@ -560,6 +561,9 @@ class AgentOrchestrator:
                     record({'blocked': True, 'error': '本轮估算费用已达到上限，未执行此工具。'})
                     continue
 
+                if stop_reason == 'canvas_changed':
+                    record({'blocked': True, 'error': '画布已切换或断开，跳过本批剩余请求。'})
+                    continue
                 try:
                     tool_name, parsed_args = parse_call(tc['function'])
                     if save_failed and not parsed_args.get('output_path') and (
@@ -568,7 +572,7 @@ class AgentOrchestrator:
                     ):
                         record({'blocked': True, 'error': '先前另存未成功，未自动使用原稿。请修正另存请求后再继续。'})
                         continue
-                    if session.active_document and not self.registry.backend.is_bridge:
+                    if session.active_document and not live:
                         if tool_name in DOC_PATH_AUTO_FILL_TOOLS and not parsed_args.get('document_path'):
                             parsed_args['document_path'] = session.active_document
                         if tool_name == 'batch_export' and not parsed_args.get('sources'):
@@ -607,6 +611,25 @@ class AgentOrchestrator:
                     record({'cancelled': True, 'message': '用户已停止本次生成。'})
                     continue
 
+                is_undo = tool_name == 'snapshot_undo' and parsed_args.get('action') == 'undo'
+                is_write = is_undo or (spec is not None and spec.risk != 'safe')
+                if is_write and tool_name in DOC_PATH_AUTO_FILL_TOOLS:
+                    # 模型规划和人工审批都可能耗时。分派前核对标签页，禁止掉线后隐式改写磁盘稿。
+                    same_target = live == self.registry.backend.is_bridge
+                    if live and same_target:
+                        try:
+                            same_target = canvas_id == _canvas_identity(self.registry.backend.inspect(None))
+                        except Exception:
+                            same_target = False
+                    if not same_target:
+                        stop_reason = 'canvas_changed'
+                        session.last_doc_fingerprint = ''
+                        session.last_layer_names = []
+                        record({'blocked': True, 'error': '无法确认仍是原画布，未执行本次写入。'})
+                        continue
+                if cancel_ev.is_set():
+                    record({'cancelled': True, 'message': '用户已停止本次生成。'})
+                    continue
                 guard.started(tool_name, signature)
                 try:
                     if tool_name == 'describe_tool':
@@ -621,9 +644,8 @@ class AgentOrchestrator:
                     ))
                     continue
 
-                is_undo = tool_name == 'snapshot_undo' and parsed_args.get('action') == 'undo'
                 guard.succeeded(
-                    tool_name, signature, write=is_undo or (spec is not None and spec.risk != 'safe'),
+                    tool_name, signature, write=is_write,
                     generated=external and result.get('engine_used', 'api') == 'api',
                 )
                 # 只有已提交的编辑结果才能切换工作稿，不能把预览、导出目录或失败的另存当作下一步输入。
@@ -639,6 +661,8 @@ class AgentOrchestrator:
                     session.active_document = parsed_args.get('document_path')
                 if tool_name == 'doc_summary' and isinstance(result.get('layers'), list):
                     session.last_layer_names = _collect_layer_names(result['layers'])
+                    if live and canvas_id is None and not parsed_args.get('document_path'):
+                        canvas_id = _canvas_identity(result)
                 stripped = _strip_large_blobs(result)
                 for_llm = stripped if tool_name == 'describe_tool' else offload_large_tool_result(tool_name, stripped)
                 if isinstance(for_llm, dict) and for_llm.get('offloaded'):
@@ -650,6 +674,8 @@ class AgentOrchestrator:
                 break
             if cost_limit_reached():
                 stop_reason = 'cost_limit'
+                break
+            if stop_reason == 'canvas_changed':
                 break
             # 允许模型根据错误自纠一次，连续两批都未进入执行则收尾。
             batch = tool_trace[trace_start:]
@@ -672,6 +698,7 @@ class AgentOrchestrator:
                 'cost_limit': '已达到本轮估算费用上限',
                 'no_progress': '连续两批工具调用未能执行，已停止重试',
                 'incomplete': '模型响应不完整，该批操作未执行',
+                'canvas_changed': '无法确认仍是原画布，已停止后续操作。请确认当前文档后重新发起修改',
             }[stop_reason]
             successes = [t for t in tool_trace if t['ok']]
             snapshots = [t['result']['snapshot_id'] for t in successes if t['result'].get('snapshot_id')]

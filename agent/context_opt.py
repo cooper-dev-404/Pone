@@ -19,11 +19,11 @@ import secrets
 from typing import Any
 
 from .config import agent_home
+from .layer_context import layer_path, walk_layers
 
 
 OFFLOAD_CHAR_THRESHOLD = 1400
 EPOCH_COMPACT_CHAR_THRESHOLD = 28000  # ~12k-15k tokens（中英混合）
-EPOCH_COMPACT_MIN_USER_TURNS = 4
 
 
 def compact_json(obj: Any) -> str:
@@ -132,17 +132,81 @@ def build_inline_canvas_outline(
     doc_name = str(doc_summary.get('document') or '(当前画布)')
     w = doc_summary.get('width')
     h = doc_summary.get('height')
-    fingerprint = f'{doc_name}|{w}x{h}|n={len(flat)}|rev={revision}'
+    # 部分引擎没有 revision，选区、文字、图层顺序等也能在图层总数不变时改变。
+    digest = hashlib.sha256(compact_json(doc_summary).encode('utf-8')).hexdigest()[:24]
+    fingerprint = f'{doc_name}|{w}x{h}|n={len(flat)}|rev={revision}|state={digest}'
 
     header = f'画布 {Path(doc_name).name if "/" in doc_name else doc_name} {w}x{h}'
     if revision is not None:
         header += f' rev={revision}'
+    selected = doc_summary.get('selected_layers')
+    if selected:
+        header += f' 选中图层={selected}'
     if doc_summary.get('selection_bounds'):
         header += f' 选区={doc_summary["selection_bounds"]}'
+    elif doc_summary.get('has_selection'):
+        header += ' 有选区'
+    else:
+        header += ' 无选区'
     if len(flat) <= max_layers and flat:
         dsl = format_layer_tree_dsl(layers, max_layers=max_layers)
         return f'{header}（可直接按图层ID/名称操作，无需再调 doc_summary）：\n{dsl}', fingerprint
-    return f'{header}（共 {len(flat)} 个图层，需要查看详细结构时再调 doc_summary）', fingerprint
+    return f'{header}（共 {len(flat)} 个图层，可用 doc_summary(query=名称或文案) 定位）', fingerprint
+
+
+def layer_page(
+    document: dict[str, Any], query: str = '', offset: int = 0, threshold: int = OFFLOAD_CHAR_THRESHOLD,
+) -> dict[str, Any]:
+    """按完整图层行分页。偏移量相对于当前查询结果，保持父组和同名图层可区分。"""
+    if not isinstance(query, str) or type(offset) is not int or offset < 0:
+        raise ValueError('query 必须是字符串，offset 必须是非负整数。')
+    needle = query.strip().casefold()
+    rows = []
+    for layer, parents in walk_layers(document.get('layers') or []):
+        path = layer_path(parents)
+        if needle:
+            text = (layer.get('text') or {}).get('content') or ''
+            if needle.startswith('#') and needle[1:].isdigit():
+                if needle[1:] != str(layer.get('id')):
+                    continue
+            elif needle not in f"{path} / {layer.get('name')} / {text}".casefold():
+                continue
+        rows.append((layer, path))
+    page = {
+        'document': document.get('document'),
+        'size': [document.get('width'), document.get('height')],
+        'has_selection': document.get('has_selection', False),
+        'match_count': len(rows),
+        'offset': offset,
+    }
+    for key in ('selected_layers', 'selection_bounds', 'template_slots', 'warnings'):
+        if document.get(key):
+            page[key] = document[key]
+    if 'tab_index' in document:
+        page['tab_index'] = document['tab_index']
+    if needle:
+        page['query'] = query
+    # 为索引和后续查询提示留出空间，避免通用结果卸载把整棵树截成 200 字。
+    page['hint'] = 'doc_summary 可用 query 查画板、图层名、文案或 #ID，offset 续读。'
+    lines = []
+    for idx in range(offset, len(rows)):
+        layer, path = rows[idx]
+        if needle:
+            item = {k: v for k, v in layer.items() if k != 'children'}
+            line = format_layer_tree_dsl([item])
+        else:
+            selected = '*' if layer.get('selected') else ''
+            hidden = ' [hidden]' if not layer.get('visible', True) else ''
+            line = f"#{layer.get('id')}{selected} {layer.get('kind')} {layer.get('name')}{hidden}"
+        if path:
+            line = f'{path} / {line}'
+        candidate = '\n'.join([*lines, line])
+        if lines and len(compact_json({**page, 'layers_dsl': candidate, 'next_offset': idx + 1})) > threshold:
+            page['next_offset'] = idx
+            break
+        lines.append(line)
+    page['layers_dsl'] = '\n'.join(lines)
+    return page
 
 
 def offload_dir() -> Path:
@@ -155,7 +219,9 @@ def offload_dir() -> Path:
 def offload_large_tool_result(tool_name: str, result: Any, threshold: int = OFFLOAD_CHAR_THRESHOLD) -> Any:
     """Filter-Before-Ingestion：超长工具结果落盘到 Agent/offload/，仅向 LLM 返回精简结构化摘要与 artifact_id。"""
     if isinstance(result, dict):
-        # doc_summary 特化：直接转紧凑 DSL，通常比原 JSON 省 65%+ 且不丢任何信息
+        # 查询和分页结果已按图层边界精简，保留完整索引与续读位置。
+        if tool_name == 'doc_summary' and 'layers_dsl' in result:
+            return result
         if tool_name == 'doc_summary' and isinstance(result.get('layers'), list):
             raw_len = len(compact_json(result))
             if raw_len > 600:
@@ -167,15 +233,17 @@ def offload_large_tool_result(tool_name: str, result: Any, threshold: int = OFFL
                     'has_selection': result.get('has_selection'),
                     'layers_dsl': dsl,
                 }
+                if result.get('selected_layers'):
+                    compact_doc['selected_layers'] = result['selected_layers']
                 if result.get('selection_bounds'):
                     compact_doc['selection_bounds'] = result['selection_bounds']
                 if result.get('warnings'):
                     compact_doc['warnings'] = result['warnings']
                 if result.get('template_slots'):
                     compact_doc['template_slots'] = result['template_slots']
-                if len(compact_json(compact_doc)) <= threshold:
+                if len(compact_json(compact_doc)) <= threshold and len(_flatten_layers(result['layers'])) <= 80:
                     return compact_doc
-                result = compact_doc
+                return layer_page(result, threshold=threshold)
 
     serialized = compact_json(result)
     if len(serialized) <= threshold:
@@ -230,15 +298,17 @@ def maybe_compact_epoch(
     messages: list[dict[str, Any]],
     *,
     char_threshold: int = EPOCH_COMPACT_CHAR_THRESHOLD,
-    min_user_turns: int = EPOCH_COMPACT_MIN_USER_TURNS,
     keep_recent_user_turns: int = 2,
 ) -> bool:
     """高水位纪元压缩（Epoch Compaction）：平时严格 Append-Only 保 KV-Cache；仅超阈值时做一次纪元摘要。"""
-    user_indices = [idx for idx, m in enumerate(messages) if m.get('role') == 'user']
-    if len(user_indices) < min_user_turns:
-        total_chars = sum(len(str(m.get('content') or '')) for m in messages)
-        if total_chars < char_threshold or len(user_indices) <= keep_recent_user_turns:
-            return False
+    user_indices = [
+        idx for idx, m in enumerate(messages)
+        if m.get('role') == 'user' and not str(m.get('content')).startswith('[系统续接]')
+    ]
+    if len(user_indices) <= keep_recent_user_turns:
+        return False
+    if sum(len(str(m.get('content') or '')) for m in messages) < char_threshold:
+        return False
 
     cutoff = user_indices[-keep_recent_user_turns]
     if cutoff <= 1:
@@ -254,7 +324,9 @@ def maybe_compact_epoch(
         content = str(msg.get('content') or '')
         if role == 'user':
             # 去掉画布上下文前缀，只保留核心用户诉求
-            clean = content.split('\n', 1)[-1] if content.startswith('[画布上下文') else content
+            if content.startswith('[系统续接]'):
+                continue
+            clean = content.partition(']\n')[2] if content.startswith('[画布上下文') else content
             user_goals.append(clean.strip()[:80])
         elif role == 'assistant' and msg.get('tool_calls'):
             for tc in msg.get('tool_calls') or []:
@@ -275,7 +347,7 @@ def maybe_compact_epoch(
         f'- 历史用户需求({len(user_goals)}轮)：' + ' → '.join(user_goals[-6:]),
     ]
     if tool_events:
-        checkpoint_lines.append(f'- 已执行操作({len(tool_events)}次)：' + ', '.join(tool_events[-12:]))
+        checkpoint_lines.append(f'- 历史工具请求({len(tool_events)}次)：' + ', '.join(tool_events[-12:]))
     if snapshots:
         checkpoint_lines.append('- 最近快照ID：' + ', '.join(snapshots[-4:]))
 

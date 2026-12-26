@@ -15,7 +15,9 @@ from typing import Any, Callable
 
 from . import brand_kit
 from .config import AgentConfig, TOOLS_DIR, agent_home, resolve_user_path
+from .context_opt import layer_page
 from .engine_backend import BATCH_RECIPE_JSON, EngineBackend
+from .layer_context import find_layer
 from .milestone4_ops import (
     GRADING_RECIPES,
     build_rect_mask_png,
@@ -230,19 +232,14 @@ def _unique_layer_name(base: str, existing: set[str]) -> str:
 
 
 def _find_layer_entry(layers: list[dict[str, Any]], ref: Any) -> dict[str, Any] | None:
-    if ref is None:
-        return None
-    for layer in layers:
-        if not isinstance(layer, dict):
-            continue
-        if layer.get('id') == ref or str(layer.get('name') or '') == str(ref):
-            return layer
-        children = layer.get('children')
-        if isinstance(children, list):
-            found = _find_layer_entry(children, ref)
-            if found is not None:
-                return found
-    return None
+    return find_layer(layers, ref)[0]
+
+
+def _box_overflow(details: dict[str, Any]) -> bool:
+    if 'Box' not in str(details.get('shape', '')):
+        return False
+    end = max((line.get('end', 0) for line in details.get('lines') or []), default=0)
+    return bool(str(details.get('text') or '')[end:].strip())
 
 
 def _safe_insert_anchor_layer(layers: list[dict[str, Any]]) -> Any:
@@ -566,11 +563,13 @@ class DesignToolRegistry:
 
         self._add(ToolSpec(
             name='doc_summary',
-            description='读取设计稿（.pcraft/.psd/.psb/图片）或当前实时画布的精简图层树、画板尺寸、文字内容、蒙版、调整层、模板 {{字段}} 槽位与告警。',
+            description='读取图层树与画板，可用 query 查名称、文案或 #ID，按 next_offset 续读。省略查询时返回文档摘要、模板槽位与告警。',
             input_schema={
                 'type': 'object',
                 'properties': {
                     'document_path': {'type': 'string', 'description': '稿件绝对或相对路径；连接实时桌面画布时可省略以读取当前打开文档。'},
+                    'query': {'type': 'string', 'description': '按画板、名称、文字内容查找，或用 #ID 精确查找。'},
+                    'offset': {'type': 'integer', 'minimum': 0, 'description': '传入上一页的 next_offset，保留原 query。'},
                 },
                 'additionalProperties': False,
             },
@@ -678,16 +677,16 @@ class DesignToolRegistry:
                 'properties': {
                     'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
                     'output_path': {'type': 'string', 'description': '可选另存路径；省略时在原路径快照后更新。'},
-                    'layer': {'description': '目标文字图层的整数 ID 或精确名称。'},
+                    'layer': {'description': '目标文字图层的整数 ID 或唯一名称。'},
                     'text': {'type': 'string', 'description': '新的文字内容。'},
                     'font': {'type': 'string', 'description': '可选新字体家族名。'},
                     'size_px': {'type': 'number', 'description': '推荐：直观画布像素字号（自动按文档 DPI 换算 pt）。'},
                     'size': {'type': 'number', 'description': '可选新字号（引擎 pt 单位；300DPI 文档 1pt≈4.17px，请优先用 size_px）。'},
                     'bold': {'type': 'boolean', 'description': '是否加粗（自动设置 weight=700 与 fauxBold，无需猜测粗体字体名）。'},
                     'color': {'type': 'string', 'description': '可选新颜色（如 #FFFFFF）。'},
-                    'align': {'type': 'string', 'enum': ['left', 'center', 'right'], 'description': '段落对齐方式；传 center 时默认同时水平居中到画布。'},
-                    'center_horizontal': {'type': 'boolean', 'description': '是否将文字图层水平居中对齐到画布。'},
-                    'auto_fit': {'type': 'boolean', 'description': '文字超出画布 90% 宽度时是否自动等比缩字号防裁切（默认 true）。'},
+                    'align': {'type': 'string', 'enum': ['left', 'center', 'right'], 'description': '段落对齐方式。center 默认在所属画板或画布水平居中。'},
+                    'center_horizontal': {'type': 'boolean', 'description': '是否水平居中到所属画板，无画板时居中到画布。'},
+                    'auto_fit': {'type': 'boolean', 'description': '超出所属画板或画布 90% 宽度、单行文案未排完时自动缩小字号（默认 true）。'},
                     'y': {'type': 'number', 'description': '可选目标顶部 Y 像素位置。'},
                     'dx': {'type': 'number', 'description': '可选水平位移像素。'},
                     'dy': {'type': 'number', 'description': '可选垂直位移像素。'},
@@ -1178,7 +1177,10 @@ class DesignToolRegistry:
         return status
 
     def _doc_summary(self, args: dict[str, Any]) -> dict[str, Any]:
-        return self.backend.inspect(args.get('document_path'))
+        doc = self.backend.inspect(args.get('document_path'))
+        if 'query' in args or 'offset' in args:
+            return layer_page(doc, args.get('query', ''), args.get('offset', 0))
+        return doc
 
     def _render_preview(self, args: dict[str, Any]) -> dict[str, Any]:
         region_raw = args.get('region')
@@ -1319,18 +1321,16 @@ class DesignToolRegistry:
     def _edit_text_layer(self, args: dict[str, Any]) -> dict[str, Any]:
         doc_path = args.get('document_path')
         layer = args['layer']
-        resolved_ref: Any = layer
-        pre_layers: list[dict[str, Any]] = []
-        doc_w = doc_h = 0
-        try:
-            pre_info = self.backend.inspect(doc_path)
-            doc_w, doc_h = int(pre_info.get('width') or 0), int(pre_info.get('height') or 0)
-            pre_layers = pre_info.get('layers') or []
-            entry = _find_layer_entry(pre_layers, layer)
-            if entry is not None and entry.get('id') is not None:
-                resolved_ref = entry['id']
-        except Exception:
-            pass
+        pre_info = self.backend.inspect(doc_path)
+        doc_w, doc_h = int(pre_info['width']), int(pre_info['height'])
+        pre_layers = pre_info.get('layers') or []
+        entry, parents = find_layer(pre_layers, layer)
+        if not entry or entry.get('id') is None:
+            raise ValueError(f'找不到图层「{layer}」，请重新读取文档。')
+        resolved_ref = entry['id']
+        board = next((p for p in reversed(parents) if p.get('artboard')), None)
+        frame = board['artboard']['rect'] if board else [0, 0, doc_w, doc_h]
+        x0, y0, frame_w, frame_h = frame
 
         px_per_pt = 1.0
         if args.get('size_px') is not None or args.get('size') is not None:
@@ -1363,14 +1363,21 @@ class DesignToolRegistry:
         want_center_h = args.get('center_horizontal')
         if want_center_h is None and str(args.get('align') or '').lower() == 'center':
             want_center_h = True
-        if want_center_h:
-            commands.append(('layer.align.horizontalCenters', {'to': 'canvas'}))
+        dx = int(round(float(args.get('dx') or 0)))
+        dy = int(round(float(args.get('dy') or 0)))
 
-        dx = int(round(float(args['dx']))) if args.get('dx') is not None else 0
-        dy = int(round(float(args['dy']))) if args.get('dy') is not None else 0
-        if dx != 0 or dy != 0:
-            commands.append(('layer.translate', {'layer': resolved_ref, 'dx': dx, 'dy': dy}))
+        def position_commands(vertical: int) -> list[tuple[str, dict[str, Any]]]:
+            steps = []
+            horizontal = dx
+            if want_center_h:
+                # 引擎只提供相对整张画布的居中，补上画板中心与画布中心的差值。
+                steps.append(('layer.align.horizontalCenters', {'to': 'canvas'}))
+                horizontal += round(x0 + (frame_w - doc_w) / 2)
+            if horizontal or vertical:
+                steps.append(('layer.translate', {'layer': resolved_ref, 'dx': horizontal, 'dy': vertical}))
+            return steps
 
+        commands.extend(position_commands(dy))
         commands.append(('type.info', {'layer': resolved_ref}))
 
         exec_res = self.backend.execute_commands(
@@ -1392,13 +1399,21 @@ class DesignToolRegistry:
         auto_fitted = False
         if (
             bool(args.get('auto_fit', True))
-            and doc_w > 0
+            and frame_w > 0
             and isinstance(type_details.get('bounds'), list)
             and len(type_details['bounds']) == 4
         ):
             cur_w = float(type_details['bounds'][2] - type_details['bounds'][0])
-            max_w = doc_w * 0.90
-            if cur_w > max_w > 0:
+            scale = (frame_w * 0.86) / cur_w if cur_w > frame_w * 0.90 else 1.0
+            # 框内文字可能已被截掉，此时可见宽度仍在画板内。单行、单样式时按实际排入的字数估算。
+            lines = type_details.get('lines') or []
+            text = str(type_details.get('text') or '').rstrip()
+            if (
+                _box_overflow(type_details) and len(lines) == 1 and len(text.splitlines()) == 1
+                and len(type_details.get('runs') or []) == 1 and lines[0].get('end', 0) > 0
+            ):
+                scale = min(scale, 0.96 * lines[0]['end'] / len(text))
+            if scale < 1:
                 runs = type_details.get('runs') or []
                 cur_pt = None
                 if runs and isinstance(runs[0], dict):
@@ -1406,13 +1421,13 @@ class DesignToolRegistry:
                 if cur_pt is None and 'size' in style:
                     cur_pt = style['size']
                 if cur_pt and float(cur_pt) > 1.0:
-                    fit_pt = round(max(1.0, float(cur_pt) * ((doc_w * 0.86) / cur_w)), 2)
+                    fit_pt = round(max(1.0, float(cur_pt) * scale), 2)
                     fit_cmds: list[tuple[str, dict[str, Any]]] = [
                         ('layer.select', {'layer': resolved_ref}),
                         ('type.setStyle', {'layer': resolved_ref, 'size': fit_pt}),
                     ]
                     if want_center_h:
-                        fit_cmds.append(('layer.align.horizontalCenters', {'to': 'canvas'}))
+                        fit_cmds.extend(position_commands(0))
                     fit_cmds.append(('type.info', {'layer': resolved_ref}))
                     fit_res = self.backend.execute_commands(
                         fit_cmds,
@@ -1447,28 +1462,21 @@ class DesignToolRegistry:
         warnings: list[str] = []
         if type_details:
             warnings.extend(type_details.get('warnings') or [])
-            if 'Box' in str(type_details.get('shape', '')):
-                lines = type_details.get('lines') or []
-                end = max((line.get('end', 0) for line in lines), default=0)
-                if str(type_details.get('text', ''))[end:].strip():
-                    warnings.append('文字排版框空间不足，部分内容未显示，建议缩小字号、加宽文本框或精简文案。')
+            if _box_overflow(type_details):
+                warnings.append('文字排版框空间不足，部分内容未显示，建议缩小字号、加宽文本框或精简文案。')
             bounds = type_details.get('bounds')
             if bounds and len(bounds) == 4:
-                # 文字编辑不会改变画布尺寸，复用预检结果。
-                try:
-                    if not doc_w or not doc_h:
-                        doc_info = self.backend.inspect(target_doc)
-                        doc_w, doc_h = int(doc_info.get('width') or 0), int(doc_info.get('height') or 0)
-                    left, top, right, bottom = bounds
-                    if doc_w and doc_h and (left < 0 or top < 0 or right > doc_w or bottom > doc_h):
-                        warnings.append(f'文字可见范围 {bounds} 超出画布 {doc_w}×{doc_h}。')
-                except Exception:
-                    pass
+                left, top, right, bottom = bounds
+                if left < x0 or top < y0 or right > x0 + frame_w or bottom > y0 + frame_h:
+                    area = f"画板「{board['name']}」" if board else '画布'
+                    warnings.append(f'文字可见范围 {bounds} 超出{area} {frame_w}×{frame_h}。')
 
         return {
             'mode': exec_res['mode'],
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
+            'layer_id': resolved_ref,
+            'artboard': {'name': board.get('name'), 'rect': frame} if board else None,
             'text': type_details.get('text'),
             'bounds': type_details.get('bounds'),
             'canvas_size': [doc_w, doc_h] if (doc_w and doc_h) else None,
@@ -1722,13 +1730,23 @@ class DesignToolRegistry:
             'steps_executed': len(commands),
         }
 
+    def _resolve_layer_id(self, document_path: str | None, ref: Any) -> int:
+        if type(ref) is int:
+            return ref
+        layers = self.backend.inspect(document_path).get('layers') or []
+        entry = _find_layer_entry(layers, ref)
+        if not entry or entry.get('id') is None:
+            raise ValueError(f'找不到图层「{ref}」，请重新读取文档。')
+        return entry['id']
+
     def _adjust_layer_color(self, args: dict[str, Any]) -> dict[str, Any]:
         params = dict(args.get('params') or {})
         commands: list[tuple[str, dict[str, Any]]] = []
         create_kind = args.get('create_kind')
         if create_kind:
             if args.get('clip_to_layer') is not None:
-                commands.append(('layer.select', {'layer': args['clip_to_layer']}))
+                target = self._resolve_layer_id(args.get('document_path'), args['clip_to_layer'])
+                commands.append(('layer.select', {'layer': target}))
             commands.append((f'layer.newAdjustmentLayer.{create_kind}', params))
             if args.get('clip_to_layer') is not None:
                 commands.append(('layer.createClippingMask', {}))
@@ -1737,7 +1755,7 @@ class DesignToolRegistry:
             layer = args.get('layer')
             if layer is None:
                 raise ValueError('修改已有调整层需要提供 layer，或通过 create_kind 新建调整层。')
-            set_params = {'layer': layer, **params}
+            set_params = {**params, 'layer': self._resolve_layer_id(args.get('document_path'), layer)}
             commands.append(('layer.setAdjustment', set_params))
             label = f'调整图层 {layer} 调色参数'
         exec_res = self.backend.execute_commands(
@@ -1755,7 +1773,7 @@ class DesignToolRegistry:
 
     def _replace_smart_object(self, args: dict[str, Any]) -> dict[str, Any]:
         replacement = resolve_user_path(args['replacement_path'], must_exist=True)
-        layer = args['layer']
+        layer = self._resolve_layer_id(args.get('document_path'), args['layer'])
         commands = [
             ('layer.select', {'layer': layer}),
             ('layer.smartObjects.replaceContents', {'layer': layer, 'path': str(replacement)}),
@@ -1776,14 +1794,11 @@ class DesignToolRegistry:
     def _set_layer_props(self, args: dict[str, Any]) -> dict[str, Any]:
         doc_path = args.get('document_path')
         layer = args['layer']
-        resolved_ref: Any = layer
-        try:
-            pre_info = self.backend.inspect(doc_path)
-            entry = _find_layer_entry(pre_info.get('layers') or [], layer)
-            if entry is not None and entry.get('id') is not None:
-                resolved_ref = entry['id']
-        except Exception:
-            pass
+        pre_info = self.backend.inspect(doc_path)
+        entry = _find_layer_entry(pre_info.get('layers') or [], layer)
+        if not entry or entry.get('id') is None:
+            raise ValueError(f'找不到图层「{layer}」，请重新读取文档。')
+        resolved_ref = entry['id']
 
         commands: list[tuple[str, dict[str, Any]]] = [('layer.select', {'layer': resolved_ref})]
         props: dict[str, Any] = {}
@@ -2474,19 +2489,19 @@ class DesignToolRegistry:
         auto_rasterized = False
 
         if target == 'remove_background':
-            try:
-                pre_info = self.backend.inspect(doc_path)
-                pre_layers = pre_info.get('layers') or []
-                if args.get('layer') is not None:
-                    target_entry = _find_layer_entry(pre_layers, args['layer'])
-                else:
-                    target_entry = next((l for l in pre_layers if isinstance(l, dict) and l.get('selected')), None)
-            except Exception:
-                pre_info = None
-                target_entry = None
+            pre_info = self.backend.inspect(doc_path)
+            pre_layers = pre_info.get('layers') or []
+            if args.get('layer') is not None:
+                target_entry = _find_layer_entry(pre_layers, args['layer'])
+                if not target_entry or target_entry.get('id') is None:
+                    raise ValueError(f"找不到图层「{args['layer']}」，请重新读取文档。")
+            else:
+                target_entry = next((l for l in pre_layers if isinstance(l, dict) and l.get('selected')), None)
 
         if args.get('layer') is not None:
-            commands.append(('layer.select', {'layer': args['layer']}))
+            layer_id = target_entry['id'] if target_entry else self._resolve_layer_id(doc_path, args['layer'])
+            args = {**args, 'layer': layer_id}
+            commands.append(('layer.select', {'layer': layer_id}))
 
         if target == 'remove_background':
             # 智能对象层无法直接执行 layer.removeBackground，先自动栅格化避免报错和额外往返
@@ -2642,6 +2657,7 @@ class DesignToolRegistry:
         clip_target = args.get('clip_to_layer')
         commands: list[tuple[str, dict[str, Any]]] = []
         if clip_target is not None:
+            clip_target = self._resolve_layer_id(args.get('document_path'), clip_target)
             commands.append(('layer.select', {'layer': clip_target}))
 
         layer_specs: list[tuple[str, dict[str, Any]]] = []
