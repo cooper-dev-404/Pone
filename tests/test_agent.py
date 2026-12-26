@@ -1663,6 +1663,46 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
             by_name = {l['name']: l for l in self.backend.inspect(str(cut_doc))['layers']}
             self.assertTrue(by_name['生成式填充 · 版本1']['hasMask'])
             self.assertTrue(by_name['生成式填充 · 版本1 (2)']['hasMask'])
+
+            # 9. 一键 place_generated_layer（同时隐藏旧主体 + 避开剪贴蒙版组 + 位于标题下方 + 非坍缩蒙版）+ 报错自愈精准提示
+            from agent.context_opt import enrich_tool_error
+            from agent.tools_registry import _bounds_collapsed, _safe_insert_anchor_layer
+
+            self.assertTrue(_bounds_collapsed([509, 509, 6, 6], 440, 420))
+            self.assertFalse(_bounds_collapsed([240, 120, 400, 400], 440, 420))
+            so_err = enrich_tool_error(
+                'semantic_matte',
+                'command `layer.removeBackground` is not available right now: the layer is a Smart Object layer, not a pixel layer',
+                args={'layer': '圣诞树'},
+                layer_names=['海报标题', '主体曲线', '商品原图', '新背景'],
+            )
+            self.assertNotIn('available_layers', so_err)
+            self.assertIn('layer.rasterize.layer', so_err.get('hint', ''))
+
+            one_shot_doc = self.tmp / 'one_shot_tree.psd'
+            shutil.copy2(PRACTICE / '产品合成.psd', one_shot_doc)
+            pre_layers = self.backend.inspect(str(one_shot_doc))['layers']
+            anchor_id = _safe_insert_anchor_layer(pre_layers)
+            # 锚点应落在主体曲线（非文字层顶），使新层位于海报标题之下且脱离主体曲线的剪贴蒙版
+            anchor_entry = next(l for l in pre_layers if l['id'] == anchor_id)
+            self.assertEqual(anchor_entry['name'], '主体曲线')
+
+            r_place = sf_rt.registry.call('place_generated_layer', {
+                'document_path': str(one_shot_doc),
+                'prompt': '一棵装饰好的圣诞树',
+                'layer_name': '圣诞树',
+                'hide_layer': '商品原图',
+                'remove_background': True,
+            })
+            self.assertTrue(r_place['auto_cutout'])
+            after_layers = self.backend.inspect(str(one_shot_doc))['layers']
+            names_order = [l['name'] for l in after_layers]
+            by_name2 = {l['name']: l for l in after_layers}
+            self.assertFalse(by_name2['商品原图']['visible'])
+            self.assertTrue(by_name2['圣诞树']['hasMask'])
+            self.assertFalse(bool(by_name2['圣诞树'].get('clipped')))
+            self.assertLess(names_order.index('海报标题'), names_order.index('圣诞树'))
+            self.assertLess(names_order.index('圣诞树'), names_order.index('主体曲线'))
         finally:
             srv2.shutdown()
             srv2.server_close()

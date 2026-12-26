@@ -292,9 +292,19 @@ def enrich_tool_error(
     layer_names: list[str] | None = None,
     required_params: list[str] | None = None,
 ) -> dict[str, Any]:
-    """为工具报错补充自愈线索（模糊匹配图层名 / 必填参数），避免模型盲目重试。"""
+    """为工具报错补充自愈线索（精确区分图层缺失、智能对象类型冲突与必填参数），避免误导性重试。"""
     payload: dict[str, Any] = {'error': err_text}
-    if args and 'layer' in args and layer_names:
+    low = err_text.lower()
+    if 'did you mean' in low:
+        return payload
+    if 'smart object' in low and 'pixel layer' in low:
+        payload['hint'] = '目标图层是智能对象而非像素层；可先通过 layer.rasterize.layer 栅格化，或使用支持自动栅格化的 semantic_matte。'
+        return payload
+    is_layer_missing = any(
+        kw in low
+        for kw in ('not found', 'no layer', 'unknown layer', 'no such layer', '找不到图层', '未找到图层', '不存在该图层')
+    )
+    if is_layer_missing and args and 'layer' in args and layer_names:
         target = str(args['layer'])
         close = difflib.get_close_matches(target, layer_names, n=5, cutoff=0.3)
         payload['available_layers'] = close or layer_names[:10]

@@ -205,6 +205,85 @@ def _unique_layer_name(base: str, existing: set[str]) -> str:
     return f'{base} ({secrets.token_hex(2)})'
 
 
+def _find_layer_entry(layers: list[dict[str, Any]], ref: Any) -> dict[str, Any] | None:
+    if ref is None:
+        return None
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        if layer.get('id') == ref or str(layer.get('name') or '') == str(ref):
+            return layer
+        children = layer.get('children')
+        if isinstance(children, list):
+            found = _find_layer_entry(children, ref)
+            if found is not None:
+                return found
+    return None
+
+
+def _safe_insert_anchor_layer(layers: list[dict[str, Any]]) -> Any:
+    """选择安全的插入锚点图层：位于顶部文字层下方且脱离任意剪贴蒙版组，避免新置入主体被旧调整层裁切或遮挡标题。"""
+    top_layers = [l for l in layers if isinstance(l, dict) and l.get('id') is not None]
+    if not top_layers:
+        return None
+    # 找到最上方非文字层；若上方无文字层则选最顶层（确保新图层插入在其上方且不被剪贴）
+    idx = 0
+    while idx < len(top_layers) and str(top_layers[idx].get('kind') or '') == 'Type':
+        idx += 1
+    if idx >= len(top_layers):
+        return top_layers[0]['id']
+    # 如果 idx 正上方一层带 clipped=True（极端情形），向上越过剪贴组
+    while idx > 0 and bool(top_layers[idx - 1].get('clipped')):
+        idx -= 1
+    return top_layers[idx]['id']
+
+
+def _corner_magic_wand_cutout_commands(
+    cx: float,
+    cy: float,
+    pw: float,
+    ph: float,
+    doc_w: int,
+    doc_h: int,
+    tolerance: int = 36,
+    feather: float = 1.5,
+) -> list[tuple[str, dict[str, Any]]]:
+    """用四角连续魔棒选出纯色/棚拍背景，反选并羽化生成可编辑主体蒙版（比启发式 removeBackground 稳定得多）。"""
+    inset = max(2, min(8, int(min(pw, ph) * 0.03)))
+    x0 = max(1, min(doc_w - 2, round(cx - pw / 2.0) + inset))
+    y0 = max(1, min(doc_h - 2, round(cy - ph / 2.0) + inset))
+    x1 = max(1, min(doc_w - 2, round(cx + pw / 2.0) - inset))
+    y1 = max(1, min(doc_h - 2, round(cy + ph / 2.0) - inset))
+    corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+    cmds: list[tuple[str, dict[str, Any]]] = []
+    for i, (px, py) in enumerate(corners):
+        cmds.append(('select.magicWand', {
+            'x': px,
+            'y': py,
+            'tolerance': tolerance,
+            'contiguous': True,
+            'antiAlias': True,
+            'sampleAllLayers': False,
+            'mode': 'replace' if i == 0 else 'add',
+        }))
+    cmds.append(('select.inverse', {}))
+    if feather > 0:
+        cmds.append(('select.modify.feather', {'radius': feather}))
+    cmds.append(('layer.layerMask.revealSelection', {}))
+    cmds.append(('select.deselect', {}))
+    return cmds
+
+
+def _bounds_collapsed(bounds: Any, expected_w: float, expected_h: float, min_ratio: float = 0.16) -> bool:
+    """判断抠图/蒙版后的图层可见尺寸是否异常坍缩（如 6×6 像素黑蒙版故障）。"""
+    if not isinstance(bounds, list) or len(bounds) != 4:
+        return False
+    bw, bh = float(bounds[2]), float(bounds[3])
+    if bw <= 0 or bh <= 0:
+        return True
+    return bw < max(20.0, expected_w * min_ratio) or bh < max(20.0, expected_h * min_ratio)
+
+
 CORE_RESIDENT_TOOLS = (
     'adjust_layer_color',
     'command_batch',
@@ -744,16 +823,25 @@ class DesignToolRegistry:
 
         self._add(ToolSpec(
             name='place_generated_layer',
-            description='调用外部低价开源生图 API（如 FLUX / Qwen-Image）生成素材或背景，并作为独立可编辑智能对象置入画布，保留原图可撤销。',
+            description='调用外部低价开源生图 API（如硅基流动 Kolors / Qwen-Image）生成素材或主体，自动适配画布/选区尺寸、支持一键去白底抠图与隐藏旧主体层，置入独立可编辑图层。',
             input_schema={
                 'type': 'object',
                 'properties': {
-                    'prompt': {'type': 'string', 'description': '生图提示词（建议英文或中英结合描述光影、质感、视角）。'},
+                    'prompt': {'type': 'string', 'description': '生图提示词（建议描述主体、视角、柔和光影）。'},
                     'document_path': {'type': 'string', 'description': '目标设计稿路径；实时画布模式可省略。'},
                     'output_path': {'type': 'string', 'description': '可选另存路径。'},
                     'layer_name': {'type': 'string', 'description': '新图层名称（默认 AI生成素材）。'},
+                    'rect': {
+                        'type': 'array',
+                        'items': {'type': 'integer'},
+                        'minItems': 4,
+                        'maxItems': 4,
+                        'description': '可选目标放置区域 [x, y, width, height]；省略时自动居中适配画布约 65% 高度。',
+                    },
+                    'remove_background': {'type': 'boolean', 'description': '是否自动用四角魔棒抠出独立主体透明底（默认 true；画全屏背景时设 false）。'},
+                    'hide_layer': {'type': ['integer', 'string'], 'description': '可选同时隐藏的旧主体图层 ID 或名称（如 "商品原图"）。'},
                     'size': {'type': 'string', 'description': '生成分辨率，例如 1024x1024。'},
-                    'scale': {'type': 'number', 'description': '置入缩放百分比（默认 100）。'},
+                    'scale': {'type': 'number', 'description': '可选显式置入缩放百分比；省略时按画布或 rect 自动计算。'},
                 },
                 'required': ['prompt'],
                 'additionalProperties': False,
@@ -1347,32 +1435,134 @@ class DesignToolRegistry:
         return {'package_dir': str(final), 'manifest': manifest}
 
     def _place_generated_layer(self, args: dict[str, Any]) -> dict[str, Any]:
+        doc_path = args.get('document_path')
         prompt = str(args['prompt']).strip()
         size = str(args.get('size') or '1024x1024')
-        layer_name = str(args.get('layer_name') or 'AI生成素材')
-        scale = float(args.get('scale', 100.0))
-        img_bytes = self.model_client.generate_image(prompt, size=size)
+        raw_name = str(args.get('layer_name') or 'AI生成素材').strip()
+        want_cutout = bool(args.get('remove_background', True))
+
+        info = self.backend.inspect(doc_path)
+        doc_w, doc_h = int(info['width']), int(info['height'])
+        layers = info.get('layers') or []
+        existing_names = _collect_all_layer_names(layers)
+        layer_name = _unique_layer_name(raw_name, existing_names)
+
+        raw_rect = args.get('rect')
+        if isinstance(raw_rect, list) and len(raw_rect) == 4:
+            rx, ry, rw, rh = [int(v) for v in raw_rect]
+            if rw <= 0 or rh <= 0:
+                raise ValueError('rect 宽高必须大于 0。')
+        else:
+            target_side = max(120, round(min(doc_w, doc_h) * 0.68))
+            rw, rh = target_side, target_side
+            rx = max(0, round((doc_w - rw) / 2.0))
+            ry = max(0, round((doc_h - rh) / 2.0))
+
+        t2i_prompt = prompt
+        if want_cutout and not any(k in t2i_prompt.lower() for k in ('background', '背景', '纯白', '白底', 'isolated')):
+            t2i_prompt = f'{t2i_prompt}，独立主体居中，干净纯白棚拍背景，主体完整无裁切，柔和自然光影'
+
+        img_bytes = self.model_client.generate_image(t2i_prompt, size=size)
+        gw, gh = _probe_image_size(img_bytes)
+        if 'scale' in args and args['scale'] is not None:
+            place_scale = max(5.0, min(250.0, float(args['scale'])))
+        else:
+            fit_ratio = min(rw / gw, rh / gh) if want_cutout else max(rw / gw, rh / gh)
+            place_scale = max(10.0, min(250.0, round(fit_ratio * 100.0, 1)))
+        pw, ph = gw * place_scale / 100.0, gh * place_scale / 100.0
+        cx, cy = rx + rw / 2.0, ry + rh / 2.0
+
         gen_dir = self.backend.bridge_workspace_dir() or (agent_home() / 'generated')
         gen_dir.mkdir(parents=True, exist_ok=True)
-        asset_path = gen_dir / f'{batch_export.component(layer_name)}-{abs(hash(prompt)) % 100000:05d}{_detect_image_ext(img_bytes)}'
+        asset_path = gen_dir / f'genfill-{secrets.token_hex(4)}{_detect_image_ext(img_bytes)}'
         asset_path.write_bytes(img_bytes)
-        commands = [
-            ('file.placeEmbedded', {'path': str(asset_path), 'scale': scale, 'smartObject': True}),
-            ('layer.setProps', {'name': layer_name}),
-        ]
-        exec_res = self.backend.execute_commands(
-            commands,
-            document_path=args.get('document_path'),
-            output_path=args.get('output_path'),
-            snapshot_label=f'置入 AI 生成层：{layer_name}',
-        )
+
+        commands: list[tuple[str, dict[str, Any]]] = []
+        if args.get('hide_layer') is not None:
+            commands.append(('layer.setProps', {'layer': args['hide_layer'], 'visible': False}))
+        anchor_id = _safe_insert_anchor_layer(layers)
+        if anchor_id is not None:
+            commands.append(('layer.select', {'layer': anchor_id}))
+        commands.append(('file.placeEmbedded', {
+            'path': str(asset_path),
+            'center': [cx, cy],
+            'scale': place_scale,
+            'smartObject': not want_cutout,
+        }))
+        if want_cutout:
+            commands.extend(_corner_magic_wand_cutout_commands(cx, cy, pw, ph, doc_w, doc_h))
+        commands.append(('layer.setProps', {'name': layer_name, 'visible': True}))
+
+        try:
+            exec_res = self.backend.execute_commands(
+                commands,
+                document_path=doc_path,
+                output_path=args.get('output_path'),
+                snapshot_label=f'置入 AI 生成层：{layer_name}',
+            )
+            layer_bounds = self._verify_cutout_or_fallback(
+                doc_path=args.get('output_path') or doc_path,
+                layer_name=layer_name,
+                want_cutout=want_cutout,
+                rect=(rx, ry, rw, rh),
+                expected_size=(pw, ph),
+            )
+        finally:
+            if self.backend.is_bridge and self.backend._bridge is not None and self.backend._bridge.kind == 'desktop':
+                asset_path.unlink(missing_ok=True)
+
         return {
             'mode': exec_res['mode'],
+            'engine_used': 'api',
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
-            'asset_path': str(asset_path),
             'layer_name': layer_name,
+            'layer_bounds': layer_bounds,
+            'auto_cutout': want_cutout,
+            'non_destructive': True,
         }
+
+    def _verify_cutout_or_fallback(
+        self,
+        *,
+        doc_path: str | None,
+        layer_name: str,
+        want_cutout: bool,
+        rect: tuple[int, int, int, int],
+        expected_size: tuple[float, float],
+    ) -> list[int] | None:
+        """抠图后立即校验新图层可见范围；若蒙版异常坍缩（如 6×6 px 黑蒙版）则自动替换为柔和羽化椭圆蒙版，杜绝画布空白。"""
+        try:
+            after_info = self.backend.inspect(doc_path)
+            entry = _find_layer_entry(after_info.get('layers') or [], layer_name)
+        except Exception:
+            return None
+        if not entry:
+            return None
+        bounds = entry.get('bounds')
+        if want_cutout and _bounds_collapsed(bounds, expected_size[0], expected_size[1]):
+            rx, ry, rw, rh = rect
+            try:
+                self.backend.execute_commands(
+                    [
+                        ('layer.select', {'layer': entry['id']}),
+                        ('layer.layerMask.delete', {'apply': False}),
+                        ('select.rect', {'x': rx, 'y': ry, 'width': rw, 'height': rh, 'ellipse': True}),
+                        ('select.modify.feather', {'radius': 20.0}),
+                        ('layer.layerMask.revealSelection', {}),
+                        ('select.deselect', {}),
+                    ],
+                    document_path=doc_path,
+                    output_path=doc_path,
+                    snapshot_label=None,
+                )
+                rechecked = self.backend.inspect(doc_path)
+                entry2 = _find_layer_entry(rechecked.get('layers') or [], layer_name)
+                if entry2 and isinstance(entry2.get('bounds'), list):
+                    return entry2['bounds']
+            except Exception:
+                pass
+        return bounds if isinstance(bounds, list) else None
 
     def _generative_fill(self, args: dict[str, Any]) -> dict[str, Any]:
         doc_path = args.get('document_path')
@@ -1441,7 +1631,8 @@ class DesignToolRegistry:
         # 外部低价开源生图编辑 API：硅基流动直走 /v1/images/generations；其他供应商优先 /v1/images/edits，遇 400/404/405/501 自动回退 /v1/images/generations
         info = self.backend.inspect(doc_path)
         doc_w, doc_h = int(info['width']), int(info['height'])
-        existing_names = _collect_all_layer_names(info.get('layers') or [])
+        layers = info.get('layers') or []
+        existing_names = _collect_all_layer_names(layers)
         is_siliconflow = 'siliconflow' in self.config.image_gen.base_url.lower()
         want_cutout = bool(args.get('remove_background', True)) and max(w, h) >= 120
 
@@ -1503,6 +1694,11 @@ class DesignToolRegistry:
         created_layers: list[str] = []
         created_assets: list[Path] = []
         commands = []
+        anchor_id = _safe_insert_anchor_layer(layers)
+        if anchor_id is not None:
+            commands.append(('layer.select', {'layer': anchor_id}))
+
+        first_expected = (float(w), float(h))
         for idx, img_bytes in enumerate(images, 1):
             layer_name = _unique_layer_name(f'生成式填充 · 版本{idx}', existing_names)
             existing_names.add(layer_name)
@@ -1515,18 +1711,21 @@ class DesignToolRegistry:
                 place_center = [x + w / 2.0, y + h / 2.0]
                 fit_ratio = min(w / gw, h / gh) if use_subject_cutout else max(w / gw, h / gh)
                 place_scale = max(10.0, min(250.0, round(fit_ratio * 100.0, 1)))
+                pw, ph = gw * place_scale / 100.0, gh * place_scale / 100.0
+                if idx == 1:
+                    first_expected = (pw, ph)
             else:
                 place_center = [doc_w / 2.0, doc_h / 2.0]
                 place_scale = 100.0
+                pw, ph = float(doc_w), float(doc_h)
             commands.append(('file.placeEmbedded', {
                 'path': str(asset),
                 'center': place_center,
                 'scale': place_scale,
-                # 自动抠主体需要像素层执行 layer.removeBackground，仍生成非破坏可编辑图层蒙版
                 'smartObject': not use_subject_cutout,
             }))
             if use_subject_cutout:
-                commands.append(('layer.removeBackground', {'sampleAllLayers': False, 'refine': True}))
+                commands.extend(_corner_magic_wand_cutout_commands(place_center[0], place_center[1], pw, ph, doc_w, doc_h))
             else:
                 commands.append(('select.rect', {'x': x, 'y': y, 'width': w, 'height': h, 'ellipse': False}))
                 if feather > 0:
@@ -1543,6 +1742,13 @@ class DesignToolRegistry:
                 output_path=args.get('output_path'),
                 snapshot_label=f'生成式填充({len(created_layers)}版本)',
             )
+            active_bounds = self._verify_cutout_or_fallback(
+                doc_path=args.get('output_path') or doc_path,
+                layer_name=created_layers[0],
+                want_cutout=use_subject_cutout,
+                rect=(x, y, w, h),
+                expected_size=first_expected,
+            )
         finally:
             # 桌面 Bridge 已通过粘贴内嵌进文档，立即清理沙盒临时图节约磁盘空间
             if self.backend.is_bridge and self.backend._bridge is not None and self.backend._bridge.kind == 'desktop':
@@ -1557,14 +1763,15 @@ class DesignToolRegistry:
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
             'rect': [x, y, w, h],
+            'layer_bounds': active_bounds,
             'variants_created': created_layers,
             'active_variant': created_layers[0],
             'non_destructive': True,
         }
         if api_mode == 'generations':
             payload['tip'] = (
-                '已生成独立带蒙版图层（已完成主体抠图去方框）。若原画布存在独立旧主体层请用 set_layer_props(visible=false) 隐藏，'
-                '如需微调明暗/大小请直接改已生成图层，切勿再次重调生图。'
+                '已生成独立带蒙版图层（已用四角魔棒抠出主体透明底并校验尺寸）。若原画布存在独立旧主体层请用 set_layer_props(visible=false) 隐藏，'
+                '无需再次调 semantic_matte 或重调生图。'
                 if use_subject_cutout
                 else '已生成独立带蒙版图层。若原画布存在独立旧主体层请用 set_layer_props(visible=false) 隐藏，切勿再次重调生图。'
             )
@@ -1688,15 +1895,39 @@ class DesignToolRegistry:
         }
 
     def _semantic_matte(self, args: dict[str, Any]) -> dict[str, Any]:
+        doc_path = args.get('document_path')
         target = str(args['target'])
         refine_radius = float(args.get('refine_radius', 4.0))
         decontaminate = bool(args.get('decontaminate', False))
         decontam_amount = float(args.get('decontaminate_amount', 75.0))
         commands: list[tuple[str, dict[str, Any]]] = []
+        pre_info: dict[str, Any] | None = None
+        target_entry: dict[str, Any] | None = None
+        auto_rasterized = False
+
+        if target == 'remove_background':
+            try:
+                pre_info = self.backend.inspect(doc_path)
+                pre_layers = pre_info.get('layers') or []
+                if args.get('layer') is not None:
+                    target_entry = _find_layer_entry(pre_layers, args['layer'])
+                else:
+                    target_entry = next((l for l in pre_layers if isinstance(l, dict) and l.get('selected')), None)
+            except Exception:
+                pre_info = None
+                target_entry = None
+
         if args.get('layer') is not None:
             commands.append(('layer.select', {'layer': args['layer']}))
 
         if target == 'remove_background':
+            # 智能对象层无法直接执行 layer.removeBackground，先自动栅格化避免报错和额外往返
+            if target_entry and (
+                str(target_entry.get('kind') or '').lower().startswith('smart')
+                or target_entry.get('smartSource') is not None
+            ):
+                commands.append(('layer.rasterize.layer', {}))
+                auto_rasterized = True
             params: dict[str, Any] = {'sampleAllLayers': False, 'refine': refine_radius > 0}
             if args.get('layer') is not None:
                 params['layer'] = args['layer']
@@ -1734,15 +1965,63 @@ class DesignToolRegistry:
 
         exec_res = self.backend.execute_commands(
             commands,
-            document_path=args.get('document_path'),
+            document_path=doc_path,
             output_path=args.get('output_path'),
             snapshot_label=f'语义抠图({target})',
         )
+        fallback_used = False
+        result_bounds: list[int] | None = None
+        if target == 'remove_background' and pre_info is not None:
+            try:
+                out_doc = args.get('output_path') or doc_path
+                after_info = self.backend.inspect(out_doc)
+                lookup_ref = args.get('layer') if args.get('layer') is not None else (target_entry.get('name') if target_entry else None)
+                after_entry = _find_layer_entry(after_info.get('layers') or [], lookup_ref)
+                pre_bounds = target_entry.get('bounds') if target_entry else None
+                exp_w = float(pre_bounds[2]) if isinstance(pre_bounds, list) and len(pre_bounds) == 4 and pre_bounds[2] > 0 else float(pre_info['width']) * 0.5
+                exp_h = float(pre_bounds[3]) if isinstance(pre_bounds, list) and len(pre_bounds) == 4 and pre_bounds[3] > 0 else float(pre_info['height']) * 0.5
+                if after_entry and isinstance(after_entry.get('bounds'), list):
+                    result_bounds = after_entry['bounds']
+                # 防呆：若内置启发式 removeBackground 把主体坍缩成极小点（如 6×6 px），自动撤销改用四角魔棒抠底
+                if after_entry and _bounds_collapsed(result_bounds, exp_w, exp_h) and exec_res.get('snapshot_id'):
+                    self.backend.undo_snapshot(exec_res['snapshot_id'])
+                    bx = float(pre_bounds[0]) if isinstance(pre_bounds, list) and len(pre_bounds) == 4 else 0.0
+                    by = float(pre_bounds[1]) if isinstance(pre_bounds, list) and len(pre_bounds) == 4 else 0.0
+                    fb_cmds: list[tuple[str, dict[str, Any]]] = []
+                    if args.get('layer') is not None:
+                        fb_cmds.append(('layer.select', {'layer': args['layer']}))
+                    if auto_rasterized:
+                        fb_cmds.append(('layer.rasterize.layer', {}))
+                    fb_cmds.extend(_corner_magic_wand_cutout_commands(
+                        bx + exp_w / 2.0,
+                        by + exp_h / 2.0,
+                        exp_w,
+                        exp_h,
+                        int(pre_info['width']),
+                        int(pre_info['height']),
+                    ))
+                    exec_res = self.backend.execute_commands(
+                        fb_cmds,
+                        document_path=doc_path,
+                        output_path=args.get('output_path'),
+                        snapshot_label='语义抠图(四角魔棒回退)',
+                    )
+                    fallback_used = True
+                    rechecked = self.backend.inspect(out_doc)
+                    after_entry2 = _find_layer_entry(rechecked.get('layers') or [], lookup_ref)
+                    if after_entry2 and isinstance(after_entry2.get('bounds'), list):
+                        result_bounds = after_entry2['bounds']
+            except Exception:
+                pass
+
         return {
             'mode': exec_res['mode'],
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
             'target': target,
+            'auto_rasterized': auto_rasterized,
+            'magic_wand_fallback': fallback_used,
+            'layer_bounds': result_bounds,
             'editable_mask_preserved': True,
             'steps_executed': len(commands),
         }

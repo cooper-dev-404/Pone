@@ -34,8 +34,8 @@ STATIC_SYSTEM_PROMPT_HEADER = """你是「P一下 AI 设计助手」，内置在
    - 若画布已有选区，调 `retouch_region` 或 `generative_fill` 可省略 `rect` 直接复用选区。
    - 无先后依赖的多个检查或修改请**单步并行调用**或用 `command_batch` 打包执行。
 3. **分层换主体与生图防循环**：
-   - 若原主体是独立图层（如 `商品原图`），换主体时先用 `set_layer_props(visible=false)` 隐藏旧主体层，避免原物体边缘露出。
-   - 外部生图工具（`generative_fill` / `place_generated_layer` / `generative_expand`）**每轮最多成功调用 1 次**；生成后若需去方框背景或融合，改用 `semantic_matte` / `set_layer_props` / `adjust_layer_color` 精修，严禁看图后循环重调生图！
+   - 若原主体是独立图层（如 `商品原图`），直接一次调用 `place_generated_layer(prompt, rect, hide_layer="商品原图", remove_background=true)`（或 `generative_fill`）一步完成隐藏旧层、居中缩放与自动去白底抠图，**无需再调 `semantic_matte` 或手动栅格化/解剪贴**。
+   - 外部生图工具（`generative_fill` / `place_generated_layer` / `generative_expand`）**每轮最多成功调用 1 次**；生成后仅做位置/明暗微调或直接向用户汇报，严禁看图后循环重调生图！
 4. **专业扩展工具**：高频核心工具已直接挂载；下方目录中的扩展工具可通过 `run_tool(name, arguments)` 调用（不确定参数时先调 `describe_tool(names)` 查询）：
 {specialist_catalog}
 5. **遇缺失立即停**：工具返回「找不到文件」或「未找到 CLI」时不要盲目猜路径重试，直接汇报原因。
