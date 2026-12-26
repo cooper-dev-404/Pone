@@ -302,6 +302,7 @@ class OpenAICompatClient:
         finish_reason = ''
         usage: dict[str, Any] = {}
         resolved_model = model
+        saw_done = damaged = False
 
         for raw_line in resp:
             if cancel_event is not None and cancel_event.is_set():
@@ -312,10 +313,15 @@ class OpenAICompatClient:
                 continue
             body = line[5:].strip()
             if body == '[DONE]':
+                saw_done = True
                 break
             try:
                 chunk = json.loads(body)
             except json.JSONDecodeError:
+                damaged = True
+                continue
+            if not isinstance(chunk, dict) or chunk.get('error'):
+                damaged = True
                 continue
             if chunk.get('model'):
                 resolved_model = str(chunk['model'])
@@ -337,7 +343,14 @@ class OpenAICompatClient:
                 content_parts.append(piece)
                 on_delta('content', piece)
             for tc in delta.get('tool_calls') or []:
-                idx = int(tc.get('index', 0))
+                if not isinstance(tc, dict) or not isinstance(tc.get('function', {}), dict):
+                    damaged = True
+                    continue
+                try:
+                    idx = int(tc.get('index', 0))
+                except (TypeError, ValueError):
+                    damaged = True
+                    continue
                 slot = tool_acc.setdefault(idx, {
                     'id': '',
                     'type': 'function',
@@ -351,6 +364,9 @@ class OpenAICompatClient:
                 if fn.get('arguments'):
                     slot['function']['arguments'] += str(fn['arguments'])
 
+        # 流中断时部分参数也可能碰巧是合法 JSON，不能据此执行编辑。
+        if finish_reason != 'cancelled' and (damaged or not (finish_reason or saw_done)):
+            finish_reason = 'incomplete'
         tool_calls = [tool_acc[k] for k in sorted(tool_acc)]
         return ChatTurnResult(
             content=''.join(content_parts),

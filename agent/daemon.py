@@ -532,7 +532,7 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
 
             if path == '/api/approve':
                 try:
-                    res = runtime.orchestrator.resolve_approval(str(body['approval_id']), bool(body['approved']))
+                    res = runtime.orchestrator.resolve_approval(str(body['approval_id']), body['approved'])
                     self._send_json(HTTPStatus.OK, res)
                 except Exception as err:
                     self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(err)})
@@ -583,7 +583,7 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
                         session_id=body.get('session_id'),
                         context=body.get('context') if isinstance(body.get('context'), dict) else None,
                         emit=lambda ev, data: events.put((ev, data)),
-                        auto_approve=bool(body.get('auto_approve', False)),
+                        auto_approve=body.get('auto_approve') is True,
                     )
                 except Exception as err:
                     append_daemon_log('ERROR', f'/api/chat error: {err}')
@@ -602,7 +602,7 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
                     streamed_in_step = False
                 elif ev == 'delta' and data.get('kind') == 'content' and data.get('text'):
                     streamed_in_step = True
-                elif ev == 'done' and streamed_in_step:
+                elif ev == 'done' and streamed_in_step and data.get('stop_reason') != 'incomplete':
                     data = {**data, 'full_reply': data.get('reply', ''), 'reply': ''}
                 frame = f'event: {ev}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n'.encode('utf-8')
                 try:

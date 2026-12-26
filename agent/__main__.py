@@ -10,6 +10,15 @@ from .daemon import AgentRuntime, build_http_server
 from .mcp_server import generate_mcp_client_config
 
 
+def _confirm_tool(name: str, arguments: dict, reason: str) -> bool:
+    print(f'\n{name}  {reason}')
+    print(json.dumps(arguments, ensure_ascii=False, indent=2))
+    try:
+        return input('确认执行？[y/N] ').strip().lower() in ('y', 'yes', '是')
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog='python3 -m agent',
@@ -85,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_id=session_id,
                 context={'document_path': args.doc} if args.doc else None,
                 auto_approve=args.auto_approve,
+                confirm=_confirm_tool,
             )
             session_id = res['session_id']
             print(f'\nP一下> {res["reply"]}')

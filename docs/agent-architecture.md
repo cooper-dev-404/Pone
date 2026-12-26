@@ -68,7 +68,7 @@
 1. **Prefix Cache 最大化**：System Prompt、核心工具定义按固定顺序序列化在消息前缀，不把动态时间或易变文档 JSON 插在系统提示词里，使 DeepSeek 多轮工具调用稳定命中缓存。
 2. **按需视觉调用**：只有当工具 `canvas_observe` 被触发（首次看无分层素材、找瑕疵/主体像素坐标、交付前审图）时才调用 VLM，且渲染图默认限制在 `<= 1024px`。
 3. **批量事务执行**：鼓励模型使用 `command_batch` 一次提交多条引擎命令，减少 LLM 往返轮次。
-4. **四层动态预算与死循环熔断**：每轮会话实时记录 `prompt_tokens`、`cache_hit_tokens`、`completion_tokens` 与估算人民币费用；以「进度感知死循环熔断（连续失败 2/3 次、同参无进展重复 2 次立即拦截）+ 宽松安全天花板（默认 30 步、费用护栏 ¥0.80）+ 接近预算温和收敛提示 + 轮内工作记忆检查点压缩（≥8 步长链条自动折叠早期步骤）」取代小步数硬截断，超限时输出检查点支持回复「继续」无缝接力。
+4. **单轮预算**。默认最多规划 30 步，估算费用上限为 0.80 元。每次发起规划、分派工具前都会检查本轮累计费用。估算依赖规划和视觉模型返回的用量，无法预知在途请求费用，也不包含外部图片服务的实际账单。外部生图工具每轮最多成功一次，一次工具调用可能请求多个版本。
 
 ---
 
@@ -157,7 +157,8 @@ Pone/
 │   ├── milestone4_ops.py           # 纯标准库 PNG 蒙版编码、扩图锚点与光色配方
 │   ├── model_client.py             # OpenAI 兼容客户端（DeepSeek 缓存 + VLM + 生图/重绘）
 │   ├── orchestrator.py             # See→Plan→Act→Verify 编排循环、审批与 SSE 事件
-│   └── tools_registry.py           # 26 个全能设计工具 + 硬校验逻辑
+│   ├── turn_harness.py             # 调用协议、重试与单轮执行限制
+│   └── tools_registry.py           # 28 个设计工具与审批规则
 ├── app/
 │   ├── P一下-MCP.command            # 外部智能体一键 MCP stdio 入口
 │   ├── P一下-助手.command           # 启动本地助手服务并在浏览器打开控制台
@@ -166,6 +167,7 @@ Pone/
 ├── docs/
 │   └── agent-architecture.md       # 本文档
 └── tests/
+    ├── test_turn_harness.py        # 无需引擎与 API Key 的离线回放
     └── test_agent.py               # 真实引擎（Headless + TCP Bridge + MCP + 里程碑 1~4）集成测试
 ```
 
@@ -174,3 +176,27 @@ Pone/
 - **里程碑 2（工程通过）**：DeepSeek 主脑 + 低价开源 VLM 视觉工具路由 + `See → Plan → Act → Verify` 编排、审批门禁、会话快照与本地 HTTP/SSE 守护进程。
 - **里程碑 3（工程与 Rust 编译通过，待 Mac 实机补验）**：原生 egui「AI 助手」面板与 Control Server 自启动已合入 `app/editor-ui/photocraft-0.23.1.patch` 与 `build-macos.sh`。
 - **里程碑 4（工程通过）**：生成式填充与多版本切换、生成式扩图、语义主体/天空抠图与去边色、高保真超分辨率、智能光色可回改调整层与品牌规范记忆全部通过真实引擎回归。
+
+## 7. 工具执行与回放测试
+
+同一会话只允许一轮任务在运行。模型返回的一批工具请求按顺序执行。直接调用和通过 `run_tool` 调用共享审批、计数与去重逻辑。
+
+- **协议与恢复**。补齐同一批中缺失或重复的调用 ID。参数不是对象、缺少必填项或批处理格式错误时，将错误反馈给模型。同批其他有效请求仍可执行。流式响应中断且未收到结束标记时，整批工具均不执行。持久化历史从用户消息开始截取，避免从工具结果中间恢复。
+- **审批与停止**。终端交互模式逐条询问高风险操作。默认拒绝，只有明确确认才执行。没有审批回调或事件监听者时直接拒绝。若明确开启自动审批，沿用配置。取消会阻止后续调用，已经进入引擎的操作可能仍会完成。
+- **重试**。一次成功写入会重置只读请求的重复计数。连续新建同一文字层时，只读检查不解除去重，成功撤销或其他写入后可重新创建。连续两批所有请求都因参数、审批或执行限制未能进入工具时停止，避免空转。
+- **结果**。`done` 事件与 `run_turn` 结果提供 `turn_cost_cny` 和 `stop_reason`。正常结束为 `completed`，其余情况为 `cancelled`、`step_limit`、`cost_limit`、`no_progress` 或 `incomplete`。用 `tool_trace` 的 `step` 和 `tool_call_id` 对照实际结果。正常结束只代表规划器结束本轮，逐项成功与否以 `ok` 为准。
+
+### 本地复现
+
+在仓库根目录运行离线回放。测试使用固定的规划响应代替联网模型，检查工具分派次数、确认与拒绝、消息配对、快照、预算及恢复。修改编排逻辑时，可以在 [test_turn_harness.py](../tests/test_turn_harness.py) 用 `batch(call(...), ...)` 描述新场景。GitHub Actions 对相关 PR 运行同一命令。
+
+```sh
+python3 -m unittest discover -s tests -p test_turn_harness.py -v
+```
+
+完整回归还需要 [PhotoCraft CLI 0.23.1](https://github.com/storytold/photocraft/releases/tag/v0.23.1)。将 `LAYERLIGHT_CLI` 指向该可执行文件。下列命令检查版本并隔离测试状态。未安装 CLI 时直接运行 unittest 会跳过引擎集成测试。
+
+```sh
+"${LAYERLIGHT_CLI:?请指定 photocraft-cli 路径}" --version | grep -F 'photocraft-cli 0.23.1' &&
+LAYERLIGHT_HOME="$(mktemp -d)" python3 -m unittest discover -s tests -v
+```

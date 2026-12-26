@@ -23,6 +23,7 @@ from .context_opt import (
 )
 from .model_client import OpenAICompatClient, UsageStats
 from .tools_registry import DesignToolRegistry
+from .turn_harness import TurnGuard, normalize_calls, parse_call
 
 
 # 固定在首条消息的系统提示词模板：不含动态时间戳，确保 DeepSeek Disk KV-Cache 高命中率。
@@ -44,16 +45,9 @@ STATIC_SYSTEM_PROMPT_HEADER = """你是「P一下 AI 设计助手」，内置在
 6. **极简中文汇报**：完成后仅用 3~5 行清晰中文总结改了哪层、校验告警与撤销方式，不复述冗长过程。
 """
 
+ConfirmTool = Callable[[str, dict[str, Any], str], bool]
+
 MAX_PERSISTED_UI_ITEMS = 80
-IMAGE_GEN_TOOLS = frozenset({'generative_fill', 'generative_expand', 'place_generated_layer'})
-READ_ONLY_TOOLS = frozenset({'doc_summary', 'render_preview', 'canvas_observe', 'check_fonts', 'check_links', 'list_presets', 'brand_kit_get', 'describe_tool', 'command_search'})
-MAX_IMAGE_GEN_SUCCESS_PER_TURN = 1
-MAX_VISION_OBSERVE_PER_TURN = 2
-MAX_COMMAND_SEARCH_PER_TURN = 3
-MAX_COMMAND_BATCH_PER_TURN = 6
-MAX_CONSECUTIVE_PAID_FAILURES = 2
-MAX_CONSECUTIVE_LOCAL_FAILURES = 3
-MAX_DUPLICATE_CALL_REPEATS = 2
 DOC_PATH_AUTO_FILL_TOOLS = frozenset({
     'doc_summary', 'render_preview', 'canvas_observe', 'edit_text_layer',
     'create_text_layer', 'resize_canvas',
@@ -163,7 +157,7 @@ class AgentOrchestrator:
                     'estimated_cost_cny': session.usage.estimated_cost_cny,
                     'calls': session.usage.calls,
                 },
-                'messages': session.messages[-80:],
+                'messages': _history_tail(session.messages),
                 'ui_items': session.ui_items[-MAX_PERSISTED_UI_ITEMS:],
             }
             target = self._session_file(session.session_id)
@@ -188,6 +182,7 @@ class AgentOrchestrator:
                     msgs[0] = {'role': 'system', 'content': self._system_prompt}
                 else:
                     msgs.insert(0, {'role': 'system', 'content': self._system_prompt})
+                msgs = _history_tail(msgs)
                 _close_dangling_tool_calls(msgs)
             u = raw.get('usage') if isinstance(raw.get('usage'), dict) else {}
             usage = UsageStats(
@@ -302,11 +297,34 @@ class AgentOrchestrator:
     def resolve_approval(self, approval_id: str, approved: bool) -> dict[str, Any]:
         with self._lock:
             item = self._approvals.get(approval_id)
-            if not item:
+            if not item or item.event.is_set():
                 raise KeyError(f'未找到待审批项：{approval_id}')
-            item.approved = bool(approved)
+            if not isinstance(approved, bool):
+                raise ValueError('approved 必须是布尔值。')
+            item.approved = approved
             item.event.set()
             return {'approval_id': approval_id, 'approved': item.approved}
+
+    def _request_approval(
+        self, session: AgentSession, name: str, arguments: dict[str, Any], reason: str,
+        emit: Callable[[str, dict[str, Any]], None], cancel_ev: threading.Event,
+    ) -> bool:
+        approval = PendingApproval(
+            approval_id=f'apr-{secrets.token_hex(6)}', session_id=session.session_id,
+            tool_name=name, arguments=arguments, reason=reason, created_at=time.time(),
+        )
+        with self._lock:
+            if cancel_ev.is_set():
+                return False
+            self._approvals[approval.approval_id] = approval
+        try:
+            emit('approval_required', {
+                'approval_id': approval.approval_id, 'tool': name, 'arguments': arguments, 'reason': reason,
+            })
+            return approval.event.wait(timeout=300.0) and bool(approval.approved)
+        finally:
+            with self._lock:
+                self._approvals.pop(approval.approval_id, None)
 
     def run_turn(
         self,
@@ -315,6 +333,7 @@ class AgentOrchestrator:
         context: dict[str, Any] | None = None,
         emit: Callable[[str, dict[str, Any]], None] | None = None,
         auto_approve: bool = False,
+        confirm: ConfirmTool | None = None,
     ) -> dict[str, Any]:
         def _emit(event_type: str, data: dict[str, Any]) -> None:
             if emit is not None:
@@ -323,15 +342,21 @@ class AgentOrchestrator:
         session = self.get_or_create_session(session_id)
         cancel_ev = threading.Event()
         with self._lock:
+            if session.session_id in self._cancel_events:
+                raise RuntimeError('当前会话正在执行任务，请等待结束或先停止。')
             self._cancel_events[session.session_id] = cancel_ev
 
         try:
-            return self._run_turn_inner(session, user_message, context, _emit, emit is not None, auto_approve, cancel_ev)
+            return self._run_turn_inner(
+                session, user_message, context, _emit, emit is not None, auto_approve, cancel_ev, confirm,
+            )
         finally:
-            with self._lock:
-                if self._cancel_events.get(session.session_id) is cancel_ev:
+            try:
+                _close_dangling_tool_calls(session.messages)
+                self._save_session(session)
+            finally:
+                with self._lock:
                     self._cancel_events.pop(session.session_id, None)
-            self._save_session(session)
 
     def _collect_live_canvas_outline(self, session: AgentSession, ctx: dict[str, Any]) -> str | None:
         """在实时 Bridge 模式下自动内联 ≤30 层画布微摘要，并用 doc_revision 防切页/手动修改后的脏上下文。"""
@@ -371,6 +396,7 @@ class AgentOrchestrator:
         streaming_enabled: bool,
         auto_approve: bool,
         cancel_ev: threading.Event,
+        confirm: ConfirmTool | None,
     ) -> dict[str, Any]:
         ctx = context or {}
         if ctx.get('document_path'):
@@ -431,24 +457,22 @@ class AgentOrchestrator:
         tool_trace: list[dict[str, Any]] = []
         final_text = ''
         cancelled = False
-        budget_stopped = False
-        image_gen_success_count = 0
-        vision_observe_count = 0
-        command_search_count = 0
-        command_batch_count = 0
-        consecutive_failures: dict[str, int] = {}
-        recent_signatures: dict[str, int] = {}
+        stop_reason = 'completed'
+        stalled_batches = 0
+        guard = TurnGuard()
         turn_start_cost = session.usage.estimated_cost_cny
         max_steps = max(1, int(self.config.max_steps_per_turn))
         max_turn_cost = max(0.05, float(getattr(self.config, 'max_turn_cost_cny', 0.80)))
+
+        def cost_limit_reached() -> bool:
+            return round(session.usage.estimated_cost_cny - turn_start_cost, 6) >= max_turn_cost
 
         for step in range(1, max_steps + 1):
             if cancel_ev.is_set():
                 cancelled = True
                 break
-            turn_cost = round(session.usage.estimated_cost_cny - turn_start_cost, 6)
-            if turn_cost >= max_turn_cost:
-                budget_stopped = True
+            if cost_limit_reached():
+                stop_reason = 'cost_limit'
                 break
             # 长链条（≥6 步）触发轮内工作记忆检查点压缩，防止长上下文膨胀与注意力漂移
             if step >= 6 and step % 3 == 0:
@@ -474,13 +498,19 @@ class AgentOrchestrator:
                 final_text = (turn.content + '\n\n（已停止生成）').strip() if turn.content else '已停止生成。'
                 break
 
+            if turn.finish_reason == 'incomplete' or (
+                turn.tool_calls and turn.finish_reason not in ('', 'tool_calls', 'stop', 'function_call')
+            ):
+                stop_reason = 'incomplete'
+                break
+            calls = normalize_calls(turn.tool_calls)
             assistant_msg: dict[str, Any] = {'role': 'assistant', 'content': turn.content or ''}
-            if turn.tool_calls:
-                assistant_msg['tool_calls'] = turn.tool_calls
+            if calls:
+                assistant_msg['tool_calls'] = calls
             session.messages.append(assistant_msg)
             session.updated_at = time.time()
 
-            if not turn.tool_calls:
+            if not calls:
                 final_text = turn.content
                 break
 
@@ -492,291 +522,145 @@ class AgentOrchestrator:
             elif turn_cost >= max_turn_cost * 0.8:
                 budget_notice = f'本轮估算费用已达 ¥{turn_cost:.3f}（接近预算上限 ¥{max_turn_cost:.2f}），请立即收敛并向用户汇报。'
 
-            for tc in turn.tool_calls:
+            trace_start = len(tool_trace)
+            for tc in calls:
+                tool_name = tc['function']['name']
+                parsed_args: dict[str, Any] = {}
+
+                def record(payload: dict[str, Any], *, ok: bool = False, model_result: Any = None) -> None:
+                    entry = {'tool': tool_name, 'args': parsed_args, 'ok': ok, 'tool_call_id': tc['id'], 'step': step}
+                    if ok:
+                        entry['result'] = payload
+                    else:
+                        entry.update(payload)
+                    tool_trace.append(entry)
+                    feedback = payload if model_result is None else model_result
+                    if budget_notice and isinstance(feedback, dict):
+                        feedback = {**feedback, '_budget_notice': budget_notice}
+                    content = compact_json(feedback)
+                    session.messages.append({'role': 'tool', 'tool_call_id': tc['id'], 'content': content})
+                    session.ui_items.append({
+                        'kind': 'tool', 'tool': tool_name, 'ok': ok, 'detail': content[:400],
+                        'variants': payload.get('variants_created'),
+                    })
+                    _emit('tool_result', {'tool': tool_name, 'ok': ok, 'result': payload, 'tool_call_id': tc['id']})
+
                 if cancel_ev.is_set():
-                    cancelled = True
-                    break
-                tc_id = tc.get('id') or f'call-{secrets.token_hex(4)}'
-                fn = tc.get('function') or {}
-                raw_tool_name = str(fn.get('name') or '')
-                raw_args = fn.get('arguments') or '{}'
-                try:
-                    parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                except json.JSONDecodeError as err:
-                    tool_output = {'error': f'工具参数 JSON 解析失败：{err}'}
-                    _emit('tool_result', {'tool': raw_tool_name, 'ok': False, 'result': tool_output})
-                    session.messages.append({
-                        'role': 'tool',
-                        'tool_call_id': tc_id,
-                        'content': compact_json(tool_output),
-                    })
+                    record({'cancelled': True, 'message': '用户已停止本次生成。'})
                     continue
-
-                # 渐进披露元工具 1：run_tool 透明解包（先解包再识别 describe_tool，彻底避免 run_tool(name="describe_tool") 报错）
-                tool_name = raw_tool_name
-                if raw_tool_name == 'run_tool':
-                    tool_name = str(parsed_args.get('name') or '').strip()
-                    inner = parsed_args.get('arguments')
-                    parsed_args = dict(inner) if isinstance(inner, dict) else {}
-
-                # 渐进披露元工具 2：describe_tool（只读零风险，直接返回精简参数定义）
-                if tool_name == 'describe_tool':
-                    names = parsed_args.get('names') or []
-                    if isinstance(names, str):
-                        names = [names]
-                    desc_res = self.registry.describe_tools([str(n) for n in names])
-                    tool_trace.append({'tool': 'describe_tool', 'args': parsed_args, 'ok': True, 'result': desc_res})
-                    _emit('tool_call', {'tool': 'describe_tool', 'arguments': parsed_args})
-                    _emit('tool_result', {'tool': 'describe_tool', 'ok': True, 'result': desc_res})
-                    session.messages.append({
-                        'role': 'tool',
-                        'tool_call_id': tc_id,
-                        'content': compact_json(desc_res),
-                    })
+                # 同一批中的视觉调用也会产生用量，每次审批和执行前重新计算。
+                if cost_limit_reached():
+                    record({'blocked': True, 'error': '本轮估算费用已达到上限，未执行此工具。'})
                     continue
-
-                if (
-                    session.active_document
-                    and 'document_path' not in parsed_args
-                    and tool_name in DOC_PATH_AUTO_FILL_TOOLS
-                    and not self.registry.backend.is_bridge
-                ):
-                    parsed_args['document_path'] = session.active_document
-
-                # 防循环硬熔断 1：外部生图工具每轮最多成功调用 1 次（防止审图后无限重绘扣费）
-                is_external_img_gen = (
-                    tool_name in IMAGE_GEN_TOOLS
-                    and str(parsed_args.get('engine') or 'auto') != 'content_aware'
-                )
-                if is_external_img_gen and image_gen_success_count >= MAX_IMAGE_GEN_SUCCESS_PER_TURN:
-                    block_payload = {
-                        'blocked': True,
-                        'error': '本轮已成功调用 1 次外部生图并置入图层，为避免重复扣费与死循环，禁止同轮再次重新生图。',
-                        'hint': '请直接基于已生成图层精修（如用 set_layer_props 隐藏旧主体层、或用 adjust_layer_color 统一色调），然后直接向用户汇报结果。',
-                    }
-                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'blocked': True, 'error': block_payload['error']})
-                    _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': block_payload})
-                    session.messages.append({
-                        'role': 'tool',
-                        'tool_call_id': tc_id,
-                        'content': compact_json(block_payload),
-                    })
-                    continue
-
-                # 防循环硬熔断 2：连续失败熔断（付费外部工具连续失败 2 次 / 本地工具连续失败 3 次立即停止重试）
-                fail_limit = MAX_CONSECUTIVE_PAID_FAILURES if is_external_img_gen else MAX_CONSECUTIVE_LOCAL_FAILURES
-                if consecutive_failures.get(tool_name, 0) >= fail_limit:
-                    block_payload = {
-                        'blocked': True,
-                        'doom_loop': True,
-                        'error': f'工具 {tool_name} 已连续失败 {consecutive_failures[tool_name]} 次，已触发死循环熔断，停止盲目重试。',
-                        'hint': '请直接向用户说明刚才报错的具体原因与建议操作（不要再反复尝试同一个失败工具）。',
-                    }
-                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'blocked': True, 'error': block_payload['error']})
-                    _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': block_payload})
-                    session.messages.append({
-                        'role': 'tool',
-                        'tool_call_id': tc_id,
-                        'content': compact_json(block_payload),
-                    })
-                    continue
-
-                # 防循环硬熔断 3：相同工具与完全相同参数在画布未变化时重复调用
-                call_sig = f'{tool_name}:{compact_json(parsed_args)}'
-                if recent_signatures.get(call_sig, 0) >= MAX_DUPLICATE_CALL_REPEATS:
-                    block_payload = {
-                        'blocked': True,
-                        'doom_loop': True,
-                        'error': f'工具 {tool_name} 使用完全相同的参数已重复调用 {recent_signatures[call_sig]} 次且画布未推进，已自动拦截。',
-                        'hint': '请改变策略或直接向用户汇报当前状态。',
-                    }
-                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'blocked': True, 'error': block_payload['error']})
-                    _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': block_payload})
-                    session.messages.append({
-                        'role': 'tool',
-                        'tool_call_id': tc_id,
-                        'content': compact_json(block_payload),
-                    })
-                    continue
-
-                # 防循环硬熔断 4：视觉看图每轮最多 2 次（修改前定位 1 次 + 修改后验收 1 次）
-                if tool_name == 'canvas_observe' and vision_observe_count >= MAX_VISION_OBSERVE_PER_TURN:
-                    block_payload = {
-                        'blocked': True,
-                        'error': f'本轮已看图 {vision_observe_count} 次，达到单轮上限。请直接根据已有观察完成调整或向用户汇报当前结果。',
-                    }
-                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'blocked': True, 'error': block_payload['error']})
-                    _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': block_payload})
-                    session.messages.append({
-                        'role': 'tool',
-                        'tool_call_id': tc_id,
-                        'content': compact_json(block_payload),
-                    })
-                    continue
-
-                # 防循环硬熔断 5：禁止反复查命令 / 零散拼装底层 command_batch 消耗 20+ 步
-                if tool_name == 'command_search' and command_search_count >= MAX_COMMAND_SEARCH_PER_TURN:
-                    block_payload = {
-                        'blocked': True,
-                        'doom_loop': True,
-                        'error': f'本轮已检索引擎命令 {command_search_count} 次，达到上限。',
-                        'hint': '常见画布/文字/图层操作请直接使用常驻高阶工具（resize_canvas / edit_text_layer / create_text_layer / set_layer_props / place_generated_layer），无需再查底层命令。',
-                    }
-                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'blocked': True, 'error': block_payload['error']})
-                    _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': block_payload})
-                    session.messages.append({
-                        'role': 'tool',
-                        'tool_call_id': tc_id,
-                        'content': compact_json(block_payload),
-                    })
-                    continue
-
-                if tool_name == 'command_batch' and command_batch_count >= MAX_COMMAND_BATCH_PER_TURN:
-                    block_payload = {
-                        'blocked': True,
-                        'doom_loop': True,
-                        'error': f'本轮已调用底层 command_batch {command_batch_count} 次，达到单轮上限。',
-                        'hint': '请改用高阶常驻工具（resize_canvas / edit_text_layer / create_text_layer / set_layer_props）一步完成，或直接向用户汇报当前进展。',
-                    }
-                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'blocked': True, 'error': block_payload['error']})
-                    _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': block_payload})
-                    session.messages.append({
-                        'role': 'tool',
-                        'tool_call_id': tc_id,
-                        'content': compact_json(block_payload),
-                    })
-                    continue
-
-                recent_signatures[call_sig] = recent_signatures.get(call_sig, 0) + 1
-                _emit('tool_call', {'tool': tool_name, 'arguments': parsed_args})
-
-                needs_confirm, reason = self.registry.needs_confirmation(tool_name, parsed_args)
-                if needs_confirm and not auto_approve:
-                    approval = PendingApproval(
-                        approval_id=f'apr-{secrets.token_hex(6)}',
-                        session_id=session.session_id,
-                        tool_name=tool_name,
-                        arguments=parsed_args,
-                        reason=reason,
-                        created_at=time.time(),
-                    )
-                    with self._lock:
-                        self._approvals[approval.approval_id] = approval
-                    _emit('approval_required', {
-                        'approval_id': approval.approval_id,
-                        'tool': tool_name,
-                        'arguments': parsed_args,
-                        'reason': reason,
-                    })
-                    approved = approval.event.wait(timeout=300.0) and bool(approval.approved)
-                    with self._lock:
-                        self._approvals.pop(approval.approval_id, None)
-                    if cancel_ev.is_set():
-                        cancelled = True
-                        tool_output = {'cancelled': True, 'message': '用户已停止本次生成。'}
-                        tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'cancelled': True})
-                        _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': tool_output})
-                        session.messages.append({
-                            'role': 'tool',
-                            'tool_call_id': tc_id,
-                            'content': compact_json(tool_output),
-                        })
-                        break
-                    if not approved:
-                        tool_output = {'cancelled': True, 'message': '用户取消了此高风险操作。'}
-                        tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'cancelled': True})
-                        _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': tool_output})
-                        session.messages.append({
-                            'role': 'tool',
-                            'tool_call_id': tc_id,
-                            'content': compact_json(tool_output),
-                        })
-                        continue
 
                 try:
-                    result = self.registry.call(tool_name, parsed_args, usage_sink=session.usage)
-                    consecutive_failures[tool_name] = 0
-                    if tool_name not in READ_ONLY_TOOLS:
-                        recent_signatures.clear()
-                    if is_external_img_gen and isinstance(result, dict) and result.get('engine_used', 'api') == 'api':
-                        image_gen_success_count += 1
-                    if tool_name == 'canvas_observe':
-                        vision_observe_count += 1
-                    if tool_name == 'command_search':
-                        command_search_count += 1
-                    if tool_name == 'command_batch':
-                        command_batch_count += 1
-                    if tool_name == 'doc_summary' and isinstance(result, dict) and isinstance(result.get('layers'), list):
-                        session.last_layer_names = _collect_layer_names(result['layers'])
-                    stripped = _strip_large_blobs(result)
-                    for_llm = offload_large_tool_result(tool_name, stripped)
-                    if isinstance(for_llm, dict) and for_llm.get('offloaded'):
-                        session.offloaded_count += 1
-                    if budget_notice and isinstance(for_llm, dict):
-                        for_llm = dict(for_llm)
-                        for_llm['_budget_notice'] = budget_notice
-                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': True, 'result': stripped})
-                    _emit('tool_result', {'tool': tool_name, 'ok': True, 'result': stripped})
-                    session.ui_items.append({
-                        'kind': 'tool',
-                        'tool': tool_name,
-                        'ok': True,
-                        'detail': compact_json(for_llm)[:400],
-                        'variants': stripped.get('variants_created') if isinstance(stripped, dict) else None,
-                    })
-                    session.messages.append({
-                        'role': 'tool',
-                        'tool_call_id': tc_id,
-                        'content': compact_json(for_llm),
-                    })
-                except Exception as err:
-                    consecutive_failures[tool_name] = consecutive_failures.get(tool_name, 0) + 1
+                    tool_name, parsed_args = parse_call(tc['function'])
+                    if (
+                        session.active_document
+                        and 'document_path' not in parsed_args
+                        and tool_name in DOC_PATH_AUTO_FILL_TOOLS
+                        and not self.registry.backend.is_bridge
+                    ):
+                        parsed_args['document_path'] = session.active_document
                     spec = self.registry.get(tool_name)
-                    req_params = list((spec.input_schema.get('required') or [])) if spec else None
-                    err_payload = enrich_tool_error(
-                        tool_name,
-                        str(err),
-                        args=parsed_args,
-                        layer_names=session.last_layer_names,
-                        required_params=req_params,
-                    )
-                    if budget_notice:
-                        err_payload['_budget_notice'] = budget_notice
-                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'error': str(err)})
-                    _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': err_payload})
-                    session.ui_items.append({
-                        'kind': 'tool',
-                        'tool': tool_name,
-                        'ok': False,
-                        'detail': str(err)[:300],
-                    })
-                    session.messages.append({
-                        'role': 'tool',
-                        'tool_call_id': tc_id,
-                        'content': compact_json(err_payload),
-                    })
-            if cancelled:
-                _close_dangling_tool_calls(session.messages)
-                break
-        else:
-            if not cancelled:
-                budget_stopped = True
+                    if spec is None and tool_name != 'describe_tool':
+                        raise ValueError(f'未知工具：{tool_name}')
+                    if spec:
+                        missing = [k for k in spec.input_schema.get('required', []) if k not in parsed_args]
+                        if missing:
+                            raise ValueError(f'工具 {tool_name} 缺少必填参数：{", ".join(missing)}')
+                    external = self.registry.uses_image_api(tool_name, parsed_args)
+                    signature = f'{tool_name}:{compact_json(parsed_args)}'
+                    blocked = guard.check(tool_name, signature, external)
+                    needs_confirm, reason = (False, '') if blocked else self.registry.needs_confirmation(tool_name, parsed_args)
+                except (ValueError, RecursionError) as err:
+                    record({'error': str(err), 'invalid_arguments': True,
+                            'hint': '请检查参数类型，必要时调用 describe_tool 查询定义。'})
+                    continue
+                if blocked:
+                    record({'blocked': True, 'error': blocked})
+                    continue
 
-        _close_dangling_tool_calls(session.messages)
-        if budget_stopped and not final_text:
-            ok_steps = [t['tool'] for t in tool_trace if t.get('ok')]
-            snaps = [
-                t['result']['snapshot_id']
-                for t in tool_trace
-                if t.get('ok') and isinstance(t.get('result'), dict) and t['result'].get('snapshot_id')
-            ]
-            snap_hint = f'；最近快照 `{snaps[-1]}` 可一键撤销' if snaps else ''
-            final_text = (
-                f'已达到本轮安全执行预算（共执行 {len(tool_trace)} 次工具调用，成功 {len(ok_steps)} 步{snap_hint}）。\n'
-                '当前画布改动已完整保留，你可以直接回复 **「继续」** 从当前状态无缝接力，或指示下一步调整。'
-            )
-        if cancelled and not final_text:
-            final_text = '已停止生成。'
+                _emit('tool_call', {'tool': tool_name, 'arguments': parsed_args, 'tool_call_id': tc['id']})
+                if needs_confirm and auto_approve is not True:
+                    approved = False
+                    if confirm and not cancel_ev.is_set():
+                        approved = confirm(tool_name, parsed_args, reason) is True
+                    elif streaming_enabled:
+                        approved = self._request_approval(session, tool_name, parsed_args, reason, _emit, cancel_ev)
+                    if not approved and not cancel_ev.is_set():
+                        guard.declined.add(signature)
+                        record({'cancelled': True, 'message': '操作未获批准，请勿重复请求。'})
+                        continue
+                if cancel_ev.is_set():
+                    record({'cancelled': True, 'message': '用户已停止本次生成。'})
+                    continue
+
+                guard.started(tool_name, signature)
+                try:
+                    if tool_name == 'describe_tool':
+                        result = self.registry.describe_tools(parsed_args['names'])
+                    else:
+                        result = self.registry.call(tool_name, parsed_args, usage_sink=session.usage)
+                except Exception as err:
+                    guard.failures[tool_name] += 1
+                    record(enrich_tool_error(
+                        tool_name, str(err), args=parsed_args, layer_names=session.last_layer_names,
+                        required_params=list(spec.input_schema.get('required') or []) if spec else None,
+                    ))
+                    continue
+
+                is_undo = tool_name == 'snapshot_undo' and parsed_args.get('action') == 'undo'
+                guard.succeeded(
+                    tool_name, signature, write=is_undo or (spec is not None and spec.risk != 'safe'),
+                    generated=external and result.get('engine_used', 'api') == 'api',
+                )
+                if tool_name == 'doc_summary' and isinstance(result.get('layers'), list):
+                    session.last_layer_names = _collect_layer_names(result['layers'])
+                stripped = _strip_large_blobs(result)
+                for_llm = stripped if tool_name == 'describe_tool' else offload_large_tool_result(tool_name, stripped)
+                if isinstance(for_llm, dict) and for_llm.get('offloaded'):
+                    session.offloaded_count += 1
+                record(stripped, ok=True, model_result=for_llm)
+
+            if cancel_ev.is_set():
+                cancelled = True
+                break
+            if cost_limit_reached():
+                stop_reason = 'cost_limit'
+                break
+            # 允许模型根据错误自纠一次，连续两批都未进入执行则收尾。
+            batch = tool_trace[trace_start:]
+            if all(t.get('blocked') or t.get('invalid_arguments') or t.get('cancelled') for t in batch):
+                stalled_batches += 1
+                if stalled_batches >= 2:
+                    stop_reason = 'no_progress'
+                    break
+            else:
+                stalled_batches = 0
+        else:
+            stop_reason = 'step_limit'
+
+        if cancelled:
+            stop_reason = 'cancelled'
+            final_text = final_text or '已停止生成。'
+        elif stop_reason != 'completed':
+            reason = {
+                'step_limit': '已达到本轮步数上限',
+                'cost_limit': '已达到本轮估算费用上限',
+                'no_progress': '连续两批工具调用未能执行，已停止重试',
+                'incomplete': '模型响应不完整，该批操作未执行',
+            }[stop_reason]
+            successes = [t for t in tool_trace if t['ok']]
+            snapshots = [t['result']['snapshot_id'] for t in successes if t['result'].get('snapshot_id')]
+            final_text = f'{reason}。本轮 {len(tool_trace)} 个工具请求中有 {len(successes)} 个成功。'
+            if stop_reason == 'no_progress':
+                last = tool_trace[-1]
+                final_text += '\n' + (last.get('error') or last.get('message') or '')
+            if snapshots:
+                final_text += f'\n最近快照 `{snapshots[-1]}` 可用于撤销。'
+        if stop_reason != 'completed':
+            session.messages.append({'role': 'assistant', 'content': final_text})
         if final_text:
             session.ui_items.append({'kind': 'assistant', 'text': final_text})
 
@@ -784,6 +668,8 @@ class AgentOrchestrator:
             'session_id': session.session_id,
             'reply': final_text,
             'cancelled': cancelled,
+            'stop_reason': stop_reason,
+            'turn_cost_cny': round(session.usage.estimated_cost_cny - turn_start_cost, 6),
             'tool_trace': tool_trace,
             'usage': session.usage.to_dict(),
             'context_stats': {
@@ -794,6 +680,23 @@ class AgentOrchestrator:
         }
         _emit('done', summary)
         return summary
+
+
+def _history_tail(messages: list[dict[str, Any]], limit: int = 80) -> list[dict[str, Any]]:
+    """保留系统提示及最近完整轮次，单轮超长时仍保留最后一轮。兼容旧版截断记录。"""
+    start = max(1, len(messages) - limit + 1)
+    if start == 1 and (len(messages) == 1 or messages[1].get('role') != 'tool'):
+        return messages
+    users = [
+        i for i, msg in enumerate(messages)
+        if msg.get('role') == 'user' and not str(msg.get('content')).startswith('[系统续接]')
+    ]
+    if users:
+        start = next((i for i in users if i >= start), users[-1])
+    else:
+        while start < len(messages) and messages[start].get('role') == 'tool':
+            start += 1
+    return messages[:1] + messages[start:]
 
 
 def _close_dangling_tool_calls(messages: list[dict[str, Any]]) -> bool:
@@ -848,13 +751,14 @@ def _collect_layer_names(layers: list[dict[str, Any]]) -> list[str]:
 
 def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
     text = json.dumps(payload, ensure_ascii=False, indent=2) + '\n'
-    tmp = target.with_suffix('.tmp')
+    tmp = target.with_suffix(f'.{secrets.token_hex(6)}.tmp')
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.write(fd, text.encode('utf-8'))
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+        tmp.replace(target)
     finally:
-        os.close(fd)
-    tmp.replace(target)
+        tmp.unlink(missing_ok=True)
 
 
 def _strip_large_blobs(obj: Any) -> Any:

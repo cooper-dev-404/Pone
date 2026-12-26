@@ -49,6 +49,24 @@ DESTRUCTIVE_COMMANDS = {
 }
 
 
+def _batch_commands(args: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    raw = args.get('commands')
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 64:
+        raise ValueError('commands 必须为含 1 到 64 条命令的列表。')
+    commands = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not item['id'].strip():
+            raise ValueError('每条命令必须有非空字符串 id。')
+        cid = item['id'].strip()
+        if cid in BLOCKED_COMMANDS:
+            raise ValueError(f'安全策略禁止通过批处理执行命令：{cid}')
+        params = item.get('params', {})
+        if not isinstance(params, dict):
+            raise ValueError(f'{cid} 的 params 必须是 JSON 对象。')
+        commands.append((cid, params))
+    return commands
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     name: str
@@ -367,7 +385,7 @@ def _progressive_meta_tools() -> list[dict[str, Any]]:
 
 
 class DesignToolRegistry:
-    """统一管理 P一下 的 26 个核心设计工具，提供 MCP 与 OpenAI Function Calling 双视图。"""
+    """统一管理 P一下 的核心设计工具，提供 MCP 与 OpenAI Function Calling 双视图。"""
 
     def __init__(
         self,
@@ -468,6 +486,19 @@ class DesignToolRegistry:
         )
         return {'mode': exec_res['mode'], 'active_variant': active, 'variants': clean}
 
+    def uses_image_api(self, name: str, args: dict[str, Any]) -> bool:
+        """审批、调用上限和实际执行共享同一份路由规则。"""
+        if name == 'place_generated_layer':
+            return True
+        if name not in ('generative_fill', 'generative_expand'):
+            return False
+        engine = str(args.get('engine') or 'auto')
+        if engine != 'auto':
+            return engine == 'api'
+        if name == 'generative_expand' and 'siliconflow' in self.config.image_gen.base_url.lower():
+            return False
+        return self.config.image_gen.is_configured()
+
     def needs_confirmation(self, name: str, args: dict[str, Any]) -> tuple[bool, str]:
         spec = self.get(name)
         if not spec:
@@ -476,15 +507,10 @@ class DesignToolRegistry:
             return False, ''
         if spec.risk == 'confirm_required':
             return True, f'工具 {name} 涉及外部付费生成或高风险写操作，请确认执行。'
-        if name in ('generative_fill', 'generative_expand'):
-            engine = str(args.get('engine') or 'auto')
-            will_call_api = (engine == 'api') or (engine == 'auto' and self.config.image_gen.is_configured())
-            if will_call_api:
-                return True, f'工具 {name} 将调用外部生成式图像 API（可能产生费用），请确认执行。'
+        if self.uses_image_api(name, args):
+            return True, f'工具 {name} 将调用外部生成式图像 API（可能产生费用），请确认执行。'
         if name == 'command_batch':
-            cmds = args.get('commands') or []
-            for item in cmds:
-                cid = item.get('id') if isinstance(item, dict) else (item[0] if isinstance(item, list) and item else '')
+            for cid, _ in _batch_commands(args):
                 if cid in DESTRUCTIVE_COMMANDS:
                     return True, f'批处理中包含破坏性不可逆命令 `{cid}`（如拼合或栅格化），请确认执行。'
         return False, ''
@@ -509,7 +535,7 @@ class DesignToolRegistry:
         self._tools[spec.name] = spec
 
     # ------------------------------------------------------------------
-    # 工具注册表（20 个核心工具）
+    # 工具注册表
     # ------------------------------------------------------------------
     def _register_all(self) -> None:
         self._add(ToolSpec(
@@ -1873,15 +1899,7 @@ class DesignToolRegistry:
         }
 
     def _command_batch(self, args: dict[str, Any]) -> dict[str, Any]:
-        raw_commands = args.get('commands') or []
-        if not raw_commands or len(raw_commands) > 64:
-            raise ValueError('commands 数量须在 1 到 64 之间。')
-        commands: list[tuple[str, dict[str, Any]]] = []
-        for item in raw_commands:
-            cid = str(item['id']).strip()
-            if cid in BLOCKED_COMMANDS:
-                raise ValueError(f'安全策略禁止通过批处理执行命令：{cid}')
-            commands.append((cid, dict(item.get('params') or {})))
+        commands = _batch_commands(args)
         exec_res = self.backend.execute_commands(
             commands,
             document_path=args.get('document_path'),
@@ -2108,10 +2126,7 @@ class DesignToolRegistry:
         prompt = str(args.get('prompt') or '').strip()
         variants = max(1, min(3, int(args.get('variants') or 1)))
         feather = float(args.get('feather', 2.0))
-        engine = str(args.get('engine') or 'auto')
-        use_api = (engine == 'api') or (engine == 'auto' and self.config.image_gen.is_configured())
-
-        if not use_api:
+        if not self.uses_image_api('generative_fill', args):
             # 重要防呆：内容识别填充只能「去杂物/补背景」，即使显式传 engine="content_aware" 也绝不能用来「画新主体（如圣诞树）」！
             if prompt and not _is_removal_prompt(prompt):
                 raise ValueError(
@@ -2326,7 +2341,6 @@ class DesignToolRegistry:
         target_h = int(args['height'])
         anchor = str(args.get('anchor') or 'center')
         prompt = str(args.get('prompt') or '').strip()
-        engine = str(args.get('engine') or 'auto')
         doc_path = args.get('document_path')
 
         info = self.backend.inspect(doc_path)
@@ -2334,16 +2348,7 @@ class DesignToolRegistry:
         if target_w < src_w or target_h < src_h or (target_w == src_w and target_h == src_h):
             raise ValueError(f'扩图目标尺寸 {target_w}×{target_h} 必须大于原画布 {src_w}×{src_h}。')
         ox, oy = compute_anchor_origin(src_w, src_h, target_w, target_h, anchor)
-        use_api = (
-            (engine == 'api')
-            or (
-                engine == 'auto'
-                and self.config.image_gen.is_configured()
-                and 'siliconflow' not in self.config.image_gen.base_url.lower()
-            )
-        )
-
-        if not use_api:
+        if not self.uses_image_api('generative_expand', args):
             # 1. 无损扩画布（透明扩展区）；2. 新建独立像素外延层；3. 选中原图区反选得到纯外延区并跨层取样填充
             commands: list[tuple[str, dict[str, Any]]] = [
                 ('image.canvasSize', {

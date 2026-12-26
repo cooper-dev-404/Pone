@@ -710,34 +710,25 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertFalse(needs_safe)
 
     def test_overridden_home_path_and_cli_discovery(self) -> None:
-        from agent.config import real_user_home, resolve_user_path
+        from unittest.mock import patch
+        from agent.config import resolve_user_path
 
-        # 模拟终端/IDE 重定向 $HOME 到沙盒目录（如 /Users/xxx/.gemini/users/user1）
-        real_home = real_user_home()
-        probe = real_home / f'.pyixia-home-probe-{secrets.token_hex(4)}'
+        # 独立模拟已安装的 CLI，不写入真实用户目录，也不依赖机器的安装布局。
+        home = self.tmp / 'user'
+        state = (home / 'Library' / 'Application Support' / 'Layerlight Workbench'
+                 if sys.platform == 'darwin' else home / '.local' / 'share' / 'layerlight-workbench')
+        cli = state / 'runtimes' / '0.23.1' / 'bin' / 'photocraft-cli'
+        cli.parent.mkdir(parents=True)
+        cli.symlink_to(self.cli)
+        probe = home / 'probe'
         probe.write_text('ok', encoding='utf-8')
-        old_home = os.environ.get('HOME')
-        old_cli = os.environ.get('LAYERLIGHT_CLI')
-        try:
-            os.environ['HOME'] = str(self.tmp / 'fake-sandbox-home')
-            os.environ.pop('LAYERLIGHT_CLI', None)
-            resolved = resolve_user_path(f'~/{probe.name}', must_exist=True)
-            self.assertEqual(resolved, probe.resolve())
-            # 即使 $HOME 被重定向，依然能从真实系统主目录找到已安装的 PhotoCraft CLI
-            found_cli = find_photocraft_cli()
-            self.assertIsNotNone(found_cli)
-            self.assertTrue(found_cli.is_file())
-            # 仓库相对路径也能在任意 cwd 下被定位
+        with patch('agent.config.real_user_home', return_value=home), patch.dict(
+            os.environ, HOME=str(self.tmp / 'fake-sandbox-home'), LAYERLIGHT_CLI='', LAYERLIGHT_HOME='',
+        ):
+            self.assertEqual(resolve_user_path('~/probe', must_exist=True), probe.resolve())
+            self.assertEqual(find_photocraft_cli(), self.cli.resolve())
             repo_rel = resolve_user_path('examples/practice/产品合成.psd', must_exist=True)
             self.assertEqual(repo_rel, (PRACTICE / '产品合成.psd').resolve())
-        finally:
-            probe.unlink(missing_ok=True)
-            if old_home is None:
-                os.environ.pop('HOME', None)
-            else:
-                os.environ['HOME'] = old_home
-            if old_cli is not None:
-                os.environ['LAYERLIGHT_CLI'] = old_cli
 
     def test_ssl_context_and_proxy_cert_handling(self) -> None:
         import ssl
@@ -1993,6 +1984,38 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         u2_by_name = {l['name']: l for l in u2['current_layers']}
         self.assertNotIn('圣诞树', u2_by_name)
         self.assertTrue(u2_by_name['商品原图']['visible'])
+
+    def test_agent_duplicate_text_layer_and_undo(self):
+        """同一轮重复的新建请求只落一个文字层，撤销后恢复原稿。"""
+        from unittest.mock import Mock
+        from agent.model_client import ChatTurnResult
+        from agent.orchestrator import AgentOrchestrator
+
+        source = PRACTICE / '产品合成.psd'
+        doc = self.tmp / '重复排版.psd'
+        shutil.copy2(source, doc)
+        before = self.backend.inspect(str(doc))['layers']
+        args = {'text': '春日上新', 'position': 'bottom', 'size_px': 26}
+        calls = [
+            {'id': 'first', 'function': {'name': 'create_text_layer', 'arguments': json.dumps(args)}},
+            {'id': 'check', 'function': {'name': 'doc_summary', 'arguments': '{}'}},
+            {'id': 'retry', 'function': {'name': 'run_tool', 'arguments': json.dumps({
+                'name': 'create_text_layer', 'arguments': args,
+            })}},
+        ]
+        planner = Mock()
+        planner.chat.side_effect = [ChatTurnResult(tool_calls=calls), ChatTurnResult(content='结束')]
+        orch = AgentOrchestrator(self.cfg, self.runtime.registry, planner, self.tmp / 'sessions')
+        out = orch.run_turn('加一句春日上新', context={'document_path': str(doc)})
+        first, check, retry = out['tool_trace']
+        self.assertTrue(first['ok'], first)
+        self.assertTrue(check['ok'])
+        self.assertTrue(retry['blocked'])
+        after = self.backend.inspect(str(doc))['layers']
+        self.assertEqual(len(after), len(before) + 1)
+        self.assertEqual(first['result']['text'], args['text'])
+        self.runtime.registry.call('snapshot_undo', {'action': 'undo', 'snapshot_id': first['result']['snapshot_id']})
+        self.assertEqual(doc.read_bytes(), source.read_bytes())
 
     def test_poster_layout_dpi_text_resize_speckle_and_meta_tool_fixes(self):
         """回归验证：1) resize_canvas 一键加高并延展背景；2) 300DPI edit_text_layer 自动防爆框/加粗/居中；3) create_text_layer DPI 校准与字体继承；4) 抠底去漂浮碎瓣；5) run_tool(describe_tool) 兼容与 command_search 限流。"""
