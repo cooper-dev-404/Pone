@@ -33,13 +33,19 @@ STATIC_SYSTEM_PROMPT_HEADER = """你是「P一下 AI 设计助手」，内置在
    - 若画布上下文已内联图层微摘要，直接按图层 ID 或名称执行修改，**无需再调 `doc_summary`**。
    - 若画布已有选区，调 `retouch_region` 或 `generative_fill` 可省略 `rect` 直接复用选区。
    - 无先后依赖的多个检查或修改请**单步并行调用**或用 `command_batch` 打包执行。
-3. **专业扩展工具**：高频核心工具已直接挂载；下方目录中的扩展工具可通过 `run_tool(name, arguments)` 调用（不确定参数时先调 `describe_tool(names)` 查询）：
+3. **分层换主体与生图防循环**：
+   - 若原主体是独立图层（如 `商品原图`），换主体时先用 `set_layer_props(visible=false)` 隐藏旧主体层，避免原物体边缘露出。
+   - 外部生图工具（`generative_fill` / `place_generated_layer` / `generative_expand`）**每轮最多成功调用 1 次**；生成后若需去方框背景或融合，改用 `semantic_matte` / `set_layer_props` / `adjust_layer_color` 精修，严禁看图后循环重调生图！
+4. **专业扩展工具**：高频核心工具已直接挂载；下方目录中的扩展工具可通过 `run_tool(name, arguments)` 调用（不确定参数时先调 `describe_tool(names)` 查询）：
 {specialist_catalog}
-4. **遇缺失立即停**：工具返回「找不到文件」或「未找到 CLI」时不要盲目猜路径重试，直接汇报原因。
-5. **极简中文汇报**：完成后仅用 3~5 行清晰中文总结改了哪层、校验告警与撤销方式，不复述冗长过程。
+5. **遇缺失立即停**：工具返回「找不到文件」或「未找到 CLI」时不要盲目猜路径重试，直接汇报原因。
+6. **极简中文汇报**：完成后仅用 3~5 行清晰中文总结改了哪层、校验告警与撤销方式，不复述冗长过程。
 """
 
 MAX_PERSISTED_UI_ITEMS = 80
+IMAGE_GEN_TOOLS = frozenset({'generative_fill', 'generative_expand', 'place_generated_layer'})
+MAX_IMAGE_GEN_SUCCESS_PER_TURN = 1
+MAX_VISION_OBSERVE_PER_TURN = 2
 DOC_PATH_AUTO_FILL_TOOLS = frozenset({
     'doc_summary', 'render_preview', 'canvas_observe', 'edit_text_layer',
     'adjust_layer_color', 'replace_smart_object', 'set_layer_props',
@@ -173,6 +179,7 @@ class AgentOrchestrator:
                     msgs[0] = {'role': 'system', 'content': self._system_prompt}
                 else:
                     msgs.insert(0, {'role': 'system', 'content': self._system_prompt})
+                _close_dangling_tool_calls(msgs)
             u = raw.get('usage') if isinstance(raw.get('usage'), dict) else {}
             usage = UsageStats(
                 prompt_tokens=int(u.get('prompt_tokens') or 0),
@@ -405,6 +412,7 @@ class AgentOrchestrator:
         if ctx_lines:
             user_content = f'[画布上下文：{"；".join(ctx_lines)}]\n{user_content}'
 
+        _close_dangling_tool_calls(session.messages)
         session.messages.append({'role': 'user', 'content': user_content})
         session.ui_items.append({'kind': 'user', 'text': raw_user_text})
         session.updated_at = time.time()
@@ -413,6 +421,8 @@ class AgentOrchestrator:
         tool_trace: list[dict[str, Any]] = []
         final_text = ''
         cancelled = False
+        image_gen_success_count = 0
+        vision_observe_count = 0
 
         for step in range(1, self.config.max_steps_per_turn + 1):
             if cancel_ev.is_set():
@@ -499,6 +509,41 @@ class AgentOrchestrator:
                 ):
                     parsed_args['document_path'] = session.active_document
 
+                # 防循环硬熔断 1：外部生图工具每轮最多成功调用 1 次（防止审图后无限重绘扣费）
+                is_external_img_gen = (
+                    tool_name in IMAGE_GEN_TOOLS
+                    and str(parsed_args.get('engine') or 'auto') != 'content_aware'
+                )
+                if is_external_img_gen and image_gen_success_count >= MAX_IMAGE_GEN_SUCCESS_PER_TURN:
+                    block_payload = {
+                        'blocked': True,
+                        'error': '本轮已成功调用 1 次外部生图并置入图层，为避免重复扣费与死循环，禁止同轮再次重新生图。',
+                        'hint': '请直接基于已生成图层精修（如用 set_layer_props 隐藏旧主体层、调 semantic_matte 抠主体去方框、或用 adjust_layer_color 统一色调），然后直接向用户汇报结果。',
+                    }
+                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'blocked': True, 'error': block_payload['error']})
+                    _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': block_payload})
+                    session.messages.append({
+                        'role': 'tool',
+                        'tool_call_id': tc_id,
+                        'content': compact_json(block_payload),
+                    })
+                    continue
+
+                # 防循环硬熔断 2：视觉看图每轮最多 2 次（修改前定位 1 次 + 修改后验收 1 次）
+                if tool_name == 'canvas_observe' and vision_observe_count >= MAX_VISION_OBSERVE_PER_TURN:
+                    block_payload = {
+                        'blocked': True,
+                        'error': f'本轮已看图 {vision_observe_count} 次，达到单轮上限。请直接根据已有观察完成调整或向用户汇报当前结果。',
+                    }
+                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'blocked': True, 'error': block_payload['error']})
+                    _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': block_payload})
+                    session.messages.append({
+                        'role': 'tool',
+                        'tool_call_id': tc_id,
+                        'content': compact_json(block_payload),
+                    })
+                    continue
+
                 _emit('tool_call', {'tool': tool_name, 'arguments': parsed_args})
 
                 needs_confirm, reason = self.registry.needs_confirmation(tool_name, parsed_args)
@@ -524,6 +569,14 @@ class AgentOrchestrator:
                         self._approvals.pop(approval.approval_id, None)
                     if cancel_ev.is_set():
                         cancelled = True
+                        tool_output = {'cancelled': True, 'message': '用户已停止本次生成。'}
+                        tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'cancelled': True})
+                        _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': tool_output})
+                        session.messages.append({
+                            'role': 'tool',
+                            'tool_call_id': tc_id,
+                            'content': compact_json(tool_output),
+                        })
                         break
                     if not approved:
                         tool_output = {'cancelled': True, 'message': '用户取消了此高风险操作。'}
@@ -538,6 +591,10 @@ class AgentOrchestrator:
 
                 try:
                     result = self.registry.call(tool_name, parsed_args, usage_sink=session.usage)
+                    if is_external_img_gen and isinstance(result, dict) and result.get('engine_used', 'api') == 'api':
+                        image_gen_success_count += 1
+                    if tool_name == 'canvas_observe':
+                        vision_observe_count += 1
                     if tool_name == 'doc_summary' and isinstance(result, dict) and isinstance(result.get('layers'), list):
                         session.last_layer_names = _collect_layer_names(result['layers'])
                     stripped = _strip_large_blobs(result)
@@ -582,11 +639,13 @@ class AgentOrchestrator:
                         'content': compact_json(err_payload),
                     })
             if cancelled:
+                _close_dangling_tool_calls(session.messages)
                 break
         else:
             if not cancelled:
                 final_text = final_text or f'已达到单轮最大工具步数上限（{self.config.max_steps_per_turn} 步），请查看以上执行结果或继续指示下一步。'
 
+        _close_dangling_tool_calls(session.messages)
         if cancelled and not final_text:
             final_text = '已停止生成。'
         if final_text:
@@ -606,6 +665,42 @@ class AgentOrchestrator:
         }
         _emit('done', summary)
         return summary
+
+
+def _close_dangling_tool_calls(messages: list[dict[str, Any]]) -> bool:
+    """补齐历史消息中所有悬空未回应的 tool_calls（例如点「停止」中断审批后），彻底杜绝 OpenAI/DeepSeek HTTP 400。"""
+    repaired = False
+    i = 0
+    while i < len(messages):
+        msg = messages[i]
+        if msg.get('role') == 'assistant' and isinstance(msg.get('tool_calls'), list) and msg['tool_calls']:
+            expected_ids = [
+                str(tc.get('id'))
+                for tc in msg['tool_calls']
+                if isinstance(tc, dict) and tc.get('id')
+            ]
+            j = i + 1
+            answered_ids: set[str] = set()
+            while j < len(messages) and messages[j].get('role') == 'tool':
+                tid = messages[j].get('tool_call_id')
+                if tid:
+                    answered_ids.add(str(tid))
+                j += 1
+            missing = [tid for tid in expected_ids if tid not in answered_ids]
+            if missing:
+                repaired = True
+                for offset, tid in enumerate(missing):
+                    messages.insert(j + offset, {
+                        'role': 'tool',
+                        'tool_call_id': tid,
+                        'content': '{"cancelled":true,"message":"该工具调用已中断"}',
+                    })
+                i = j + len(missing)
+                continue
+            i = j
+            continue
+        i += 1
+    return repaired
 
 
 def _collect_layer_names(layers: list[dict[str, Any]]) -> list[str]:

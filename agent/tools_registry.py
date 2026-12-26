@@ -181,6 +181,30 @@ def _probe_image_size(raw: bytes, default: tuple[int, int] = (1024, 1024)) -> tu
     return default
 
 
+def _collect_all_layer_names(layers: list[dict[str, Any]]) -> set[str]:
+    names: set[str] = set()
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        name = str(layer.get('name') or '').strip()
+        if name:
+            names.add(name)
+        children = layer.get('children')
+        if isinstance(children, list):
+            names.update(_collect_all_layer_names(children))
+    return names
+
+
+def _unique_layer_name(base: str, existing: set[str]) -> str:
+    if base not in existing:
+        return base
+    for n in range(2, 100):
+        cand = f'{base} ({n})'
+        if cand not in existing:
+            return cand
+    return f'{base} ({secrets.token_hex(2)})'
+
+
 CORE_RESIDENT_TOOLS = (
     'adjust_layer_color',
     'command_batch',
@@ -1417,7 +1441,9 @@ class DesignToolRegistry:
         # 外部低价开源生图编辑 API：硅基流动直走 /v1/images/generations；其他供应商优先 /v1/images/edits，遇 400/404/405/501 自动回退 /v1/images/generations
         info = self.backend.inspect(doc_path)
         doc_w, doc_h = int(info['width']), int(info['height'])
+        existing_names = _collect_all_layer_names(info.get('layers') or [])
         is_siliconflow = 'siliconflow' in self.config.image_gen.base_url.lower()
+        want_cutout = bool(args.get('remove_background', True)) and max(w, h) >= 120
 
         if is_siliconflow:
             is_sf_edit = 'edit' in self.config.image_gen.model.lower()
@@ -1433,8 +1459,11 @@ class DesignToolRegistry:
                 )
             else:
                 api_mode = 'generations'
+                t2i_prompt = prompt or 'clean natural background texture matching studio lighting'
+                if want_cutout and not any(k in t2i_prompt.lower() for k in ('background', '背景', '纯白', '白底', 'isolated')):
+                    t2i_prompt = f'{t2i_prompt}，独立主体居中，干净纯白棚拍背景，主体完整无裁切，柔和自然光影'
                 images = self.model_client.generate_images(
-                    prompt or 'clean natural background texture matching studio lighting',
+                    t2i_prompt,
                     size='1024x1024',
                     n=variants,
                 )
@@ -1460,24 +1489,32 @@ class DesignToolRegistry:
                 err_s = str(edit_err)
                 if prompt and any(code in err_s for code in ('HTTP 400', 'HTTP 404', 'HTTP 405', 'HTTP 501')):
                     api_mode = 'generations'
-                    images = self.model_client.generate_images(prompt, size='1024x1024', n=variants)
+                    t2i_prompt = prompt
+                    if want_cutout and not any(k in t2i_prompt.lower() for k in ('background', '背景', '纯白', '白底', 'isolated')):
+                        t2i_prompt = f'{t2i_prompt}, isolated centered subject on clean solid white studio background, full object visible'
+                    images = self.model_client.generate_images(t2i_prompt, size='1024x1024', n=variants)
                 else:
                     raise
 
+        use_subject_cutout = (api_mode == 'generations') and want_cutout
         gen_dir = self.backend.bridge_workspace_dir() or (agent_home() / 'generated')
         gen_dir.mkdir(parents=True, exist_ok=True)
         run_tag = secrets.token_hex(4)
         created_layers: list[str] = []
+        created_assets: list[Path] = []
         commands = []
         for idx, img_bytes in enumerate(images, 1):
-            layer_name = f'生成式填充 · 版本{idx}'
+            layer_name = _unique_layer_name(f'生成式填充 · 版本{idx}', existing_names)
+            existing_names.add(layer_name)
             asset = gen_dir / f'genfill-{run_tag}-v{idx}{_detect_image_ext(img_bytes)}'
             asset.write_bytes(img_bytes)
+            created_assets.append(asset)
             if api_mode == 'generations':
-                # 纯文生图结果按实际像素尺寸居中缩放覆盖目标 rect
+                # 纯文生图结果按实际像素尺寸居中缩放适配到目标 rect
                 gw, gh = _probe_image_size(img_bytes)
                 place_center = [x + w / 2.0, y + h / 2.0]
-                place_scale = max(10.0, min(250.0, round(max(w / gw, h / gh) * 100.0, 1)))
+                fit_ratio = min(w / gw, h / gh) if use_subject_cutout else max(w / gw, h / gh)
+                place_scale = max(10.0, min(250.0, round(fit_ratio * 100.0, 1)))
             else:
                 place_center = [doc_w / 2.0, doc_h / 2.0]
                 place_scale = 100.0
@@ -1485,26 +1522,38 @@ class DesignToolRegistry:
                 'path': str(asset),
                 'center': place_center,
                 'scale': place_scale,
-                'smartObject': True,
+                # 自动抠主体需要像素层执行 layer.removeBackground，仍生成非破坏可编辑图层蒙版
+                'smartObject': not use_subject_cutout,
             }))
-            commands.append(('select.rect', {'x': x, 'y': y, 'width': w, 'height': h, 'ellipse': False}))
-            if feather > 0:
-                commands.append(('select.modify.feather', {'radius': feather}))
-            commands.append(('layer.layerMask.revealSelection', {}))
-            commands.append(('select.deselect', {}))
+            if use_subject_cutout:
+                commands.append(('layer.removeBackground', {'sampleAllLayers': False, 'refine': True}))
+            else:
+                commands.append(('select.rect', {'x': x, 'y': y, 'width': w, 'height': h, 'ellipse': False}))
+                if feather > 0:
+                    commands.append(('select.modify.feather', {'radius': feather}))
+                commands.append(('layer.layerMask.revealSelection', {}))
+                commands.append(('select.deselect', {}))
             commands.append(('layer.setProps', {'name': layer_name, 'visible': idx == 1}))
             created_layers.append(layer_name)
 
-        exec_res = self.backend.execute_commands(
-            commands,
-            document_path=doc_path,
-            output_path=args.get('output_path'),
-            snapshot_label=f'生成式填充({len(created_layers)}版本)',
-        )
-        return {
+        try:
+            exec_res = self.backend.execute_commands(
+                commands,
+                document_path=doc_path,
+                output_path=args.get('output_path'),
+                snapshot_label=f'生成式填充({len(created_layers)}版本)',
+            )
+        finally:
+            # 桌面 Bridge 已通过粘贴内嵌进文档，立即清理沙盒临时图节约磁盘空间
+            if self.backend.is_bridge and self.backend._bridge is not None and self.backend._bridge.kind == 'desktop':
+                for asset in created_assets:
+                    asset.unlink(missing_ok=True)
+
+        payload: dict[str, Any] = {
             'mode': exec_res['mode'],
             'engine_used': 'api',
             'api_mode': api_mode,
+            'auto_cutout': use_subject_cutout,
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
             'rect': [x, y, w, h],
@@ -1512,6 +1561,14 @@ class DesignToolRegistry:
             'active_variant': created_layers[0],
             'non_destructive': True,
         }
+        if api_mode == 'generations':
+            payload['tip'] = (
+                '已生成独立带蒙版图层（已完成主体抠图去方框）。若原画布存在独立旧主体层请用 set_layer_props(visible=false) 隐藏，'
+                '如需微调明暗/大小请直接改已生成图层，切勿再次重调生图。'
+                if use_subject_cutout
+                else '已生成独立带蒙版图层。若原画布存在独立旧主体层请用 set_layer_props(visible=false) 隐藏，切勿再次重调生图。'
+            )
+        return payload
 
     def _generative_expand(self, args: dict[str, Any]) -> dict[str, Any]:
         target_w = int(args['width'])

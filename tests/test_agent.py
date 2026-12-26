@@ -1529,6 +1529,144 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
             ],
         )
 
+        # 6. 单轮防循环熔断：同一轮内若 LLM 在第一次生图成功后再次调用 generative_fill，必须直接拦截不再调 API
+        loop_doc = self.tmp / 'loop_guard.pcraft'
+        shutil.copy2(PRACTICE / '内容识别填充练习.pcraft', loop_doc)
+        loop_step = {'n': 0, 'img_calls': 0}
+
+        class LoopMockHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get('Content-Length') or 0)
+                _ = self.rfile.read(length)
+                if self.path.endswith('/images/generations') or self.path.endswith('/images/edits'):
+                    loop_step['img_calls'] += 1
+                    body = json.dumps({'images': [{'b64_json': sample_png_b64}]}).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                loop_step['n'] += 1
+                if loop_step['n'] in (1, 2):
+                    resp_obj = {
+                        'model': 'deepseek-chat',
+                        'choices': [{
+                            'finish_reason': 'tool_calls',
+                            'message': {
+                                'role': 'assistant',
+                                'content': '',
+                                'tool_calls': [{
+                                    'id': f'tc-loop-{loop_step["n"]}',
+                                    'type': 'function',
+                                    'function': {
+                                        'name': 'run_tool',
+                                        'arguments': json.dumps({
+                                            'name': 'generative_fill',
+                                            'arguments': {
+                                                'document_path': str(loop_doc),
+                                                'rect': [680, 300, 90, 60],
+                                                'prompt': 'decorated christmas tree',
+                                                'engine': 'api',
+                                            },
+                                        }),
+                                    },
+                                }],
+                            },
+                        }],
+                        'usage': {'prompt_tokens': 500, 'prompt_cache_hit_tokens': 400, 'completion_tokens': 25},
+                    }
+                else:
+                    resp_obj = {
+                        'model': 'deepseek-chat',
+                        'choices': [{
+                            'finish_reason': 'stop',
+                            'message': {'role': 'assistant', 'content': '已完成生成并保留唯一版本图层。'},
+                        }],
+                        'usage': {'prompt_tokens': 600, 'prompt_cache_hit_tokens': 500, 'completion_tokens': 20},
+                    }
+                raw = json.dumps(resp_obj, ensure_ascii=False).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        loop_srv = ThreadingHTTPServer(('127.0.0.1', 0), LoopMockHandler)
+        threading.Thread(target=loop_srv.serve_forever, daemon=True).start()
+        try:
+            lport = loop_srv.server_address[1]
+            lcfg = AgentConfig(
+                planner=ModelEndpoint(base_url=f'http://127.0.0.1:{lport}/v1', api_key='sk-ds', model='deepseek-chat'),
+                vision=ModelEndpoint(base_url='', api_key='', model=''),
+                image_gen=ModelEndpoint(base_url=f'http://127.0.0.1:{lport}/v1', api_key='sk-img', model='Kwai-Kolors/Kolors'),
+            )
+            lrt = AgentRuntime(lcfg, backend=self.backend)
+            out = lrt.orchestrator.run_turn('将主体换成圣诞树', context={'document_path': str(loop_doc)}, auto_approve=True)
+            self.assertEqual(loop_step['img_calls'], 1)
+            self.assertEqual(len(out['tool_trace']), 2)
+            self.assertTrue(out['tool_trace'][0]['ok'])
+            self.assertFalse(out['tool_trace'][1]['ok'])
+            self.assertTrue(out['tool_trace'][1].get('blocked'))
+        finally:
+            loop_srv.shutdown()
+            loop_srv.server_close()
+
+        # 7. 中断审批防 400 损坏：悬空 tool_calls 必须自动补齐取消响应，保证下一轮对话不断裂
+        from agent.orchestrator import _close_dangling_tool_calls
+        dangling_msgs: list[dict[str, Any]] = [
+            {'role': 'system', 'content': 'sys'},
+            {'role': 'user', 'content': '换圣诞树'},
+            {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [{'id': 'call_aborted_1', 'type': 'function', 'function': {'name': 'generative_fill', 'arguments': '{}'}}],
+            },
+        ]
+        self.assertTrue(_close_dangling_tool_calls(dangling_msgs))
+        self.assertEqual(dangling_msgs[-1]['role'], 'tool')
+        self.assertEqual(dangling_msgs[-1]['tool_call_id'], 'call_aborted_1')
+        self.assertFalse(_close_dangling_tool_calls(dangling_msgs))
+
+        # 8. 大主体纯文生图自动抠图（无方框底）+ 同名图层自动递增防冲突
+        cut_doc = self.tmp / 'cutout_subject.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', cut_doc)
+        srv2 = ThreadingHTTPServer(('127.0.0.1', 0), GenOnlyHandler)
+        threading.Thread(target=srv2.serve_forever, daemon=True).start()
+        try:
+            sf_cfg = AgentConfig(
+                image_gen=ModelEndpoint(
+                    base_url=f'http://127.0.0.1:{srv2.server_address[1]}/v1',
+                    api_key='sk-sf',
+                    model='Kwai-Kolors/Kolors',
+                ),
+            )
+            sf_rt = AgentRuntime(sf_cfg, backend=self.backend)
+            r1 = sf_rt.registry.call('generative_fill', {
+                'document_path': str(cut_doc),
+                'rect': [240, 120, 440, 420],
+                'prompt': '一棵装饰好的圣诞树',
+                'engine': 'api',
+            })
+            self.assertTrue(r1['auto_cutout'])
+            self.assertEqual(r1['active_variant'], '生成式填充 · 版本1')
+            r2 = sf_rt.registry.call('generative_fill', {
+                'document_path': str(cut_doc),
+                'rect': [240, 120, 440, 420],
+                'prompt': '一只可爱的猫咪',
+                'engine': 'api',
+            })
+            self.assertEqual(r2['active_variant'], '生成式填充 · 版本1 (2)')
+            by_name = {l['name']: l for l in self.backend.inspect(str(cut_doc))['layers']}
+            self.assertTrue(by_name['生成式填充 · 版本1']['hasMask'])
+            self.assertTrue(by_name['生成式填充 · 版本1 (2)']['hasMask'])
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

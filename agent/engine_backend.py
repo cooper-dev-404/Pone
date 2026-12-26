@@ -303,6 +303,17 @@ class EngineBackend:
         if isinstance(raw, str) and raw.strip():
             p = Path(raw).expanduser()
             p.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            last_clean = getattr(self, '_last_ws_cleanup', 0.0)
+            if now - last_clean > 300.0:
+                self._last_ws_cleanup = now
+                for pattern in ('live-sync-*', 'genfill-*', '_place-*'):
+                    for stale in p.glob(pattern):
+                        try:
+                            if stale.is_file() and (now - stale.stat().st_mtime) > 600.0:
+                                stale.unlink(missing_ok=True)
+                        except OSError:
+                            pass
             return p
         return None
 
