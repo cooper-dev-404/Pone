@@ -177,6 +177,13 @@ class ChatTurnResult:
     model: str = ''
 
 
+def _cancelled(event: Any | None) -> bool:
+    if event is None:
+        return False
+    checkpoint = getattr(event, 'checkpoint', None)
+    return not checkpoint() if checkpoint else event.is_set()
+
+
 def _http_post_json(
     url: str,
     api_key: str,
@@ -184,6 +191,7 @@ def _http_post_json(
     timeout: int,
     stream: bool = False,
     ssl_context: ssl.SSLContext | None = None,
+    cancel_event: Any | None = None,
 ) -> Any:
     headers = {
         'Content-Type': 'application/json',
@@ -197,6 +205,14 @@ def _http_post_json(
 
     last_error: Exception | None = None
     for attempt in range(3):
+        if attempt:
+            delay = 0.8 * attempt
+            if cancel_event is None:
+                time.sleep(delay)
+            else:
+                cancel_event.wait(delay)
+        if _cancelled(cancel_event):
+            raise InterruptedError('已停止模型请求。')
         try:
             resp = urllib.request.urlopen(req, timeout=timeout, context=ssl_context)
             if stream:
@@ -210,7 +226,6 @@ def _http_post_json(
             ctx = f' ({url}, model={model_name})' if model_name else f' ({url})'
             last_error = ModelAPIError(f'HTTP {err.code}{ctx}: {raw[:500]}')
             if err.code in (429, 500, 502, 503, 504) and attempt < 2:
-                time.sleep(0.8 * (attempt + 1))
                 continue
             raise last_error from err
         except (urllib.error.URLError, TimeoutError, OSError) as err:
@@ -218,7 +233,6 @@ def _http_post_json(
             if _is_ssl_cert_error(err):
                 raise last_error from err
             if attempt < 2:
-                time.sleep(0.8 * (attempt + 1))
                 continue
             raise last_error from err
     raise last_error or ModelAPIError('未知的模型请求失败。')
@@ -266,12 +280,12 @@ class OpenAICompatClient:
 
         ssl_ctx = self._ssl_context()
         if on_delta is None:
-            raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False, ssl_context=ssl_ctx)
+            raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False, ssl_context=ssl_ctx, cancel_event=cancel_event)
             return self._parse_non_stream(raw, ep.model)
 
         payload['stream'] = True
         payload['stream_options'] = {'include_usage': True}
-        resp = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=True, ssl_context=ssl_ctx)
+        resp = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=True, ssl_context=ssl_ctx, cancel_event=cancel_event)
         try:
             return self._parse_stream(resp, ep.model, on_delta, cancel_event=cancel_event)
         finally:
@@ -308,7 +322,7 @@ class OpenAICompatClient:
         saw_done = damaged = False
 
         for raw_line in resp:
-            if cancel_event is not None and cancel_event.is_set():
+            if _cancelled(cancel_event):
                 finish_reason = 'cancelled'
                 break
             line = raw_line.decode('utf-8', errors='replace').strip()
@@ -387,6 +401,7 @@ class OpenAICompatClient:
         width: int | None = None,
         height: int | None = None,
         locate_boxes: bool = False,
+        cancel_event: Any | None = None,
     ) -> dict[str, Any]:
         """按需调用低价开源 VLM（如 Qwen-VL / GLM-4V）分析画布或返回像素边界框。"""
         ep = self.config.vision
@@ -419,7 +434,7 @@ class OpenAICompatClient:
                 {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{png_base64}'}},
             ],
         }]
-        turn = self.chat(messages, tools=None, endpoint=ep, temperature=0.1)
+        turn = self.chat(messages, tools=None, endpoint=ep, temperature=0.1, cancel_event=cancel_event)
         result: dict[str, Any] = {
             'model': turn.model,
             'analysis': turn.content,

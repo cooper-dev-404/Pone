@@ -86,7 +86,7 @@ def contact_sheet(images: list[bytes]) -> str:
     return base64.b64encode(_rgba_to_png_bytes(row, h, pixels)).decode('ascii')
 
 
-def evaluate(client, endpoint, usage, source: bytes, candidates: list[Candidate]) -> dict[str, dict]:
+def evaluate(client, endpoint, usage, source: bytes, candidates: list[Candidate], *, cancel_event=None) -> dict[str, dict]:
     image = contact_sheet([source, *(c.preview for c in candidates)])
     prompt = (
         '按从左到右顺序，首幅原片，随后候选依次是 ' + ', '.join(c.method for c in candidates)
@@ -98,7 +98,7 @@ def evaluate(client, endpoint, usage, source: bytes, candidates: list[Candidate]
     answer = client.chat(messages=[{'role': 'user', 'content': [
         {'type': 'text', 'text': prompt},
         {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{image}'}},
-    ]}], endpoint=endpoint, temperature=0.0)
+    ]}], endpoint=endpoint, temperature=0.0, cancel_event=cancel_event)
     if usage is not None:
         usage.add(answer.model or endpoint.model, answer.usage)
     if answer.finish_reason not in ('', 'stop'):

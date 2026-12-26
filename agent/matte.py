@@ -17,6 +17,13 @@ from .milestone4_ops import _decode_png_to_rgba
 NAME = '语义主体 · 可编辑蒙版'
 
 
+def _checkpoint():
+    scope = write_scope.get()
+    if scope and scope.control and not scope.control.checkpoint():
+        raise InterruptedError('已停止抠图。')
+    check_write()
+
+
 def original_layer(layers, ref):
     if ref is None:
         selected = [node for node, _ in walk_layers(layers) if node.get('selected')]
@@ -62,13 +69,17 @@ def candidates_for(backend, root, original, args):
     if weights.is_file() and runtime.is_file():
         methods.insert(0, 'isnet')
     for method in methods:
-        check_write()
+        _checkpoint()
         path = root / (method + '.png')
         try:
             if method == 'isnet':
-                subprocess.run([str(runtime), '-I', str(Path(__file__).with_name('matte_isnet.py')),
-                                str(weights), str(original), str(path)], timeout=90, check=True,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                cmd = [str(runtime), '-I', str(Path(__file__).with_name('matte_isnet.py')),
+                       str(weights), str(original), str(path)]
+                scope = write_scope.get()
+                if scope and scope.control:
+                    scope.control.infer(cmd)
+                else:
+                    subprocess.run(cmd, timeout=90, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             elif method == 'subject':
                 radius = args.get('refine_radius', 4)
                 steps = [('select.subject', {'mode': 'replace', 'sampleAllLayers': False})]
@@ -80,6 +91,7 @@ def candidates_for(backend, root, original, args):
             else:
                 backend.editor.edit(original, [('layer.removeBackground', {'sampleAllLayers': False,
                                     'refine': args.get('refine_radius', 4) > 0})], path)
+            _checkpoint()
             preview = base64.b64decode(backend.render_preview_png(str(path), max_side=384)['png_base64'])
             metrics = inspect_mask(*_decode_png_to_rgba(preview))
             candidates.append(Candidate(method, path, preview, metrics))
@@ -152,7 +164,7 @@ def run(backend, args, client, endpoint, usage):
     layer, previous = original_layer(before['layers'], args.get('layer'))
     with tempfile.TemporaryDirectory(prefix='pyixia-matte-') as folder:
         root = Path(folder)
-        check_write()
+        _checkpoint()
         source = backend.export_live_canvas_copy() if live else resolve_user_path(doc, must_exist=True)
         if not source:
             raise ValueError('当前画布无法导出分层副本，未改动原稿。请先保存为 .pcraft。')
@@ -164,12 +176,15 @@ def run(backend, args, client, endpoint, usage):
             if live:
                 source.unlink(missing_ok=True)
         candidates, failures = candidates_for(backend, root, original, args)
-        check_write()
+        _checkpoint()
         votes = None
         if endpoint is not None:
             src = base64.b64decode(backend.render_preview_png(str(original), max_side=384)['png_base64'])
-            votes = evaluate(client, endpoint, usage, src, candidates)
+            _checkpoint()
             scope = write_scope.get()
+            votes = evaluate(client, endpoint, usage, src, candidates,
+                             cancel_event=scope.control if scope else None)
+            _checkpoint()
             if scope and scope.cost_limit and scope.cost_limit():
                 raise ValueError('视觉评审后已达费用上限，未写入稿件。')
         try:
@@ -179,7 +194,7 @@ def run(backend, args, client, endpoint, usage):
                 raise ValueError(f'{exc} 可运行 app/安装本地抠图.command 启用独立分割模型。') from exc
             raise
         steps = apply_steps(layer, previous, best.path, args)
-        check_write()
+        _checkpoint()
         if live:
             now = backend.inspect(None)
             if canvas_identity(now) != canvas_identity(before) or now.get('revision') != before.get('revision'):
@@ -206,7 +221,9 @@ def run(backend, args, client, endpoint, usage):
                 backend.editor.edit(source, steps, staged)
                 info = backend.inspect(str(staged))
                 new = read_result(before, info, layer['id'])
-                return {'new': new, 'overlap': verify_render(backend, str(staged), info, new, best)}
+                overlap = verify_render(backend, str(staged), info, new, best)
+                _checkpoint()
+                return {'new': new, 'overlap': overlap}
 
             result = backend.edit_disk_file(dest, '主体抠图', write)
             new = result['new']

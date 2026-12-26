@@ -104,6 +104,132 @@ class MatteQuality(unittest.TestCase):
         self.assertEqual(previous, [7])
 
 
+class RunControl(unittest.TestCase):
+    def test_cancel_before_model_retry_stops_backoff(self):
+        import urllib.error
+        from agent.model_client import _http_post_json
+        from agent.turn_control import TurnControl
+
+        control = TurnControl('retry', Mock())
+
+        def interrupted(*args, **kwargs):
+            control.request('cancel')
+            raise urllib.error.URLError('network failed')
+
+        with patch('urllib.request.urlopen', side_effect=interrupted) as send:
+            with self.assertRaises(InterruptedError):
+                _http_post_json('https://example.invalid', '', {}, 5, cancel_event=control)
+        send.assert_called_once()
+
+
+    def test_pause_inference_then_stop_reaps_the_process(self):
+        import subprocess
+        import sys
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from agent.turn_control import TurnControl
+
+        if os.name != 'posix':
+            self.skipTest('需要 POSIX 信号')
+        paused = threading.Event()
+        started = threading.Event()
+        child = []
+        popen = subprocess.Popen
+
+        def launch(*args, **kw):
+            child.append(popen(*args, **kw))
+            started.set()
+            return child[0]
+
+        def emit(event, data):
+            if data['state'] == 'paused':
+                paused.set()
+
+        control = TurnControl('cat', emit)
+        with patch('subprocess.Popen', launch), ThreadPoolExecutor() as pool:
+            task = pool.submit(control.infer, [sys.executable, '-c', 'import time; time.sleep(15)'])
+            try:
+                self.assertTrue(started.wait(3))
+                control.request('pause')
+                self.assertTrue(paused.wait(3))
+                self.assertIsNone(child[0].poll())
+            finally:
+                control.request('cancel')
+            with self.assertRaises(InterruptedError):
+                task.result(timeout=3)
+        self.assertLess(child[0].returncode, 0)
+        self.assertFalse(control.request('resume')['accepted'])
+
+    def test_http_controls_are_bound_to_one_turn(self):
+        import threading
+        import urllib.request
+        import urllib.error
+        from agent.daemon import AgentRuntime, build_http_server
+
+        with TemporaryDirectory() as folder:
+            cfg = AgentConfig(daemon_token='fixture')
+            runtime = AgentRuntime(cfg, backend=SimpleNamespace(is_bridge=False))
+            orch = AgentOrchestrator(cfg, runtime.registry, Mock(), Path(folder))
+            runtime.orchestrator = orch
+            server = build_http_server(runtime, port=0)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            ready = threading.Event()
+            release = threading.Event()
+
+            def chat(**kwargs):
+                ready.set()
+                release.wait(5)
+                return ChatTurnResult(content='正常完成')
+
+            orch.model_client.chat.side_effect = chat
+            def post(path, **payload):
+                req = urllib.request.Request(f'http://127.0.0.1:{server.server_port}/api/chat' + path,
+                    data=json.dumps(payload).encode(), headers={'Authorization': 'Bearer fixture'})
+                return urllib.request.urlopen(req, timeout=5)
+
+            def control(action, **kw):
+                with post('/' + action, **kw) as response:
+                    return json.load(response)
+
+            def read(stream, kind):
+                while True:
+                    line = stream.readline()
+                    self.assertTrue(line, kind)
+                    if line.decode().strip() == 'event: ' + kind:
+                        return json.loads(stream.readline()[6:])
+
+            with post('', message='第一轮', session_id='isolated') as first:
+                ticket = read(first, 'session')
+                old = {'session_id': 'isolated', 'turn_id': ticket['turn_id']}
+                self.assertTrue(ready.wait(2))
+                try:
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        control('cancel')
+                    self.assertEqual(error.exception.code, 400)
+                    self.assertFalse(control('cancel', session_id='isolated', turn_id='stale')['accepted'])
+                    self.assertTrue(control('pause', **old)['accepted'])
+                    self.assertEqual(read(first, 'task_state')['state'], 'pausing')
+                finally:
+                    release.set()
+                self.assertEqual(read(first, 'task_state')['state'], 'paused')
+                self.assertTrue(control('resume', **old)['accepted'])
+                self.assertEqual(read(first, 'done')['stop_reason'], 'completed')
+            self.assertEqual(orch.turn_status('isolated')['state'], 'idle')
+            release.clear()
+            with post('', message='第二轮', session_id='isolated') as second:
+                current = read(second, 'session')
+                self.assertNotEqual(old['turn_id'], current['turn_id'])
+                try:
+                    self.assertFalse(control('cancel', **old)['accepted'])
+                    self.assertTrue(control('cancel', session_id='isolated', turn_id=current['turn_id'])['accepted'])
+                finally:
+                    release.set()
+                self.assertEqual(read(second, 'done')['stop_reason'], 'cancelled')
+
+
 class DeliveryRecovery(unittest.TestCase):
     """真实会话文件与受控工具。每次 run_turn 都重建编排器。"""
 
@@ -144,6 +270,101 @@ class DeliveryRecovery(unittest.TestCase):
         from agent.model_client import ModelAPIError
         return self.turn(batch(*calls), ModelAPIError('模拟规划中断'), text=text,
                          context={'document_path': str(self.doc)})
+
+    def test_cancelled_matte_without_export_resumes_after_restart(self):
+        from agent.engine_backend import write_scope
+
+        matte = call('semantic_matte', {'target': 'subject'})
+        orch = self.restart()
+
+        def stop(*args, **kwargs):
+            orch.cancel_session('draft')
+            write_scope.get().check()
+
+        self.registry.call.side_effect = stop
+        self.planner.chat.return_value = batch(matte)
+        first = orch.run_turn('把猫抠出来', session_id='draft', context={'document_path': str(self.doc)})
+        self.assertTrue(first['cancelled'])
+        self.assertTrue(first['task_progress']['can_resume'])
+        self.assertEqual(first['pending_issues'], [])
+        self.assertTrue(first['tool_trace'][0]['cancelled'])
+        self.assertFalse(first['task_progress']['export_requested'])
+        self.registry.call.side_effect = None
+        self.registry.call.return_value = {'layer_id': 8, 'target': 'subject', 'editable_mask_preserved': True,
+                                           'matte_review': {'verified': True}}
+        pending = self.restart().latest_session()
+        self.assertEqual(pending['resume_task_id'], first['task_progress']['task_id'])
+        out = self.turn(batch(matte, self.export), text='继续任务', context={'task_id': pending['resume_task_id']})
+        self.assertTrue(out['tool_trace'][1]['blocked'])
+        self.assertEqual(self.registry.call.call_count, 2)
+        self.assertTrue(out['task_progress']['resumed'])
+        self.assertFalse(out['task_progress']['export_requested'])
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+        self.assertFalse(self.restart().latest_session()['pending_deliveries'])
+
+    def test_cancel_after_matte_commit_does_not_repeat_when_resuming(self):
+        orch = self.restart()
+        matte = call('semantic_matte', {'target': 'subject'})
+        self.planner.chat.return_value = batch(matte)
+        self.registry.call.return_value = {'layer_id': 8, 'target': 'subject', 'editable_mask_preserved': True,
+                                           'matte_review': {'verified': True}}
+
+        def stop(event, payload):
+            if event == 'tool_result':
+                orch.cancel_session('draft')
+
+        first = orch.run_turn('抠图', session_id='draft', context={'document_path': str(self.doc)}, emit=stop)
+        self.assertTrue(first['cancelled'])
+        self.assertEqual(first['task_progress']['goals'][0]['status'], 'verified')
+        self.assertEqual(self.turn(context={'task_id': 'stale'})['stop_reason'], 'resume_conflict')
+        out = self.turn(batch(matte), text='继续抠图')
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+        self.assertEqual(self.registry.call.call_count, 1)
+
+    def test_pause_before_matte_then_manual_edit_blocks_dispatch(self):
+        orch = self.restart()
+        canvas = {'document': 'cat.jpg', 'width': 750, 'height': 563, 'layers': [],
+                  'tab_index': 0, 'document_id': 7, 'revision': 4}
+        self.registry.backend = Mock(is_bridge=True)
+        self.registry.backend.inspect.side_effect = lambda *_: dict(canvas)
+        self.planner.chat.return_value = batch(call('semantic_matte', {'target': 'subject'}))
+
+        def edit(event, data):
+            if event == 'tool_call':
+                orch.control_session('cat', 'pause')
+            if event == 'task_state' and data['state'] == 'paused':
+                canvas['revision'] += 1
+                orch.control_session('cat', 'resume', data['turn_id'])
+
+        result = orch.run_turn('帮我抠一下这只猫', session_id='cat', emit=edit)
+        self.assertEqual(result['stop_reason'], 'resume_conflict')
+        self.registry.call.assert_not_called()
+
+    def test_live_matte_resume_requires_unchanged_canvas_and_revision(self):
+        for sid, key in [('same', None), ('changed', 'revision'), ('other', 'document_id')]:
+            with self.subTest(sid=sid):
+                orch = self.restart()
+                state = {'document': 'cat.jpg', 'width': 750, 'height': 563, 'layers': [],
+                         'tab_index': 0, 'document_id': 62, 'revision': 9}
+                self.registry.backend = Mock(is_bridge=True)
+                self.registry.backend.inspect.side_effect = lambda *_: dict(state)
+                matte = call('semantic_matte', {'target': 'subject'})
+                self.registry.call.reset_mock()
+                self.registry.call.return_value = {'layer_id': 8, 'target': 'subject',
+                    'editable_mask_preserved': True, 'matte_review': {'verified': True}}
+                self.planner.chat.side_effect = [batch(matte), batch(matte), ChatTurnResult(content='完成')]
+
+                def cancel(event, data):
+                    if event == 'tool_call':
+                        orch.cancel_session(sid)
+
+                first = orch.run_turn('按新思路重新扣', session_id=sid, emit=cancel)
+                self.assertTrue(first['task_progress']['can_resume'])
+                if key:
+                    state[key] += 1
+                result = orch.run_turn('继续任务', session_id=sid)
+                self.assertEqual(result['stop_reason'], 'resume_conflict' if key else 'completed', result)
+                self.assertEqual(self.registry.call.call_count, 0 if key else 1)
 
     def test_premature_completion_replans_only_remaining_goals_once(self):
         self.registry.call.side_effect = [
@@ -698,6 +919,25 @@ class TurnReplay(unittest.TestCase):
         self.assertEqual(sum(e == 'approval_required' for e, _ in self.events), 1)
         self.assertTrue(out['tool_trace'][0]['cancelled'])
         self.assertTrue(out['tool_trace'][1]['blocked'])
+
+    def test_pause_during_approval_then_cancel_rejects_late_approval(self):
+        approvals = []
+
+        def stop(event, data):
+            if event == 'approval_required':
+                approvals.append(data['approval_id'])
+                self.orch.control_session('poster', 'pause')
+            if event == 'task_state' and data['state'] == 'paused':
+                self.orch.cancel_session('poster', data['turn_id'])
+
+        args = {'commands': [{'id': 'layer.flattenImage'}]}
+        result = self.replay(batch(call('command_batch', args)), emit=stop)
+        self.assertEqual(result['stop_reason'], 'cancelled')
+        self.assertEqual([e['state'] for k, e in self.events if k == 'task_state'],
+                         ['pausing', 'paused', 'stopping'])
+        self.registry.call.assert_not_called()
+        with self.assertRaises(KeyError):
+            self.orch.resolve_approval(approvals[0], True)
 
     def test_cancel_before_dispatch_prevents_current_and_following_edits(self):
         def cancel(event, data):

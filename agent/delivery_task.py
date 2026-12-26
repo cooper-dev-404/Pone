@@ -1,4 +1,4 @@
-"""单稿交付的会话检查点。仅恢复可重新核实的磁盘稿，不保存审批或模型响应。"""
+"""单稿交付的会话检查点。磁盘任务可持久化，实时画布只在当前服务内恢复，不保存审批或模型响应。"""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
@@ -19,7 +19,7 @@ def wants_resume(text: str, context: dict[str, Any]) -> bool:
     if 'resume_task' in context:
         return context['resume_task'] is True
     return bool(re.fullmatch(
-        r'(?:请)?(?:继续|接着|重试|恢复)(?:上次的?任务|完成|处理|导出|出图|交付|执行)?[吧。！!]*|resume',
+        r'(?:请)?(?:继续|接着|重试|恢复)(?:上次的?任务|任务|抠图|完成|处理|导出|出图|交付|执行)?[吧。！!]*|resume',
         text.strip(), re.I,
     ))
 
@@ -43,8 +43,10 @@ def action_key(tool: str, args: dict[str, Any]) -> str:
 @dataclass
 class DeliveryTask:
     document: str
-    version: list[int]
+    version: list[Any]
     goal: str
+    export_requested: bool = True
+    live: bool = False
     task_id: str = field(default_factory=lambda: secrets.token_hex(8))
     in_flight: str = ''
     require_text_edit: bool = False
@@ -68,13 +70,13 @@ class DeliveryTask:
 
     @classmethod
     def start(cls, path: str | None, goal: str, review: TurnReview, protect: bool) -> DeliveryTask | None:
-        if not path or not review.export_requested:
+        if not path or not (review.export_requested or any(g.tool == 'semantic_matte' for g in review.plan.goals)):
             return None
         doc = _document_key(path)
         version = revision(doc)
         if not version or not Path(doc).is_file():
             return None
-        return cls(doc, version, goal[:800], require_text_edit=review.require_text_edit,
+        return cls(doc, version, goal[:800], export_requested=review.export_requested, require_text_edit=review.require_text_edit,
                    requested_count=review.requested_count, protect_text=protect,
                    goals=[asdict(g) for g in review.plan.goals], auto_layout=review.plan.auto_layout)
 
@@ -86,16 +88,23 @@ class DeliveryTask:
             'task_id': self.task_id, 'document': self.document, 'goal': self.goal,
             'committed': sorted(set(self.actions.values())), 'delivery_dir': self.delivery_dir or None,
             'in_flight': self.in_flight or None, 'requested_count': self.requested_count,
+            'export_requested': self.export_requested,
         }
 
-    def conflict(self) -> str | None:
+    def conflict(self, live_version: list[Any] | None = None) -> str | None:
         if self.in_flight:
             return f'上次 {self.in_flight} 的执行结果未确认。请先核对稿件和交付目录，再明确发起新任务。'
+        if self.live:
+            if not live_version or live_version != self.version:
+                return '实时画布或版本已变化，不能继续旧任务。请核对后重新发起。'
+            return None
         if revision(self.document) != self.version:
             return '原稿已改变或不可用。已暂停恢复，请核对当前版本后重新说明要完成的操作。'
         return None
 
     def matches(self, tool: str, args: dict[str, Any]) -> bool:
+        if self.live and not args.get('document_path') and not args.get('sources'):
+            return True
         if tool == 'batch_export':
             sources = args.get('sources')
             return isinstance(sources, list) and len(sources) == 1 and _document_key(sources[0]) == self.document
@@ -159,9 +168,10 @@ class DeliveryTask:
             return
         if result.get('engine_used') == 'api':
             self.generated = True
-        if result.get('output'):
-            self.document = _document_key(result['output'])
-        self.version = revision(self.document) or []
+        if not self.live:
+            if result.get('output'):
+                self.document = _document_key(result['output'])
+            self.version = revision(self.document) or []
         self.delivery_dir = self.delivery_key = ''
         self.output_versions.clear()
         if tool == 'snapshot_undo':
@@ -193,7 +203,7 @@ class DeliveryTask:
 
     def restore(self, review: TurnReview) -> str:
         review.plan = TaskPlan(self.document, [Goal(**g) for g in self.goals], self.auto_layout)
-        review.export_requested = True
+        review.export_requested = self.export_requested
         review.requested_count = self.requested_count
         review.require_text_edit = self.require_text_edit
         review.performed.update(self.actions.values())
@@ -210,4 +220,5 @@ class DeliveryTask:
         data['failed_output'] = self.failed_output
         data['export_options'] = self.export_options
         data['failed_targets'] = {cid: key[2] for cid, (key, _) in list(self.failed_targets.items())[:5]}
-        return '恢复先前交付任务，以下是历史记录。已提交的修改不要重放，已有有效目录时直接汇报。' + compact_json(data)
+        guidance = '已有有效目录时直接汇报。' if self.export_requested else '原任务未要求导出，请勿调用 batch_export。'
+        return '恢复先前交付任务，以下是历史记录。已提交的修改不要重放。' + guidance + compact_json(data)

@@ -18,6 +18,7 @@ import time
 from typing import Any, Callable
 import zipfile
 
+from .turn_control import TurnControl
 from .bridge import BridgeClient, BridgeError, discover_live_bridge
 from .config import REPO_ROOT, TOOLS_DIR, agent_home, find_photocraft_cli, resolve_user_path
 
@@ -45,6 +46,7 @@ class WriteScope:
     protect_text: bool = False
     auto_layout: bool = False
     cost_limit: Callable[[], bool] | None = None
+    control: TurnControl | None = None
 
 
 # 工具可嵌套调用引擎。不同会话的取消信号和画布检查不能共用可变字段。

@@ -1295,12 +1295,14 @@ class DesignToolRegistry:
             document_path=args.get('document_path'),
             max_side=max_side,
         )
+        scope = write_scope.get()
         vision = self.model_client.vision_inspect(
             png_base64=rendered['png_base64'],
             question=question,
             width=rendered.get('width'),
             height=rendered.get('height'),
             locate_boxes=locate,
+            cancel_event=scope.control if scope else None,
         )
         # 若原图做了缩放，把预览像素坐标自动映射回原图坐标系
         src_size = rendered.get('source_size')

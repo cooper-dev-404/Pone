@@ -111,7 +111,10 @@ pre { margin:6px 0 0; overflow:auto; font-size:12px; background:#111418; padding
     </div>
     <div class="row">
       <textarea id="prompt" rows="2" placeholder="输入设计需求（⌘/Ctrl+Enter 发送），例如：把标题改成「周末上新」，给商品提亮一点"></textarea>
-      <button class="primary" style="height:56px;min-width:86px" onclick="send()">发送</button>
+      <button id="sendBtn" class="primary" onclick="send()">发送</button>
+      <button id="pauseBtn" hidden onclick="controlTurn(this.dataset.action)">暂停</button>
+      <button id="stopBtn" hidden class="danger" onclick="controlTurn('cancel')">停止</button>
+      <button id="continueBtn" hidden onclick="send(true)">继续任务</button>
     </div>
   </div>
 </main>
@@ -124,7 +127,28 @@ const PRESET_MODELS = {
   openrouter: ['deepseek/deepseek-chat-v3-0324', 'qwen/qwen2.5-vl-72b-instruct'],
   ollama: ['qwen2.5:14b', 'qwen2.5vl:7b']
 };
-let sessionId = null;
+let sessionId = null, turnId = null, resumeId = null, busy = false;
+function renderControls(state) {
+  const pause = document.getElementById('pauseBtn');
+  const stop = document.getElementById('stopBtn');
+  document.getElementById('sendBtn').hidden = busy;
+  document.getElementById('continueBtn').hidden = busy || !resumeId;
+  pause.hidden = stop.hidden = !busy;
+  pause.disabled = !turnId || state === 'stopping' || state === 'pausing';
+  stop.disabled = !turnId || state === 'stopping';
+  pause.dataset.action = state === 'paused' ? 'resume' : 'pause';
+  pause.textContent = state === 'paused' ? '继续' : state === 'pausing' ? '暂停中…' : '暂停';
+  stop.textContent = state === 'stopping' ? '停止中…' : '停止';
+}
+async function controlTurn(action) {
+  if (!turnId || !sessionId) return;
+  try {
+    const response = await fetch('/api/chat/' + action, { method:'POST', headers:headers(),
+      body:JSON.stringify({session_id:sessionId, turn_id:turnId}) });
+    const data = await response.json();
+    if (!data.accepted && busy) addMsg('tool', data.error || '本次运行已经结束。');
+  } catch (err) { addMsg('tool', '控制请求失败，任务可能仍在运行。' + err); }
+}
 const headers = () => ({ 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN });
 function setDoc(p) { document.getElementById('docPath').value = p; }
 function onPresetChange() {
@@ -197,14 +221,19 @@ async function copyMcp() {
 document.getElementById('prompt').addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); send(); }
 });
-async function send() {
+async function send(resume = false) {
+  if (busy) return;
   const input = document.getElementById('prompt');
-  const text = input.value.trim();
+  const text = resume ? '继续任务' : input.value.trim();
   if (!text) return;
-  input.value = '';
+  if (!resume) input.value = '';
+  busy = true;
+  renderControls('starting');
+  const approvals = [];
   addMsg('user', text);
   let currentEl = addMsg('assistant', '思考中…');
   let currentBuf = '';
+  try {
   const docField = document.getElementById('docPath');
   const startPath = docField.value.trim();
   const resp = await fetch('/api/chat', {
@@ -213,9 +242,12 @@ async function send() {
     body: JSON.stringify({
       session_id: sessionId,
       message: text,
-      context: { document_path: startPath || undefined },
+      context: { document_path: startPath || undefined,
+        ...(resume ? { resume_task:true, task_id:resumeId } : {}) },
     }),
   });
+  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+  let terminal = false;
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let rem = '';
@@ -231,7 +263,13 @@ async function send() {
       const dataStr = (lines.find(l => l.startsWith('data:')) || '').slice(5).trim();
       if (!dataStr) continue;
       const data = JSON.parse(dataStr);
-      if (ev === 'session') sessionId = data.session_id;
+      if (ev === 'session') {
+        sessionId = data.session_id;
+        turnId = data.turn_id;
+        resumeId = null;
+        renderControls(data.state);
+      }
+      if (ev === 'task_state' && data.turn_id === turnId) renderControls(data.state);
       if (ev === 'delta' && data.kind === 'content') {
         if (!currentEl) { currentEl = addMsg('assistant', ''); currentBuf = ''; }
         currentBuf += data.text;
@@ -243,8 +281,10 @@ async function send() {
         addMsg('tool', '▶ 调用工具 ' + data.tool + ' ' + JSON.stringify(data.arguments));
       }
       if (ev === 'tool_result') {
+        if (currentEl && !currentBuf) currentEl.remove();
         currentEl = null; currentBuf = '';
-        addMsg('tool', (data.ok ? '✓ ' : '✗ ') + data.tool + ' ' + JSON.stringify(data.result));
+        const status = data.result?.cancelled ? '已取消 ' : data.ok ? '✓ ' : '✗ ';
+        addMsg('tool', status + data.tool + ' ' + JSON.stringify(data.result));
       }
       if (ev === 'usage') {
         document.getElementById('usageBox').textContent =
@@ -255,20 +295,45 @@ async function send() {
         const card = addMsg('tool', '⚠ 需要确认：' + data.reason + '\\n');
         const okBtn = document.createElement('button'); okBtn.className = 'primary'; okBtn.textContent = '确认执行';
         const noBtn = document.createElement('button'); noBtn.className = 'danger'; noBtn.textContent = '取消';
-        okBtn.onclick = () => fetch('/api/approve', { method:'POST', headers:headers(), body:JSON.stringify({ approval_id:data.approval_id, approved:true }) });
-        noBtn.onclick = () => fetch('/api/approve', { method:'POST', headers:headers(), body:JSON.stringify({ approval_id:data.approval_id, approved:false }) });
+        approvals.push(okBtn, noBtn);
+        const approve = async approved => {
+          okBtn.disabled = noBtn.disabled = true;
+          try {
+            const r = await fetch('/api/approve', { method:'POST', headers:headers(),
+              body:JSON.stringify({approval_id:data.approval_id, approved}) });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+          } catch (err) {
+            if (busy && !terminal) okBtn.disabled = noBtn.disabled = false;
+            addMsg('tool', '审批提交失败 ' + err);
+          }
+        };
+        okBtn.onclick = () => approve(true);
+        noBtn.onclick = () => approve(false);
         card.appendChild(okBtn); card.appendChild(noBtn);
       }
       if (ev === 'done') {
+        terminal = true;
+        resumeId = data.task_progress?.can_resume ? data.task_progress.task_id : null;
         if (data.active_document && docField.value.trim() === startPath) setDoc(data.active_document);
         if (currentEl && !currentBuf) { currentEl.textContent = data.reply || '完成'; }
         else if (data.reply) { addMsg('assistant', data.reply); }
       }
       if (ev === 'error') {
+        terminal = true;
         if (currentEl && !currentBuf) currentEl.textContent = '出错：' + data.message;
         else addMsg('assistant', '出错：' + data.message);
       }
     }
+  }
+  if (!terminal) throw new Error('连接中断，请检查稿件与任务状态。');
+  } catch (err) {
+    if (currentEl && !currentBuf) currentEl.remove();
+    addMsg('tool', String(err));
+  } finally {
+    approvals.forEach(btn => { btn.disabled = true; });
+    busy = false;
+    turnId = null;
+    renderControls('idle');
   }
 }
 refresh();
@@ -508,9 +573,19 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
                 self._send_json(HTTPStatus.OK, runtime.orchestrator.new_session())
                 return
 
-            if path == '/api/chat/cancel':
-                res = runtime.orchestrator.cancel_session(body.get('session_id'))
-                append_daemon_log('INFO', f'chat cancelled: {res}')
+            if path in ('/api/chat/cancel', '/api/chat/pause', '/api/chat/resume'):
+                action = path.rsplit('/', 1)[1]
+                sid, tid = body.get('session_id'), body.get('turn_id')
+                try:
+                    if action == 'cancel':
+                        res = runtime.orchestrator.cancel_session(sid, tid)
+                    else:
+                        if not isinstance(tid, str) or not tid:
+                            raise ValueError('暂停和继续需要 turn_id。')
+                        res = runtime.orchestrator.control_session(sid, action, tid)
+                except ValueError as err:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(err)})
+                    return
                 self._send_json(HTTPStatus.OK, res)
                 return
 
@@ -598,11 +673,17 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
 
             threading.Thread(target=_worker, daemon=True).start()
             streamed_in_step = False
+            active = None
             while True:
-                item = events.get()
+                try:
+                    item = events.get(timeout=5)
+                except queue.Empty:
+                    item = ('heartbeat', {})
                 if item is None:
                     break
                 ev, data = item
+                if ev == 'session':
+                    active = data
                 if ev in ('step_start', 'tool_call', 'tool_result'):
                     streamed_in_step = False
                 elif ev == 'delta' and data.get('kind') == 'content' and data.get('text'):
@@ -614,6 +695,8 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
                     self.wfile.write(frame)
                     self.wfile.flush()
                 except OSError:
+                    if active and active.get('turn_id'):
+                        runtime.orchestrator.cancel_session(active['session_id'], active['turn_id'])
                     break
 
     return ThreadingHTTPServer((bind_host, bind_port), Handler)

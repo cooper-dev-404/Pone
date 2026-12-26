@@ -28,6 +28,7 @@ from .engine_backend import CanvasChanged, WriteScope, canvas_identity, write_sc
 from .model_client import ModelAPIError, OpenAICompatClient, UsageStats
 from .tools_registry import DesignToolRegistry
 from .task_plan import TaskPlan, instructions, local_matte_only
+from .turn_control import TurnControl
 from .turn_harness import (
     InvalidToolArguments, TurnGuard, TurnReview, normalize_calls, parse_call, review_message,
     _document_key, action_signature, export_count, requests_export, validate_arguments,
@@ -104,6 +105,7 @@ class AgentSession:
     usage: UsageStats = field(default_factory=UsageStats)
     active_document: str | None = None
     deliveries: dict[str, DeliveryTask] = field(default_factory=dict)
+    live_task: DeliveryTask | None = None
     last_doc_fingerprint: str = ''
     last_layer_names: list[str] = field(default_factory=list)
     frozen_tools_schema: list[dict[str, Any]] | None = None
@@ -135,7 +137,7 @@ class AgentOrchestrator:
         self._system_prompt = build_static_system_prompt(registry.specialist_catalog_prompt())
         self._sessions: dict[str, AgentSession] = {}
         self._approvals: dict[str, PendingApproval] = {}
-        self._cancel_events: dict[str, threading.Event] = {}
+        self._controls: dict[str, TurnControl] = {}
         self._lock = threading.Lock()
 
     @property
@@ -261,6 +263,16 @@ class AgentOrchestrator:
             'usage': session.usage.to_dict(),
         }
 
+    def _live_version(self, expected_id=None) -> list[Any] | None:
+        try:
+            current = self.registry.backend.inspect(None)
+        except Exception:
+            return None
+        identity = canvas_identity(current)
+        if (expected_id and identity != expected_id) or identity[2] is None or current.get('revision') is None:
+            return None
+        return [*identity, current['revision']]
+
     def latest_session(self) -> dict[str, Any] | None:
         ptr = self._latest_pointer()
         sid: str | None = None
@@ -274,9 +286,14 @@ class AgentOrchestrator:
         if not sid:
             return None
         session = self.get_or_create_session(sid)
+        pending = session.live_task if self.registry.backend.is_bridge else session.deliveries.get(
+            _document_key(session.active_document))
+        resumable = pending and self.turn_status(sid)['state'] == 'idle' and not pending.conflict(
+            self._live_version() if pending.live else None)
         return {
             'session_id': session.session_id,
             'active_document': session.active_document,
+            'resume_task_id': pending.task_id if resumable else None,
             'pending_deliveries': [t.summary() for t in session.deliveries.values()],
             'ui_items': session.ui_items[-MAX_PERSISTED_UI_ITEMS:],
             'usage': session.usage.to_dict(),
@@ -314,20 +331,31 @@ class AgentOrchestrator:
             'active_sessions': len(self._sessions),
         }
 
-    def cancel_session(self, session_id: str | None = None) -> dict[str, Any]:
-        cancelled_ids: list[str] = []
+    def turn_status(self, session_id: str) -> dict[str, Any]:
         with self._lock:
-            targets = [session_id] if session_id else list(self._cancel_events.keys())
-            for sid in targets:
-                ev = self._cancel_events.get(sid)
-                if ev is not None:
-                    ev.set()
-                    cancelled_ids.append(sid)
-            for apr in self._approvals.values():
-                if not session_id or apr.session_id == session_id:
-                    apr.approved = False
-                    apr.event.set()
-        return {'cancelled': bool(cancelled_ids), 'session_ids': cancelled_ids}
+            control = self._controls.get(session_id)
+        return control.status() if control else {'session_id': session_id, 'state': 'idle'}
+
+    def control_session(self, session_id: str, action: str, turn_id: str | None = None) -> dict[str, Any]:
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError('任务控制需要 session_id。')
+        with self._lock:
+            control = self._controls.get(session_id)
+        if not control or (turn_id is not None and control.turn_id != turn_id):
+            return {'accepted': False, 'state': 'stale', 'session_id': session_id}
+        result = control.request(action)
+        if action == 'cancel' and result['accepted']:
+            with self._lock:
+                if self._controls.get(session_id) is control:
+                    for apr in self._approvals.values():
+                        if apr.session_id == session_id:
+                            apr.approved = False
+                            apr.event.set()
+        return result
+
+    def cancel_session(self, session_id: str, turn_id: str | None = None) -> dict[str, Any]:
+        result = self.control_session(session_id, 'cancel', turn_id)
+        return {**result, 'cancelled': result['accepted'], 'session_ids': [session_id] if result['accepted'] else []}
 
     def resolve_approval(self, approval_id: str, approved: bool) -> dict[str, Any]:
         with self._lock:
@@ -342,7 +370,7 @@ class AgentOrchestrator:
 
     def _request_approval(
         self, session: AgentSession, name: str, arguments: dict[str, Any], reason: str,
-        emit: Callable[[str, dict[str, Any]], None], cancel_ev: threading.Event,
+        emit: Callable[[str, dict[str, Any]], None], cancel_ev: TurnControl,
     ) -> bool:
         approval = PendingApproval(
             approval_id=f'apr-{secrets.token_hex(6)}', session_id=session.session_id,
@@ -356,7 +384,13 @@ class AgentOrchestrator:
             emit('approval_required', {
                 'approval_id': approval.approval_id, 'tool': name, 'arguments': arguments, 'reason': reason,
             })
-            return approval.event.wait(timeout=300.0) and bool(approval.approved)
+            remaining = 300.0
+            while remaining > 0 and cancel_ev.checkpoint():
+                start = time.monotonic()
+                if approval.event.wait(timeout=min(remaining, 0.1)):
+                    return bool(approval.approved)
+                remaining -= time.monotonic() - start
+            return False
         finally:
             with self._lock:
                 self._approvals.pop(approval.approval_id, None)
@@ -375,23 +409,28 @@ class AgentOrchestrator:
                 emit(event_type, data)
 
         session = self.get_or_create_session(session_id)
-        cancel_ev = threading.Event()
+        cancel_ev = TurnControl(session.session_id, _emit)
         with self._lock:
-            if session.session_id in self._cancel_events:
+            if session.session_id in self._controls:
                 raise RuntimeError('当前会话正在执行任务，请等待结束或先停止。')
-            self._cancel_events[session.session_id] = cancel_ev
+            self._controls[session.session_id] = cancel_ev
 
         try:
-            return self._run_turn_inner(
+            _emit('session', cancel_ev.status())
+            result = self._run_turn_inner(
                 session, user_message, context, _emit, emit is not None, auto_approve, cancel_ev, confirm,
             )
         finally:
             try:
+                cancel_ev.finish()
                 _close_dangling_tool_calls(session.messages)
                 self._save_session(session)
             finally:
                 with self._lock:
-                    self._cancel_events.pop(session.session_id, None)
+                    self._controls.pop(session.session_id, None)
+        result['turn_id'] = cancel_ev.turn_id
+        _emit('done', result)
+        return result
 
     def _collect_live_canvas_outline(
         self, session: AgentSession,
@@ -420,7 +459,7 @@ class AgentOrchestrator:
         _emit: Callable[[str, dict[str, Any]], None],
         streaming_enabled: bool,
         auto_approve: bool,
-        cancel_ev: threading.Event,
+        cancel_ev: TurnControl,
         confirm: ConfirmTool | None,
     ) -> dict[str, Any]:
         ctx = context or {}
@@ -498,22 +537,36 @@ class AgentOrchestrator:
         resumed = False
         conflict = None
         task = None
-        if resume and (session.deliveries or ctx.get('resume_task') is True):
-            task = session.deliveries.get(active) if not live else None
-            if not task:
+
+        def task_conflict() -> str | None:
+            return task.conflict(self._live_version(canvas_id) if live else None) if task else None
+
+        if resume and (session.deliveries or session.live_task or ctx.get('resume_task') is True
+                       or '任务' in raw_user_text or '抠图' in raw_user_text):
+            task = session.live_task if live else session.deliveries.get(active)
+            if not task or (ctx.get('task_id') and ctx['task_id'] != task.task_id):
                 conflict = '当前稿件没有匹配的待交付任务。请切回原稿，或明确说明新的操作。'
             else:
-                conflict = task.conflict()
+                conflict = task_conflict()
                 if not conflict:
                     resumed = True
                     protect_text = protect_text or task.protect_text
                     ctx_lines.append(task.restore(review))
         elif not live:
             task = DeliveryTask.start(session.active_document, raw_user_text, review, protect_text)
+        elif any(g.tool == 'semantic_matte' for g in review.plan.goals):
+            stamp = self._live_version(canvas_id) if canvas_id else None
+            if stamp:
+                task = DeliveryTask(target, stamp, raw_user_text[:800], live=True,
+                                    export_requested=review.export_requested, requested_count=review.requested_count,
+                                    protect_text=protect_text, require_text_edit=review.require_text_edit)
 
         # 写前记录未决状态，写后再记录结果。进程异常退出时不会把未知结果当成未执行。
         def checkpoint() -> bool:
             if task is None:
+                return True
+            if task.live:
+                session.live_task = task
                 return True
             for path, previous in list(session.deliveries.items()):
                 if previous is task:
@@ -532,7 +585,6 @@ class AgentOrchestrator:
         session.messages.append({'role': 'user', 'content': user_content})
         session.ui_items.append({'kind': 'user', 'text': raw_user_text})
         session.updated_at = time.time()
-        _emit('session', {'session_id': session.session_id})
 
         tool_trace: list[dict[str, Any]] = []
         final_text = ''
@@ -555,7 +607,7 @@ class AgentOrchestrator:
             return round(session.usage.estimated_cost_cny - turn_start_cost, 6) >= max_turn_cost
 
         def check_target() -> None:
-            if task and revision(task.document) != task.version:
+            if task and not task.live and revision(task.document) != task.version:
                 raise CanvasChanged('交付任务的源稿已改变，已停止提交。')
             if cancel_ev.is_set():
                 raise InterruptedError('已停止，取消后续写入。')
@@ -573,12 +625,12 @@ class AgentOrchestrator:
                 raise InterruptedError('已停止，取消后续写入。')
 
         scope = WriteScope(session.session_id, check_target, generated_assets, protect_text,
-                           review.plan.auto_layout, cost_limit_reached)
+                           review.plan.auto_layout, cost_limit_reached, cancel_ev)
         for step in range(1, max_steps + 1):
             if conflict:
                 stop_reason = 'resume_conflict'
                 break
-            if cancel_ev.is_set():
+            if not cancel_ev.checkpoint():
                 cancelled = True
                 break
             if cost_limit_reached():
@@ -590,6 +642,9 @@ class AgentOrchestrator:
                     session.epoch_compactions += 1
             _emit('step_start', {'step': step, 'max_steps': max_steps})
 
+            if not cancel_ev.checkpoint():
+                cancelled = True
+                break
             # 导出声明须等完整回复和交付记录核对后才能发给用户。
             buffered: list[str] = []
 
@@ -620,7 +675,7 @@ class AgentOrchestrator:
             session.usage.add(turn.model, turn.usage)
             _emit('usage', session.usage.to_dict())
 
-            if cancel_ev.is_set() or turn.finish_reason == 'cancelled':
+            if not cancel_ev.checkpoint() or turn.finish_reason == 'cancelled':
                 cancelled = True
                 final_text = '已停止生成。'
                 break
@@ -631,7 +686,7 @@ class AgentOrchestrator:
                 stop_reason = 'incomplete'
                 break
             if task:
-                conflict = task.conflict()
+                conflict = task_conflict()
                 if conflict:
                     stop_reason = 'resume_conflict'
                     break
@@ -693,7 +748,7 @@ class AgentOrchestrator:
                 def record(payload: dict[str, Any], *, ok: bool = False, model_result: Any = None,
                            reused: bool = False) -> None:
                     nonlocal failed_output, conflict
-                    if not live and parsed_args.get('output_path') and tool_name in DOC_PATH_AUTO_FILL_TOOLS:
+                    if not payload.get('cancelled') and not live and parsed_args.get('output_path') and tool_name in DOC_PATH_AUTO_FILL_TOOLS:
                         failed_output = None if ok else parsed_args['output_path']
                     entry = {'tool': tool_name, 'args': parsed_args, 'ok': ok, 'tool_call_id': tc['id'], 'step': step}
                     if reused:
@@ -707,12 +762,15 @@ class AgentOrchestrator:
                         (spec is not None and spec.risk != 'safe')
                         or (tool_name == 'snapshot_undo' and parsed_args.get('action') == 'undo')
                     )
-                    if not reused and (tool_name in ('batch_export', 'canvas_observe')
-                                       or (doc_write and not payload.get('blocked'))):
+                    if not (reused or payload.get('cancelled') or payload.get('unrequested')) and (
+                        tool_name in ('batch_export', 'canvas_observe') or (doc_write and not payload.get('blocked'))
+                    ):
                         review.record(tool_name, parsed_args, payload, ok, tc['id'])
                     if task and tracked:
                         if ok:
                             task.committed(tool_name, parsed_args, payload)
+                            if task.live and tool_name != 'batch_export':
+                                task.version = self._live_version(canvas_id) or []
                             if tool_name == 'snapshot_undo':
                                 replay_keys.clear()
                         task.in_flight = ''
@@ -727,6 +785,7 @@ class AgentOrchestrator:
                     session.messages.append({'role': 'tool', 'tool_call_id': tc['id'], 'content': content})
                     session.ui_items.append({
                         'kind': 'tool', 'tool': tool_name, 'ok': ok, 'detail': content[:400],
+                        'cancelled': bool(payload.get('cancelled')),
                         'variants': payload.get('variants_created'),
                     })
                     if tracked and not checkpoint():
@@ -736,7 +795,7 @@ class AgentOrchestrator:
                 if conflict:
                     record({'blocked': True, 'error': conflict})
                     continue
-                if cancel_ev.is_set():
+                if not cancel_ev.checkpoint():
                     record({'cancelled': True, 'message': '用户已停止本次生成。'})
                     continue
                 # 同一批中的视觉调用也会产生用量，每次审批和执行前重新计算。
@@ -775,6 +834,9 @@ class AgentOrchestrator:
                         record({'blocked': True, 'error': conflict})
                         continue
                     if tool_name == 'batch_export':
+                        if resumed and task and not task.export_requested:
+                            record({'blocked': True, 'unrequested': True, 'error': '原任务没有要求导出，请只完成剩余修改。'})
+                            continue
                         if task and task.matches(tool_name, parsed_args):
                             if resumed:
                                 parsed_args = {**task.export_options, **parsed_args}
@@ -834,6 +896,9 @@ class AgentOrchestrator:
                     record({'blocked': True, 'error': '本轮写入已达上限，未执行后续请求。'})
                     continue
                 _emit('tool_call', {'tool': tool_name, 'arguments': parsed_args, 'tool_call_id': tc['id']})
+                if not cancel_ev.checkpoint():
+                    record({'cancelled': True, 'message': '用户已停止本次生成。'})
+                    continue
                 if needs_confirm and auto_approve is not True:
                     approved = False
                     if confirm and not cancel_ev.is_set():
@@ -844,7 +909,7 @@ class AgentOrchestrator:
                         guard.declined.add(signature)
                         record({'cancelled': True, 'message': '操作未获批准，请勿重复请求。'})
                         continue
-                if cancel_ev.is_set():
+                if not cancel_ev.checkpoint():
                     record({'cancelled': True, 'message': '用户已停止本次生成。'})
                     continue
 
@@ -863,11 +928,11 @@ class AgentOrchestrator:
                         session.last_layer_names = []
                         record({'blocked': True, 'error': '无法确认仍是原画布，未执行本次写入。'})
                         continue
-                if cancel_ev.is_set():
+                if not cancel_ev.checkpoint():
                     record({'cancelled': True, 'message': '用户已停止本次生成。'})
                     continue
                 if task and is_write and task.matches(tool_name, parsed_args):
-                    conflict = task.conflict()
+                    conflict = task_conflict()
                     if conflict:
                         record({'blocked': True, 'error': conflict})
                         continue
@@ -899,6 +964,9 @@ class AgentOrchestrator:
                     record({'blocked': True, 'error': str(err)})
                     continue
                 except Exception as err:
+                    if isinstance(err, InterruptedError) and cancel_ev.is_set():
+                        record({'cancelled': True, 'message': '已停止，未提交本次操作。'})
+                        continue
                     guard.failures[tool_name] += 1
                     failure = enrich_tool_error(
                         tool_name, str(err), args=parsed_args, layer_names=session.last_layer_names,
@@ -935,7 +1003,7 @@ class AgentOrchestrator:
                     session.offloaded_count += 1
                 record(stripped, ok=True, model_result=for_llm)
 
-            if cancel_ev.is_set():
+            if not cancel_ev.checkpoint():
                 cancelled = True
                 break
             if cost_limit_reached():
@@ -1002,7 +1070,10 @@ class AgentOrchestrator:
             session.ui_items.append({'kind': 'assistant', 'text': final_text})
 
         if task and not conflict:
-            if stop_reason == 'completed':
+            if task.live:
+                task.save_review(review, failed_output)
+                session.live_task = None if stop_reason == 'completed' else task
+            elif stop_reason == 'completed':
                 session.deliveries.pop(task.document, None)
             else:
                 task.save_review(review, failed_output)
@@ -1017,6 +1088,8 @@ class AgentOrchestrator:
             'pending_issues': issues,
             'task_progress': {
                 'task_id': task.task_id if task else None,
+                'can_resume': bool(task and not conflict and stop_reason not in ('completed', 'canvas_changed')
+                                   and task.version and not task.in_flight),
                 'resumed': resumed,
                 'reused_calls': sum(bool(t.get('reused')) for t in tool_trace),
                 'successful_actions': sorted(review.performed),
@@ -1038,7 +1111,6 @@ class AgentOrchestrator:
                 'offloaded_count': session.offloaded_count,
             },
         }
-        _emit('done', summary)
         return summary
 
 

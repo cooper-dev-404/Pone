@@ -94,17 +94,22 @@ pub struct ConfigSnapshot {
 #[derive(Debug, Clone)]
 pub enum AgentUiEvent {
     Session(String),
+    Started(String, String),
+    TaskState(String, String),
+    StreamError(String),
     SessionRestored {
         session_id: String,
         items: Vec<ChatItem>,
+        resume_id: Option<String>,
         usage: UsageSummary,
     },
     DeltaContent(String),
     ToolCall { tool: String, detail: String },
+    ToolCancelled(String),
     ToolResult { tool: String, ok: bool, detail: String, variants: Vec<String> },
     ApprovalRequired { approval_id: String, reason: String },
     Usage(UsageSummary),
-    Done(String),
+    Done(String, Option<String>),
     Notice(String),
     Error(String),
     ConfigLoaded(Box<ConfigSnapshot>),
@@ -131,6 +136,9 @@ pub struct AgentPanelState {
     pub input: String,
     pub reference_image_path: String,
     pub busy: bool,
+    turn_id: Option<String>,
+    task_state: String,
+    resume_id: Option<String>,
     pub items: Vec<ChatItem>,
     pub usage: UsageSummary,
     pub preset: String,
@@ -177,6 +185,9 @@ impl Default for AgentPanelState {
             input: String::new(),
             reference_image_path: String::new(),
             busy: false,
+            turn_id: None,
+            task_state: String::new(),
+            resume_id: None,
             items: vec![welcome_item()],
             usage: UsageSummary::default(),
             preset: "deepseek".into(),
@@ -287,6 +298,7 @@ impl AgentPanelState {
                         let _ = tx.send(AgentUiEvent::SessionRestored {
                             session_id: sid.to_string(),
                             items: restored,
+                            resume_id: latest["resume_task_id"].as_str().map(str::to_string),
                             usage: u,
                         });
                     }
@@ -301,10 +313,26 @@ impl AgentPanelState {
     fn poll_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                AgentUiEvent::Session(sid) => self.session_id = Some(sid),
-                AgentUiEvent::SessionRestored { session_id, items, usage } => {
+                AgentUiEvent::Session(sid) => {
+                    if !self.busy && self.session_id.is_none() {
+                        self.session_id = Some(sid);
+                    }
+                }
+                AgentUiEvent::Started(sid, tid) => {
+                    self.session_id = Some(sid);
+                    self.turn_id = Some(tid);
+                    self.task_state = "running".into();
+                }
+                AgentUiEvent::TaskState(tid, state) => {
+                    if self.turn_id.as_ref() == Some(&tid) {
+                        self.task_state = state;
+                    }
+                }
+                AgentUiEvent::SessionRestored { session_id, items, usage, resume_id } => {
+                    if self.busy || self.session_id.is_some() { continue; }
                     self.session_id = Some(session_id);
                     self.items = items;
+                    self.resume_id = resume_id;
                     self.usage = usage;
                 }
                 AgentUiEvent::DeltaContent(delta) => {
@@ -314,7 +342,18 @@ impl AgentPanelState {
                         self.items.push(ChatItem::Assistant(delta));
                     }
                 }
+                AgentUiEvent::ToolCancelled(tool) => {
+                    let message = ChatItem::Notice(format!("已取消 · {}", friendly_tool_label(&tool, false, None)));
+                    if let Some(item) = self.items.iter_mut().rev().find(|item|
+                        matches!(item, ChatItem::ToolStep { tool: name, ok: None, .. } if name == &tool)
+                    ) {
+                        *item = message;
+                    } else {
+                        self.items.push(message);
+                    }
+                }
                 AgentUiEvent::ToolCall { tool, detail } => {
+                    self.clear_placeholder();
                     let label = friendly_tool_label(&tool, false, None);
                     self.items.push(ChatItem::ToolStep {
                         tool,
@@ -363,20 +402,19 @@ impl AgentPanelState {
                     });
                 }
                 AgentUiEvent::Usage(u) => self.usage = u,
-                AgentUiEvent::Done(reply) => {
-                    self.busy = false;
+                AgentUiEvent::Done(reply, resume_id) => {
+                    self.end_turn();
+                    self.resume_id = resume_id;
                     match self.items.last_mut() {
-                        Some(ChatItem::Assistant(buf)) if buf.is_empty() => {
-                            *buf = if reply.is_empty() { "已完成。".into() } else { reply };
-                        }
                         Some(ChatItem::Assistant(_)) => {}
                         _ if !reply.is_empty() => self.items.push(ChatItem::Assistant(reply)),
                         _ => {}
                     }
                 }
                 AgentUiEvent::Notice(msg) => self.items.push(ChatItem::Notice(msg)),
-                AgentUiEvent::Error(msg) => {
-                    self.busy = false;
+                AgentUiEvent::Error(msg) => self.items.push(ChatItem::Error(msg)),
+                AgentUiEvent::StreamError(msg) => {
+                    self.end_turn();
                     self.items.push(ChatItem::Error(msg));
                 }
                 AgentUiEvent::ConfigLoaded(cfg) => {
@@ -416,6 +454,24 @@ impl AgentPanelState {
         }
     }
 
+    fn clear_placeholder(&mut self) {
+        self.items.retain(|item| !matches!(item, ChatItem::Assistant(text) if text.is_empty()));
+    }
+
+    fn end_turn(&mut self) {
+        self.clear_placeholder();
+        self.busy = false;
+        self.turn_id = None;
+        self.task_state.clear();
+        for item in &mut self.items {
+            if let ChatItem::Approval { resolved, .. } = item {
+                resolved.get_or_insert(false);
+            } else if let ChatItem::ToolStep { tool, ok: None, .. } = item {
+                *item = ChatItem::Notice(format!("结果未确认 · {}", friendly_tool_label(tool, false, None)));
+            }
+        }
+    }
+
     fn send_prompt(&mut self, prompt: String, canvas: CanvasContext, ctx: egui::Context) {
         let trimmed = prompt.trim().to_string();
         if trimmed.is_empty() || self.busy {
@@ -427,6 +483,7 @@ impl AgentPanelState {
             return;
         }
         self.busy = true;
+        self.task_state = "starting".into();
         self.items.push(ChatItem::User(trimmed.clone()));
         self.items.push(ChatItem::Assistant(String::new()));
 
@@ -437,6 +494,11 @@ impl AgentPanelState {
             "has_selection": canvas.has_selection,
             "selection_bounds": canvas.selection_bounds,
         });
+        if trimmed == "继续任务" && let Some(id) = self.resume_id.as_ref() {
+            context_obj["resume_task"] = json!(true);
+            context_obj["task_id"] = json!(id);
+        }
+        self.resume_id = None;
         let ref_img = self.reference_image_path.trim().to_string();
         if !ref_img.is_empty()
             && let Some(obj) = context_obj.as_object_mut()
@@ -458,7 +520,7 @@ impl AgentPanelState {
             });
             std::thread::spawn(move || {
                 if let Err(err) = stream_chat_sse(&host, port, &token, &payload, &tx, &ctx) {
-                    let _ = tx.send(AgentUiEvent::Error(err));
+                    let _ = tx.send(AgentUiEvent::StreamError(err));
                     ctx.request_repaint();
                 }
             });
@@ -471,29 +533,32 @@ impl AgentPanelState {
         }
     }
 
-    fn cancel_generation(&mut self, ctx: egui::Context) {
-        self.reload_local_credentials();
+    fn control_turn(&mut self, action: &'static str, ctx: egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let (Some(sid), Some(tid)) = (self.session_id.clone(), self.turn_id.clone()) else { return; };
             let host = self.daemon_host.clone();
             let port = self.daemon_port;
             let token = self.daemon_token.clone();
-            let session_id = self.session_id.clone();
             let tx = self.tx.clone();
             std::thread::spawn(move || {
-                let _ = http_json(&host, port, "POST", "/api/chat/cancel", &token, Some(&json!({ "session_id": session_id })));
-                let _ = tx.send(AgentUiEvent::Notice("已请求停止当前生成。".into()));
+                let path = format!("/api/chat/{action}");
+                let payload = json!({"session_id": sid, "turn_id": tid});
+                match http_json(&host, port, "POST", &path, &token, Some(&payload)) {
+                    Ok(data) if data["accepted"].as_bool() == Some(true) => {}
+                    Ok(_) => { let _ = tx.send(AgentUiEvent::Notice("该次任务已结束或无法操作。".into())); }
+                    Err(err) => { let _ = tx.send(AgentUiEvent::Error(format!("操作请求失败，请核对任务状态。{err}"))); }
+                }
                 ctx.request_repaint();
             });
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = ctx;
+        let _ = (action, ctx);
     }
 
     fn start_new_session(&mut self, ctx: egui::Context) {
-        if self.busy {
-            self.cancel_generation(ctx.clone());
-        }
+        if self.busy { return; }
+        self.resume_id = None;
         self.reload_local_credentials();
         self.session_id = None;
         self.busy = false;
@@ -818,10 +883,10 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                             state.fetch_diagnostics(ctx.clone());
                         }
                     }
-                    if ui.small_button("撤销").on_hover_text("原子撤销最近一轮 AI 修改").clicked() {
+                    if ui.add_enabled(!state.busy, egui::Button::new("撤销").small()).on_hover_text("原子撤销最近一轮 AI 修改").clicked() {
                         state.trigger_undo(ctx.clone());
                     }
-                    if ui.small_button("新对话").on_hover_text("清空当前对话并开启新会话").clicked() {
+                    if ui.add_enabled(!state.busy, egui::Button::new("新对话").small()).on_hover_text("清空当前对话并开启新会话").clicked() {
                         state.start_new_session(ctx.clone());
                     }
                 });
@@ -1058,12 +1123,25 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if state.busy {
-                        let stop_btn = egui::Button::new(RichText::new("停止").color(Color32::WHITE))
+                        let enabled = state.turn_id.is_some() && state.task_state != "stopping";
+                        let stop = if state.task_state == "stopping" { "停止中…" } else { "停止" };
+                        let stop_btn = egui::Button::new(RichText::new(stop).color(Color32::WHITE))
                             .fill(Color32::from_rgb(190, 58, 52));
-                        if ui.add(stop_btn).clicked() {
-                            state.cancel_generation(ctx.clone());
+                        if ui.add_enabled(enabled, stop_btn).clicked() {
+                            state.control_turn("cancel", ctx.clone());
+                        }
+                        let (label, action) = match state.task_state.as_str() {
+                            "paused" => ("继续", "resume"),
+                            "pausing" => ("暂停中…", "pause"),
+                            _ => ("暂停", "pause"),
+                        };
+                        if ui.add_enabled(enabled && state.task_state != "pausing", egui::Button::new(label)).clicked() {
+                            state.control_turn(action, ctx.clone());
                         }
                     } else {
+                        if state.resume_id.is_some() && ui.button("继续任务").clicked() {
+                            state.send_prompt("继续任务".into(), canvas_ctx.clone(), ctx.clone());
+                        }
                         let btn = ui.add_enabled(!state.input.trim().is_empty(), egui::Button::new("发送"));
                         if btn.clicked() || (shortcut_send && !state.input.trim().is_empty()) {
                             let text = std::mem::take(&mut state.input);
@@ -1384,6 +1462,10 @@ fn parse_persisted_ui_items(latest: &Value) -> Vec<ChatItem> {
             }
             Some("tool") => {
                 let tool = entry.get("tool").and_then(Value::as_str).unwrap_or("tool").to_string();
+                if entry["cancelled"] == true {
+                    items.push(ChatItem::Notice(format!("已取消 · {}", friendly_tool_label(&tool, false, None))));
+                    continue;
+                }
                 let ok = entry.get("ok").and_then(Value::as_bool).unwrap_or(true);
                 let detail = entry.get("detail").and_then(Value::as_str).unwrap_or("").to_string();
                 let variants: Vec<String> = entry
@@ -1629,13 +1711,14 @@ fn stream_chat_sse(
         line.clear();
         let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
         if n == 0 {
-            break;
+            return Err("服务连接提前中断，请检查原稿及任务状态。".into());
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             if !data_buf.is_empty() {
                 dispatch_sse_event(&event_name, &data_buf, tx);
                 ctx.request_repaint();
+                if event_name == "done" || event_name == "error" { return Ok(()); }
             }
             event_name.clear();
             data_buf.clear();
@@ -1650,7 +1733,6 @@ fn stream_chat_sse(
             data_buf.push_str(d.trim());
         }
     }
-    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1661,7 +1743,16 @@ fn dispatch_sse_event(event: &str, data_str: &str, tx: &Sender<AgentUiEvent>) {
     match event {
         "session" => {
             if let Some(sid) = data.get("session_id").and_then(Value::as_str) {
-                let _ = tx.send(AgentUiEvent::Session(sid.to_string()));
+                if let Some(tid) = data["turn_id"].as_str() {
+                    let _ = tx.send(AgentUiEvent::Started(sid.into(), tid.into()));
+                } else {
+                    let _ = tx.send(AgentUiEvent::Session(sid.into()));
+                }
+            }
+        }
+        "task_state" => {
+            if let (Some(tid), Some(status)) = (data["turn_id"].as_str(), data["state"].as_str()) {
+                let _ = tx.send(AgentUiEvent::TaskState(tid.into(), status.into()));
             }
         }
         "delta" => {
@@ -1679,6 +1770,10 @@ fn dispatch_sse_event(event: &str, data_str: &str, tx: &Sender<AgentUiEvent>) {
         "tool_result" => {
             let tool = data.get("tool").and_then(Value::as_str).unwrap_or("tool").to_string();
             let ok = data.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if data["result"]["cancelled"] == true {
+                let _ = tx.send(AgentUiEvent::ToolCancelled(tool));
+                return;
+            }
             let res_val = data.get("result");
             let detail = res_val.map(Value::to_string).unwrap_or_default();
             let variants: Vec<String> = res_val
@@ -1698,12 +1793,57 @@ fn dispatch_sse_event(event: &str, data_str: &str, tx: &Sender<AgentUiEvent>) {
         }
         "done" => {
             let reply = data.get("reply").and_then(Value::as_str).unwrap_or("").to_string();
-            let _ = tx.send(AgentUiEvent::Done(reply));
+            let progress = &data["task_progress"];
+            let resume = progress["task_id"].as_str().filter(|_| progress["can_resume"] == true).map(str::to_string);
+            let _ = tx.send(AgentUiEvent::Done(reply, resume));
         }
         "error" => {
             let msg = data.get("message").and_then(Value::as_str).unwrap_or("未知错误").to_string();
-            let _ = tx.send(AgentUiEvent::Error(msg));
+            let _ = tx.send(AgentUiEvent::StreamError(msg));
         }
         _ => {}
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod turn_control_tests {
+    use super::*;
+
+    #[test]
+    fn pause_and_cancel_close_only_the_active_turn() {
+        let mut panel = AgentPanelState::default();
+        panel.busy = true;
+        panel.items.push(ChatItem::Assistant(String::new()));
+        dispatch_sse_event("session", r#"{"session_id":"a","turn_id":"b"}"#, &panel.tx);
+        dispatch_sse_event("tool_call", r#"{"tool":"semantic_matte"}"#, &panel.tx);
+        dispatch_sse_event("approval_required", r#"{"approval_id":"x"}"#, &panel.tx);
+        dispatch_sse_event("task_state", r#"{"turn_id":"b","state":"paused"}"#, &panel.tx);
+        dispatch_sse_event("task_state", r#"{"turn_id":"old","state":"running"}"#, &panel.tx);
+        panel.poll_events();
+        assert!(panel.busy);
+        assert_eq!(panel.task_state, "paused");
+        assert_eq!(panel.session_id.as_deref(), Some("a"));
+        dispatch_sse_event("tool_result", r#"{"tool":"semantic_matte","ok":false,"result":{"cancelled":true}}"#, &panel.tx);
+        dispatch_sse_event("done", r#"{"reply":"已停止","task_progress":{"can_resume":true,"task_id":"t"}}"#, &panel.tx);
+        panel.poll_events();
+        assert!(!panel.busy && panel.turn_id.is_none());
+        assert_eq!(panel.resume_id.as_deref(), Some("t"));
+        assert!(panel.items.iter().any(|i| matches!(i, ChatItem::Approval { resolved: Some(false), .. })));
+        assert!(!panel.items.iter().any(|i| matches!(i, ChatItem::ToolStep { .. })));
+        assert!(!panel.items.iter().any(|i| matches!(i, ChatItem::Assistant(text) if text.is_empty())));
+    }
+
+    #[test]
+    fn stream_failure_clears_busy_but_config_error_keeps_controls() {
+        let mut panel = AgentPanelState::default();
+        panel.busy = true;
+        panel.items.push(ChatItem::Assistant(String::new()));
+        panel.tx.send(AgentUiEvent::Error("配置读取失败".into())).unwrap();
+        panel.poll_events();
+        assert!(panel.busy);
+        panel.tx.send(AgentUiEvent::StreamError("断开连接".into())).unwrap();
+        panel.poll_events();
+        assert!(!panel.busy);
+        assert!(!panel.items.iter().any(|i| matches!(i, ChatItem::Assistant(text) if text.is_empty())));
     }
 }
