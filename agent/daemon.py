@@ -186,7 +186,8 @@ async function saveCfg() {
   refresh();
 }
 async function undoLast() {
-  const res = await fetch('/api/undo', { method: 'POST', headers: headers(), body: '{}' }).then(r => r.json());
+  const res = await fetch('/api/undo', { method: 'POST', headers: headers(),
+    body: JSON.stringify({document_path: document.getElementById('docPath').value.trim() || undefined}) }).then(r => r.json());
   addMsg('tool', '撤销结果：' + JSON.stringify(res, null, 2));
 }
 async function copyMcp() {
@@ -205,13 +206,15 @@ async function send() {
   let currentEl = addMsg('assistant', '思考中…');
   let currentBuf = '';
   let anyReply = false;
+  const docField = document.getElementById('docPath');
+  const startPath = docField.value.trim();
   const resp = await fetch('/api/chat', {
     method: 'POST',
     headers: headers(),
     body: JSON.stringify({
       session_id: sessionId,
       message: text,
-      context: { document_path: document.getElementById('docPath').value.trim() || undefined },
+      context: { document_path: startPath || undefined },
     }),
   });
   const reader = resp.body.getReader();
@@ -259,6 +262,7 @@ async function send() {
         card.appendChild(okBtn); card.appendChild(noBtn);
       }
       if (ev === 'done') {
+        if (data.active_document && docField.value.trim() === startPath) setDoc(data.active_document);
         if (currentEl && !currentBuf) { currentEl.textContent = data.reply || '完成'; }
         else if (!anyReply && data.reply) { addMsg('assistant', data.reply); }
       }
@@ -540,7 +544,7 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
 
             if path == '/api/undo':
                 try:
-                    res = runtime.backend.undo_snapshot(body.get('snapshot_id'))
+                    res = runtime.backend.undo_snapshot(body.get('snapshot_id'), document_path=body.get('document_path'))
                     self._send_json(HTTPStatus.OK, res)
                 except Exception as err:
                     self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(err)})

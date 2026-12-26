@@ -524,7 +524,25 @@ class DesignToolRegistry:
         spec = self.get(name)
         if spec is None:
             raise KeyError(f'未知工具：{name}')
-        result = spec.handler(args or {})
+        args = args or {}
+        # 文字校准、纵向定位和外部扩图可能需要多次调用引擎。只提交最终成稿。
+        multi_step = name in ('edit_text_layer', 'create_text_layer') or (
+            name == 'generative_expand' and self.uses_image_api(name, args)
+        )
+        source = args.get('document_path')
+        output = args.get('output_path')
+        if multi_step and source and not self.backend._should_use_bridge(source, output):
+            dest = resolve_user_path(output or source, must_exist=False)
+            label = {
+                'edit_text_layer': f'修改文字图层 {args.get("layer")}',
+                'create_text_layer': f'新建文字图层：{str(args.get("layer_name") or args.get("text"))[:32]}',
+                'generative_expand': '生成式扩图(API)',
+            }[name]
+            result = self.backend.edit_disk_file(
+                dest, label, lambda staged: spec.handler({**args, 'output_path': str(staged)}),
+            )
+        else:
+            result = spec.handler(args)
         if usage_sink is not None and isinstance(result, dict):
             vlm_usage = result.get('_vision_usage')
             if isinstance(vlm_usage, dict):
@@ -897,6 +915,7 @@ class DesignToolRegistry:
                     'mode': {'type': 'string', 'enum': ['document', 'layers', 'slices', 'assets']},
                     'scales': {'type': 'string', 'description': '素材倍率（用于 layers/slices/assets），如 "1,2"。'},
                     'prefix': {'type': 'string', 'description': '素材文件名前缀。'},
+                    'protect_text': {'type': 'boolean', 'description': '单画布 cover 默认移动裁切框保留文字，放不下时完整缩放并提示。false 保持居中裁切。'},
                     'recipe_path': {'type': 'string', 'description': '自定义尺寸预设 JSON 路径，默认使用 tools/batch_recipe.json。'},
                 },
                 'additionalProperties': False,
@@ -1134,6 +1153,7 @@ class DesignToolRegistry:
             input_schema={
                 'type': 'object',
                 'properties': {
+                    'document_path': {'type': 'string', 'description': '仅查看或回退指定磁盘稿件的快照。'},
                     'action': {'type': 'string', 'enum': ['list', 'undo'], 'description': 'list 查看快照，undo 回退。'},
                     'snapshot_id': {'type': 'string', 'description': '可选，指定回退到该快照记录的「执行前」状态；仅撤销上一步时请务必省略此参数。'},
                 },
@@ -1255,17 +1275,10 @@ class DesignToolRegistry:
                 })
                 return res if isinstance(res, dict) else {}
             if doc_path:
-                with tempfile.TemporaryDirectory(prefix='pyixia-typeinfo-') as td:
-                    tmp_out = str(Path(td) / 'probe.psd')
-                    res = self.backend.execute_commands(
-                        [('type.info', {'layer': layer_id})],
-                        document_path=doc_path,
-                        output_path=tmp_out,
-                        snapshot_label=None,
-                    )
-                    items = res.get('results') or []
-                    if items and isinstance(items[-1], dict) and isinstance(items[-1].get('result'), dict):
-                        return items[-1]['result']
+                src = resolve_user_path(doc_path, must_exist=True)
+                items = self.backend.editor.edit(src, [('type.info', {'layer': layer_id})])
+                if items and isinstance(items[-1].get('result'), dict):
+                    return items[-1]['result']
         except Exception:
             pass
         return {}
@@ -1368,7 +1381,7 @@ class DesignToolRegistry:
         )
 
         # 读取真实排版结果：自动防溢出缩字号（解决 300DPI pt/px 误传 72pt 爆框切边）+ 可选纵向定位
-        target_doc = args.get('output_path') or doc_path
+        target_doc = exec_res.get('output') if exec_res['mode'] == 'headless' else None
         type_details: dict[str, Any] = {}
         raw_results = exec_res.get('results')
         if isinstance(raw_results, list) and raw_results:
@@ -1441,9 +1454,11 @@ class DesignToolRegistry:
                     warnings.append('文字排版框空间不足，部分内容未显示，建议缩小字号、加宽文本框或精简文案。')
             bounds = type_details.get('bounds')
             if bounds and len(bounds) == 4:
+                # 文字编辑不会改变画布尺寸，复用预检结果。
                 try:
-                    doc_info = self.backend.inspect(target_doc)
-                    doc_w, doc_h = int(doc_info.get('width') or doc_w), int(doc_info.get('height') or doc_h)
+                    if not doc_w or not doc_h:
+                        doc_info = self.backend.inspect(target_doc)
+                        doc_w, doc_h = int(doc_info.get('width') or 0), int(doc_info.get('height') or 0)
                     left, top, right, bottom = bounds
                     if doc_w and doc_h and (left < 0 or top < 0 or right > doc_w or bottom > doc_h):
                         warnings.append(f'文字可见范围 {bounds} 超出画布 {doc_w}×{doc_h}。')
@@ -1535,7 +1550,7 @@ class DesignToolRegistry:
             snapshot_label=f'新建文字图层：{layer_name}',
         )
 
-        target_doc = args.get('output_path') or doc_path
+        target_doc = exec_res.get('output') if exec_res['mode'] == 'headless' else None
         type_details: dict[str, Any] = {}
         raw_results = exec_res.get('results')
         if isinstance(raw_results, list) and raw_results:
@@ -1942,11 +1957,15 @@ class DesignToolRegistry:
             prefix = str(args.get('prefix') or '')
             final = batch_export.deliver(
                 self.backend.editor, sources, variants, formats, out_dir,
-                mode=mode, scales=scales, prefix=prefix,
+                mode=mode, scales=scales, prefix=prefix, protect_text=args.get('protect_text', True),
             )
             manifest = json.loads((final / '交付清单.json').read_text(encoding='utf-8'))
             return {
                 'delivery_dir': str(final),
+                'warnings': [
+                    f"{doc['source']} / {item['file']}：{item['warning']}"
+                    for doc in manifest['documents'] for item in doc['outputs'] if item.get('warning')
+                ],
                 'synced_from_live_canvas': bool(temp_files),
                 'manifest': manifest,
             }
@@ -2400,7 +2419,7 @@ class DesignToolRegistry:
             output_path=stage_out,
             snapshot_label=f'生成式扩图(API) {src_w}x{src_h}->{target_w}x{target_h}',
         )
-        working_doc = expand_res.get('output') or doc_path
+        working_doc = expand_res.get('output')
         rendered = self.backend.render_preview_png(document_path=working_doc, max_side=max(target_w, target_h))
         canvas_png = base64.b64decode(rendered['png_base64'])
         mask_png = build_rect_mask_png(int(rendered['width']), int(rendered['height']), (ox, oy, src_w, src_h), invert=True)
@@ -2430,8 +2449,8 @@ class DesignToolRegistry:
         ]
         final_res = self.backend.execute_commands(
             place_commands,
-            document_path=working_doc if doc_path else None,
-            output_path=working_doc if doc_path else None,
+            document_path=working_doc,
+            output_path=working_doc,
         )
         return {
             'mode': final_res['mode'],
@@ -2700,9 +2719,9 @@ class DesignToolRegistry:
     def _snapshot_undo(self, args: dict[str, Any]) -> dict[str, Any]:
         action = args.get('action')
         if action == 'list':
-            return {'snapshots': self.backend.list_snapshots()}
+            return {'snapshots': self.backend.list_snapshots(args.get('document_path'))}
         if action == 'undo':
-            res = self.backend.undo_snapshot(args.get('snapshot_id'))
+            res = self.backend.undo_snapshot(args.get('snapshot_id'), document_path=args.get('document_path'))
             try:
                 doc_ref = res.get('restored_path') if res.get('mode') == 'headless' else None
                 after = self.backend.inspect(doc_ref)

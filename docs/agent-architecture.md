@@ -200,3 +200,16 @@ python3 -m unittest discover -s tests -p test_turn_harness.py -v
 "${LAYERLIGHT_CLI:?请指定 photocraft-cli 路径}" --version | grep -F 'photocraft-cli 0.23.1' &&
 LAYERLIGHT_HOME="$(mktemp -d)" python3 -m unittest discover -s tests -v
 ```
+
+### 磁盘稿的另存、续改与撤销
+
+- 在没有实时画布时，`context.document_path` 选定工作稿。成功写入后，返回的 `active_document` 指向实际输出文件。当前批次的后续工具和不传新上下文的后续轮次沿用该文件。导出可省略 `sources`。显式路径优先，客户端切换文件时再提交新路径。
+- 本轮另存失败后，依赖默认稿件的调用会收到阻止原因。模型可以修正 `output_path` 再试。批量导出的交付目录不会成为工作稿。
+- 新建文字、编辑文字和外部扩图在目标目录暂存中间结果。所有步骤成功后再替换目标。覆盖已有文件时保留操作前的目标快照，创建全新副本不产生覆盖快照。操作期间检测到目标版本变化时，保留外部修改并返回错误。
+- `snapshot_undo` 支持传入 `document_path`，将列出和撤销的范围限定到该磁盘文件。智能体会自动填充当前工作稿。直接使用 MCP 时请显式指定。快照索引仅保存在当前运行进程中。
+
+### 智能体出图的文字保护
+
+单画布 `batch_export` 默认启用 `protect_text`。使用 `cover` 时，先检查居中裁切能否完整包含所有可见文字层的画布内边界。必要时平移裁切框，清单中的 `source_crop` 记录原图像素坐标 `[x, y, width, height]`。若仍放不下，改用 `contain` 并在 `warnings` 中提示可能留边。传入 `protect_text: false` 可固定使用居中裁切。
+
+此检查依赖可编辑文字图层的边界，不识别已经栅格化的文字，也不能保证主体不会被裁切。独立批量出图脚本、分画板导出和切片导出的默认行为保持不变。

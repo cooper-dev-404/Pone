@@ -144,13 +144,55 @@ def file_entry(editor, output_root, file, width, height, **details):
     }
 
 
-def run_variants(editor, source, size, variants, stage, folder):
+def visible_text_boxes(layers, size):
+    """PhotoCraft 的图层 bounds 使用 x, y, width, height。只保护画布内可见部分。"""
+    for layer in layers:
+        if not layer.get('visible', True) or layer.get('opacity') == 0:
+            continue
+        bounds = layer.get('bounds')
+        if layer.get('kind') == 'Type' and bounds and len(bounds) == 4:
+            x, y, w, h = bounds
+            left, top = max(0, x), max(0, y)
+            right, bottom = min(size[0], x + w), min(size[1], y + h)
+            if left < right and top < bottom:
+                yield left, top, right, bottom
+        yield from visible_text_boxes(layer.get('children') or [], size)
+
+
+def text_safe_crop(crop, size, boxes):
+    """移动居中裁切框，尽量保留 4% 边距。不可能容纳全部文字时由调用方改用 contain。"""
+    adjusted = dict(crop)
+    for axis, key, edge in ((0, 'x', 'width'), (1, 'y', 'height')):
+        start = min(box[axis] for box in boxes)
+        end = max(box[axis + 2] for box in boxes)
+        length = crop[edge]
+        if end - start > length:
+            return None
+        if crop[key] <= start and end <= crop[key] + length:
+            continue
+        margin = min(round(length * 0.04), (length - (end - start)) // 2)
+        low = max(0, min(size[axis] - length, end + margin - length))
+        high = max(0, min(size[axis] - length, start - margin))
+        adjusted[key] = max(low, min(high, crop[key]))
+    return adjusted
+
+
+def run_variants(editor, source, size, variants, stage, folder, text_boxes=()):
     entries = []
     for name, width, height, fit, (format_name, quality) in variants:
         output = folder / f'{name}-{width}x{height}.{format_name}'
-        steps = [SRGB, *resized(*size, width, height, fit)]
-        render(editor, source, output, quality, steps)
-        entries.append(file_entry(editor, stage, output, width, height, variant=name, fit=fit))
+        steps = resized(*size, width, height, fit)
+        details = {'variant': name, 'fit': fit}
+        if fit == 'cover' and text_boxes:
+            crop = text_safe_crop(steps[0][1], size, text_boxes)
+            if crop is None:
+                steps = resized(*size, width, height, 'contain')
+                details.update(fit='contain', requested_fit=fit, warning='居中裁切会丢失文字，已保留完整画布，可能有留边。')
+            else:
+                steps = [('image.crop', crop)]
+                details['source_crop'] = [crop[k] for k in ('x', 'y', 'width', 'height')]
+        render(editor, source, output, quality, [SRGB, *steps])
+        entries.append(file_entry(editor, stage, output, width, height, **details))
     return entries
 
 
@@ -290,7 +332,8 @@ def source_revision(source):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def deliver(editor, sources, variants, formats, destination, *, mode='document', scales=(1, 2), prefix=''):
+def deliver(editor, sources, variants, formats, destination, *, mode='document', scales=(1, 2),
+            prefix='', protect_text=False):
     destination.mkdir(parents=True, exist_ok=True)
     destination = destination.resolve(strict=True)
     run_name = '交付-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + secrets.token_hex(8)
@@ -321,7 +364,8 @@ def deliver(editor, sources, variants, formats, destination, *, mode='document',
                 # conversion. Photoshop-style Flatten Image would composite on white.
                 composite = scratch / f'source-{index:03d}.tif'
                 editor.call('convert', source, composite, '--tiff-transparency', 'on', '--metadata', 'none')
-                outputs = run_variants(editor, composite, size, variants, stage, folder)
+                boxes = list(visible_text_boxes(info['layers'], size)) if protect_text else []
+                outputs = run_variants(editor, composite, size, variants, stage, folder, boxes)
                 composite.unlink()
             documents.append({'source': source.name, 'source_pixels': size, 'outputs': outputs})
 

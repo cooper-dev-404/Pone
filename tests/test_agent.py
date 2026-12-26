@@ -1985,6 +1985,78 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertNotIn('圣诞树', u2_by_name)
         self.assertTrue(u2_by_name['商品原图']['visible'])
 
+    def test_save_as_then_edit_and_export_uses_copy(self):
+        from unittest.mock import Mock
+        from agent.model_client import ChatTurnResult
+        from agent.orchestrator import AgentOrchestrator
+
+        source = self.tmp / '原稿.psd'
+        copy = self.tmp / '春季副本.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', source)
+        before = source.read_bytes()
+
+        def call(name, **args):
+            return {'function': {'name': name, 'arguments': json.dumps(args)}}
+
+        planner = Mock()
+        planner.chat.side_effect = [
+            ChatTurnResult(tool_calls=[
+                call('resize_canvas', height=860, output_path=str(copy)),
+                call('edit_text_layer', layer='海报标题', text='春日新品'),
+                call('batch_export', output_dir=str(self.tmp / '交付')),
+            ]),
+            ChatTurnResult(content='结束'),
+        ]
+        orch = AgentOrchestrator(self.cfg, self.runtime.registry, planner, self.tmp / 'sessions')
+        out = orch.run_turn('另存、改标题并导出', context={'document_path': str(source)})
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(out['active_document'], str(copy))
+        for item in out['tool_trace']:
+            self.assertTrue(item['ok'], item)
+        info = self.backend.inspect(str(copy))
+        self.assertEqual(info['height'], 860)
+        self.assertEqual(info['layers'][0]['text']['content'], '春日新品')
+        manifest = out['tool_trace'][-1]['result']['manifest']
+        self.assertEqual(manifest['documents'][0]['source'], copy.name)
+        self.assertEqual(manifest['documents'][0]['source_pixels'], [960, 860])
+        outputs = manifest['documents'][0]['outputs']
+        self.assertEqual(len(outputs), 3)
+        cover = next(o for o in outputs if o.get('variant') == '横版封面')
+        x, y, w, h = cover['source_crop']
+        left, top, width, height = info['layers'][0]['bounds']
+        self.assertTrue(x <= left and left + width <= x + w)
+        self.assertTrue(y <= top and top + height <= y + h)
+        # 解码交付的 WebP，验证标题区域同时包含深色笔画与浅色背景。
+        image = Path(out['tool_trace'][-1]['result']['delivery_dir']) / cover['file']
+        samples = self.backend.editor.edit(image, [
+            ('document.pixel', {'x': px, 'y': py})
+            for px in range(170, 690, 18) for py in range(50, 175, 15)
+        ])
+        greens = [sample['result'][1] for sample in samples]
+        self.assertLess(min(greens), 0.35)
+        self.assertGreater(max(greens), 0.65)
+
+    def test_failed_expand_and_invalid_layer_leave_no_snapshot(self):
+        from unittest.mock import Mock
+
+        doc = self.tmp / '扩图.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', doc)
+        before = doc.read_bytes()
+        self.runtime.model_client.edit_image = Mock(side_effect=TimeoutError('模拟扩图超时'))
+        with self.assertRaisesRegex(TimeoutError, '模拟扩图超时'):
+            self.runtime.registry.call('generative_expand', {
+                'document_path': str(doc), 'engine': 'api', 'width': 1050, 'height': 780,
+            })
+        self.assertEqual(doc.read_bytes(), before)
+        self.assertEqual(self.backend.list_snapshots(), [])
+        with self.assertRaisesRegex(RuntimeError, 'no layer'):
+            self.runtime.registry.call('command_batch', {
+                'document_path': str(doc), 'commands': [{'id': 'layer.select', 'params': {'layer': '不存在'}}],
+            })
+        self.assertEqual(doc.read_bytes(), before)
+        self.assertEqual(self.backend.list_snapshots(), [])
+        self.assertFalse(list(self.tmp.glob('.pyixia-edit-*')))
+
     def test_agent_duplicate_text_layer_and_undo(self):
         """同一轮重复的新建请求只落一个文字层，撤销后恢复原稿。"""
         from unittest.mock import Mock
@@ -2014,7 +2086,9 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         after = self.backend.inspect(str(doc))['layers']
         self.assertEqual(len(after), len(before) + 1)
         self.assertEqual(first['result']['text'], args['text'])
-        self.runtime.registry.call('snapshot_undo', {'action': 'undo', 'snapshot_id': first['result']['snapshot_id']})
+        self.assertEqual(len(self.backend.list_snapshots()), 1)
+        undo = self.runtime.registry.call('snapshot_undo', {'action': 'undo'})
+        self.assertEqual(undo['snapshot_id'], first['result']['snapshot_id'])
         self.assertEqual(doc.read_bytes(), source.read_bytes())
 
     def test_poster_layout_dpi_text_resize_speckle_and_meta_tool_fixes(self):

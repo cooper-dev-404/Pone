@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 from pathlib import Path
+import secrets
 import shutil
 import struct
 import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import zipfile
 
 from .bridge import BridgeClient, BridgeError, discover_live_bridge
@@ -22,7 +23,7 @@ from .config import REPO_ROOT, TOOLS_DIR, agent_home, find_photocraft_cli, resol
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from batch_export import SRGB, component, resized  # noqa: E402
+from batch_export import SRGB, component, resized, source_revision  # noqa: E402
 from editor import Editor  # noqa: E402
 
 
@@ -168,6 +169,7 @@ class EngineBackend:
         self._snapshot_dir = snapshot_dir or (agent_home() / 'snapshots')
         self._snapshot_dir.mkdir(parents=True, exist_ok=True)
         self._snapshots: list[SnapshotRecord] = []
+        self._commit_lock = threading.RLock()
         self._command_cache: list[dict[str, Any]] | None = None
         self._coverage_cache: list[dict[str, str]] | None = None
 
@@ -239,10 +241,9 @@ class EngineBackend:
                     return True
             except Exception:
                 pass
-        if active_name and (req_text == active_name or Path(req_text).name == active_name):
-            # 未保存路径或同文件名时也匹配当前活跃画布，避免落回 Headless 改磁盘副本而画面不动
-            if not active_path or Path(active_path).name == Path(req_text).name:
-                return True
+        # 只有裸文件名可匹配窗口标题。显式目录不同的同名文件必须保持独立。
+        if active_name and req_text == active_name and Path(req_text).name == req_text:
+            return not active_path or Path(active_path).name == req_text
         return False
 
     def status(self) -> dict[str, Any]:
@@ -501,9 +502,9 @@ class EngineBackend:
     # 命令执行与安全快照
     # ------------------------------------------------------------------
     def create_snapshot(self, label: str, document_path: str | None = None) -> SnapshotRecord:
-        stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-        snap_id = f'snap-{stamp}-{int(time.time() * 1000) % 10000:04d}'
         if self._should_use_bridge(document_path) and self._bridge is not None:
+            stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+            snap_id = f'snap-{stamp}-{secrets.token_hex(6)}'
             engine_snap_id: Any = None
             try:
                 snap_res = self._bridge.call('engine.execute', {
@@ -522,26 +523,68 @@ class EngineBackend:
                 source_path=document_path or '(live-canvas)',
                 engine_snapshot_id=engine_snap_id,
             )
-            self._snapshots.append(record)
+            with self._commit_lock:
+                self._snapshots.append(record)
             return record
 
         if not document_path:
             raise ValueError('创建快照需要提供 document_path。')
         src = resolve_user_path(document_path, must_exist=True)
-        backup = self._snapshot_dir / f'{snap_id}-{component(src.stem)}{src.suffix}'
-        shutil.copy2(src, backup)
-        record = SnapshotRecord(
-            snapshot_id=snap_id,
-            created_at=stamp,
-            label=label,
-            mode='headless',
-            source_path=str(src),
-            backup_path=str(backup),
-        )
-        self._snapshots.append(record)
-        return record
+        with self._commit_lock:
+            record = self._disk_backup(src, label)
+            self._snapshots.append(record)
+            return record
 
-    def list_snapshots(self) -> list[dict[str, Any]]:
+    def _disk_backup(self, src: Path, label: str) -> SnapshotRecord:
+        stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+        snap_id = f'snap-{stamp}-{secrets.token_hex(6)}'
+        backup = self._snapshot_dir / f'{snap_id}-{component(src.stem)}{src.suffix}'
+        try:
+            shutil.copy2(src, backup)
+        except Exception:
+            backup.unlink(missing_ok=True)
+            raise
+        return SnapshotRecord(
+            snapshot_id=snap_id, created_at=stamp, label=label, mode='headless',
+            source_path=str(src), backup_path=str(backup),
+        )
+
+    def edit_disk_file(
+        self, dest: Path, label: str | None, write: Callable[[Path], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """先完成所有步骤，再一次性替换目标文件。失败的操作不进入撤销历史。"""
+        dest.parent.mkdir(parents=True, exist_ok=True)
+
+        def version() -> tuple[int, ...] | None:
+            try:
+                return source_revision(dest)
+            except FileNotFoundError:
+                return None
+
+        initial = version()
+        with tempfile.TemporaryDirectory(prefix='.pyixia-edit-', dir=dest.parent) as tmp:
+            staged = Path(tmp) / f'staged{dest.suffix or ".pcraft"}'
+            result = write(staged)
+            with self._commit_lock:
+                if version() != initial:
+                    raise RuntimeError(f'编辑期间目标文件已改变，未覆盖。请重新读取：{dest}')
+                # 新建副本没有旧内容。覆盖已有文件时总是备份目标，而不是输入稿。
+                snap = self._disk_backup(dest, label) if initial and label else None
+                try:
+                    if snap and version() != initial:
+                        raise RuntimeError(f'备份期间目标文件已改变，未覆盖。请重新读取：{dest}')
+                    staged.replace(dest)
+                except Exception:
+                    if snap and snap.backup_path:
+                        Path(snap.backup_path).unlink(missing_ok=True)
+                    raise
+                if snap:
+                    self._snapshots.append(snap)
+        return {**result, 'mode': 'headless', 'output': str(dest),
+                'snapshot_id': snap.snapshot_id if snap else None}
+
+    def list_snapshots(self, document_path: str | None = None) -> list[dict[str, Any]]:
+        path = str(resolve_user_path(document_path, must_exist=False)) if document_path else None
         return [
             {
                 'snapshot_id': s.snapshot_id,
@@ -554,26 +597,36 @@ class EngineBackend:
                 'engine_snapshot_id': s.engine_snapshot_id,
             }
             for s in self._snapshots
+            if path is None or (s.mode == 'headless' and s.source_path == path)
         ]
 
-    def undo_snapshot(self, snapshot_id: str | None = None) -> dict[str, Any]:
-        if not self._snapshots:
-            if self.is_bridge and self._bridge is not None:
+    def undo_snapshot(
+        self, snapshot_id: str | None = None, *, document_path: str | None = None,
+    ) -> dict[str, Any]:
+        with self._commit_lock:
+            return self._undo_snapshot(snapshot_id, document_path)
+
+    def _undo_snapshot(self, snapshot_id: str | None, document_path: str | None) -> dict[str, Any]:
+        path = str(resolve_user_path(document_path, must_exist=False)) if document_path else None
+        for target_idx in range(len(self._snapshots) - 1, -1, -1):
+            target = self._snapshots[target_idx]
+            if path and (target.mode != 'headless' or target.source_path != path):
+                continue
+            if not snapshot_id or target.snapshot_id == snapshot_id:
+                break
+        else:
+            if snapshot_id:
+                raise ValueError(f'未找到快照：{snapshot_id}')
+            if not path and self.is_bridge and self._bridge is not None:
                 res = self._bridge.call('engine.execute', {'command': 'history.undo', 'params': {}})
                 return {'restored': True, 'mode': 'bridge', 'result': res}
-            raise ValueError('当前会话没有可回退的快照。')
-        target: SnapshotRecord | None = None
-        target_idx = len(self._snapshots) - 1
-        if snapshot_id:
-            for idx in range(len(self._snapshots) - 1, -1, -1):
-                if self._snapshots[idx].snapshot_id == snapshot_id:
-                    target = self._snapshots[idx]
-                    target_idx = idx
-                    break
-            if target is None:
-                raise ValueError(f'未找到快照：{snapshot_id}')
-        else:
-            target = self._snapshots[-1]
+            raise ValueError('当前稿件没有可回退的快照。')
+
+        def discard_restored_history() -> None:
+            self._snapshots[target_idx:] = [
+                s for s in self._snapshots[target_idx:]
+                if (s.mode, s.source_path) != (target.mode, target.source_path)
+            ]
 
         if target.mode == 'bridge' and self.is_bridge and self._bridge is not None:
             # 优先使用 PhotoCraft 命名快照原子回退整轮多步修改（history.selectSnapshot），失败再回退 history.undo
@@ -583,7 +636,7 @@ class EngineBackend:
                         'command': 'history.selectSnapshot',
                         'params': {'snapshot': target.engine_snapshot_id},
                     })
-                    del self._snapshots[target_idx:]
+                    discard_restored_history()
                     return {
                         'restored': True,
                         'mode': 'bridge',
@@ -600,7 +653,7 @@ class EngineBackend:
                     self._bridge.call('engine.execute', {'command': 'history.undo', 'params': {}})
                 except BridgeError:
                     break
-            del self._snapshots[target_idx:]
+            discard_restored_history()
             return {
                 'restored': True,
                 'mode': 'bridge',
@@ -612,10 +665,11 @@ class EngineBackend:
         if not target.backup_path or not Path(target.backup_path).is_file():
             raise RuntimeError(f'快照备份文件不存在：{target.backup_path}')
         dest = Path(target.source_path)
-        temp = dest.with_name(f'.restore-{dest.name}')
-        shutil.copy2(target.backup_path, temp)
-        temp.replace(dest)
-        del self._snapshots[target_idx:]
+        with tempfile.TemporaryDirectory(prefix='.pyixia-undo-', dir=dest.parent) as tmp:
+            temp = Path(tmp) / dest.name
+            shutil.copy2(target.backup_path, temp)
+            temp.replace(dest)
+        discard_restored_history()
         return {
             'restored': True,
             'mode': 'headless',
@@ -755,29 +809,14 @@ class EngineBackend:
         if not document_path:
             raise ValueError('当前未连接到运行中的 P一下 桌面画布，请提供 document_path。')
         src = resolve_user_path(document_path, must_exist=True)
-        if output_path:
-            out = resolve_user_path(output_path, must_exist=False)
-            out.parent.mkdir(parents=True, exist_ok=True)
-        else:
-            # 默认非破坏：在同目录输出可编辑工作副本或安全覆写（先快照）
-            out = src
+        out = resolve_user_path(output_path, must_exist=False) if output_path else src
 
-        snap = None
-        if out == src:
-            snap = self.create_snapshot(snapshot_label or commands[0][0], str(src))
+        def write(staged: Path) -> dict[str, Any]:
+            return {'source': str(src), 'results': self.editor.edit(src, commands, staged)}
 
-        with tempfile.TemporaryDirectory(prefix='.pyixia-edit-', dir=out.parent) as tmp:
-            staged = Path(tmp) / f'staged{out.suffix or ".pcraft"}'
-            results = self.editor.edit(src, commands, staged)
-            staged.replace(out)
-
-        return {
-            'mode': 'headless',
-            'source': str(src),
-            'output': str(out),
-            'snapshot_id': snap.snapshot_id if snap else None,
-            'results': results,
-        }
+        # 无显式输出的独立写入仍需快照。内部校准步骤写向显式暂存路径。
+        label = snapshot_label or (commands[0][0] if not output_path else None)
+        return self.edit_disk_file(out, label, write)
 
     # ------------------------------------------------------------------
     # 命令与能力检索（融合引擎 1,009 命令 + 中文验收矩阵）

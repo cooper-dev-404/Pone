@@ -280,3 +280,93 @@ class TurnReplay(unittest.TestCase):
         self.assertTrue(out['tool_trace'][1]['ok'])
         self.registry.call.assert_called_once()
         self.assertEqual(self.registry.call.call_args.args[1]['text'], '标题')
+
+    def test_failed_save_as_does_not_fall_back_to_source(self):
+        save = call('resize_canvas', {'height': 860, 'output_path': '新稿.psd'})
+        edit = call('edit_text_layer', {'layer': '标题', 'text': '春日新品'})
+        self.registry.call.side_effect = [
+            OSError('磁盘已满'), {'mode': 'headless', 'output': '/tmp/新稿.psd'}, {'ok': True},
+        ]
+        out = self.replay(batch(save, edit, call('batch_export')), batch(save, edit))
+        trace = out['tool_trace']
+        self.assertEqual([t['ok'] for t in trace], [False, False, False, True, True])
+        self.assertTrue(trace[1]['blocked'] and trace[2]['blocked'])
+        self.assertEqual(trace[-1]['args']['document_path'], '/tmp/新稿.psd')
+        self.assertEqual(self.registry.call.call_count, 3)
+
+    def test_copy_persists_but_explicit_inputs_take_precedence(self):
+        self.registry.call.return_value = {'mode': 'headless', 'output': '副本.psd'}
+        self.replay(batch(call('resize_canvas', {'height': 860, 'output_path': '副本.psd'})))
+        new = AgentOrchestrator(self.cfg, self.registry, self.planner, self.root)
+        self.planner.chat.side_effect = [
+            batch(call('doc_summary'), call('batch_export', {'sources': ['参考.psd']}),
+                  call('snapshot_undo', {'action': 'list'})), ChatTurnResult(content='结束'),
+        ]
+        out = new.run_turn('继续', session_id='poster')
+        read, export, undo = out['tool_trace']
+        self.assertEqual(read['args']['document_path'], '副本.psd')
+        self.assertEqual(export['args']['sources'], ['参考.psd'])
+        self.assertEqual(undo['args']['document_path'], '副本.psd')
+        self.assertEqual(out['active_document'], '副本.psd')
+
+    def test_disk_snapshot_scope_and_concurrent_save(self):
+        from agent.engine_backend import EngineBackend
+
+        backend = EngineBackend(snapshot_dir=self.root / 'backups')
+        a, b = self.root / 'A.psd', self.root / 'B.psd'
+        a.write_bytes(b'A')
+        b.write_bytes(b'B')
+
+        def edit(path):
+            path.write_bytes(b'new')
+            return {}
+
+        first = backend.edit_disk_file(a, 'edit A', edit)
+        second = backend.edit_disk_file(b, 'edit B', edit)
+        with self.assertRaises(ValueError):
+            backend.undo_snapshot(first['snapshot_id'], document_path=str(b))
+        backend.undo_snapshot(document_path=str(a))
+        self.assertEqual(a.read_bytes(), b'A')
+        self.assertEqual(b.read_bytes(), b'new')
+        self.assertEqual(backend.list_snapshots()[0]['snapshot_id'], second['snapshot_id'])
+        backend.undo_snapshot(document_path=str(b))
+        self.assertEqual(b.read_bytes(), b'B')
+
+        def concurrent_edit(path):
+            a.write_bytes(b'other edit')
+            return edit(path)
+
+        with self.assertRaisesRegex(RuntimeError, '目标文件已改变'):
+            backend.edit_disk_file(a, 'stale edit', concurrent_edit)
+        self.assertEqual(a.read_bytes(), b'other edit')
+        self.assertEqual(backend.list_snapshots(), [])
+        self.assertFalse(list(self.root.glob('.pyixia-edit-*')))
+
+    def test_cover_crop_respects_groups_and_edge_text(self):
+        from batch_export import resized, text_safe_crop, visible_text_boxes
+
+        size = (1000, 500)
+        crop = resized(*size, 500, 500, 'cover')[0][1]
+        left = {'kind': 'Type', 'bounds': [5, 20, 160, 48]}
+        right = {'kind': 'Type', 'bounds': [800, 180, 140, 48]}
+        layers = [{'children': [left]}, {'visible': False, 'children': [right]}]
+        boxes = list(visible_text_boxes(layers, size))
+        self.assertEqual(boxes, [(5, 20, 165, 68)])
+        self.assertEqual(text_safe_crop(crop, size, boxes)['x'], 0)
+        self.assertEqual(crop['x'], 250)
+        self.assertEqual(text_safe_crop(crop, size, [(280, 40, 500, 90)]), crop)
+        self.assertIsNone(text_safe_crop(crop, size, list(visible_text_boxes([left, right], size))))
+
+    def test_cover_fallback_is_reported_and_can_be_disabled(self):
+        from batch_export import run_variants
+
+        variants = [('横版', 200, 100, 'cover', ('png', None))]
+        boxes = [(0, 0, 10, 15), (10, 180, 40, 200)]
+        with patch('batch_export.render') as render, patch('batch_export.file_entry') as entry:
+            run_variants(None, None, (200, 200), variants, self.root, self.root, boxes)
+            self.assertEqual(entry.call_args.kwargs['fit'], 'contain')
+            self.assertIn('warning', entry.call_args.kwargs)
+            self.assertEqual(render.call_args.args[-1][-1][0], 'image.canvasSize')
+            run_variants(None, None, (200, 200), variants, self.root, self.root)
+            self.assertEqual(entry.call_args.kwargs['fit'], 'cover')
+            self.assertEqual(render.call_args.args[-1][-1][1]['y'], 50)

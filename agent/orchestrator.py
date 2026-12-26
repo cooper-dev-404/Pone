@@ -35,7 +35,8 @@ STATIC_SYSTEM_PROMPT_HEADER = """你是「P一下 AI 设计助手」，内置在
    - 若画布上下文已内联图层微摘要，直接按图层 ID 或名称执行修改，**无需再调 `doc_summary`**。
    - 若画布已有选区，调 `retouch_region` 或 `generative_fill` 可省略 `rect` 直接复用选区。
    - 常见排版直接用常驻高阶工具一步完成：画布加高/改尺寸用 `resize_canvas`（自动无缝延展底层背景），改标题/加粗/居中用 `edit_text_layer(size_px, bold, align="center")`，新增副标题/祝福语用 `create_text_layer(text, position="bottom", size_px=26)`，**严禁绕路多次调 `command_search` 和 `command_batch` 猜底层命令**。
-   - 无先后依赖的多个检查或修改请**单步并行调用**。
+   - 磁盘稿另存成功后，后续编辑、读稿、撤销及导出默认使用新稿，省略 document_path 和 sources 即可。只有明确要操作其他文件时才传路径。
+   - 互不依赖的操作可合并到同一步。依赖前一步成功的操作应先检查结果，失败时不要继续改原稿。
 3. **分层换主体与生图防循环**：
    - 若原主体是独立图层（如 `商品原图`），直接一次调用 `place_generated_layer(prompt, rect, hide_layer="商品原图", remove_background=true)`（或 `generative_fill`）一步完成隐藏旧层、居中缩放与自动去白底抠图，**无需再调 `semantic_matte` 或手动栅格化/解剪贴**。
    - 外部生图工具（`generative_fill` / `place_generated_layer` / `generative_expand`）**每轮最多成功调用 1 次**；生成后仅做位置/明暗微调或直接向用户汇报，严禁看图后循环重调生图！
@@ -50,7 +51,7 @@ ConfirmTool = Callable[[str, dict[str, Any], str], bool]
 MAX_PERSISTED_UI_ITEMS = 80
 DOC_PATH_AUTO_FILL_TOOLS = frozenset({
     'doc_summary', 'render_preview', 'canvas_observe', 'edit_text_layer',
-    'create_text_layer', 'resize_canvas',
+    'create_text_layer', 'resize_canvas', 'snapshot_undo',
     'adjust_layer_color', 'replace_smart_object', 'set_layer_props',
     'apply_preset_action', 'retouch_region', 'command_batch', 'check_fonts',
     'check_links', 'package_links', 'place_generated_layer',
@@ -399,8 +400,9 @@ class AgentOrchestrator:
         confirm: ConfirmTool | None,
     ) -> dict[str, Any]:
         ctx = context or {}
-        if ctx.get('document_path'):
+        if ctx.get('document_path') and str(ctx['document_path']) != session.active_document:
             session.active_document = str(ctx['document_path'])
+            session.last_layer_names = []
 
         # 冻结本会话的工具前缀，严格遵守 Manus KV-Cache 静态前缀铁律（会话中途绝不动态增删 tools）
         if session.frozen_tools_schema is None:
@@ -415,9 +417,10 @@ class AgentOrchestrator:
         raw_user_text = user_message.strip()
         user_content = raw_user_text
         ctx_lines: list[str] = []
+        live = self.registry.backend.is_bridge
+        if session.active_document and not live:
+            ctx_lines.append(f'当前文档：{session.active_document}')
         if ctx:
-            if ctx.get('document_path') and not self.registry.backend.is_bridge:
-                ctx_lines.append(f'当前文档：{ctx["document_path"]}')
             if ctx.get('selected_layer'):
                 ctx_lines.append(f'选中图层：{ctx["selected_layer"]}')
             sel_bounds = ctx.get('selection_bounds')
@@ -435,7 +438,7 @@ class AgentOrchestrator:
         brand_summary = brand_kit.active_brand_summary()
         if brand_summary:
             ctx_lines.append(f'品牌规范：{brand_summary}')
-        if self.registry.backend.is_bridge:
+        if live:
             ctx_lines.append('实时画布已直连（编辑当前画布省略 document_path）')
             live_outline = self._collect_live_canvas_outline(session, ctx)
             if live_outline:
@@ -459,6 +462,7 @@ class AgentOrchestrator:
         cancelled = False
         stop_reason = 'completed'
         stalled_batches = 0
+        save_failed = False
         guard = TurnGuard()
         turn_start_cost = session.usage.estimated_cost_cny
         max_steps = max(1, int(self.config.max_steps_per_turn))
@@ -528,6 +532,9 @@ class AgentOrchestrator:
                 parsed_args: dict[str, Any] = {}
 
                 def record(payload: dict[str, Any], *, ok: bool = False, model_result: Any = None) -> None:
+                    nonlocal save_failed
+                    if not live and parsed_args.get('output_path') and tool_name in DOC_PATH_AUTO_FILL_TOOLS:
+                        save_failed = not ok
                     entry = {'tool': tool_name, 'args': parsed_args, 'ok': ok, 'tool_call_id': tc['id'], 'step': step}
                     if ok:
                         entry['result'] = payload
@@ -555,13 +562,17 @@ class AgentOrchestrator:
 
                 try:
                     tool_name, parsed_args = parse_call(tc['function'])
-                    if (
-                        session.active_document
-                        and 'document_path' not in parsed_args
-                        and tool_name in DOC_PATH_AUTO_FILL_TOOLS
-                        and not self.registry.backend.is_bridge
+                    if save_failed and not parsed_args.get('output_path') and (
+                        (tool_name in DOC_PATH_AUTO_FILL_TOOLS and not parsed_args.get('document_path'))
+                        or (tool_name == 'batch_export' and not parsed_args.get('sources'))
                     ):
-                        parsed_args['document_path'] = session.active_document
+                        record({'blocked': True, 'error': '先前另存未成功，未自动使用原稿。请修正另存请求后再继续。'})
+                        continue
+                    if session.active_document and not self.registry.backend.is_bridge:
+                        if tool_name in DOC_PATH_AUTO_FILL_TOOLS and not parsed_args.get('document_path'):
+                            parsed_args['document_path'] = session.active_document
+                        if tool_name == 'batch_export' and not parsed_args.get('sources'):
+                            parsed_args['sources'] = [session.active_document]
                     spec = self.registry.get(tool_name)
                     if spec is None and tool_name != 'describe_tool':
                         raise ValueError(f'未知工具：{tool_name}')
@@ -615,6 +626,17 @@ class AgentOrchestrator:
                     tool_name, signature, write=is_undo or (spec is not None and spec.risk != 'safe'),
                     generated=external and result.get('engine_used', 'api') == 'api',
                 )
+                # 只有已提交的编辑结果才能切换工作稿，不能把预览、导出目录或失败的另存当作下一步输入。
+                if (
+                    spec and spec.risk != 'safe' and result.get('mode') == 'headless'
+                    and result.get('output') and 'output_path' in spec.input_schema.get('properties', {})
+                ):
+                    output = str(result['output'])
+                    if output != session.active_document:
+                        session.active_document = output
+                        session.last_layer_names = []
+                if tool_name == 'doc_summary' and not session.active_document and not live:
+                    session.active_document = parsed_args.get('document_path')
                 if tool_name == 'doc_summary' and isinstance(result.get('layers'), list):
                     session.last_layer_names = _collect_layer_names(result['layers'])
                 stripped = _strip_large_blobs(result)
@@ -666,6 +688,7 @@ class AgentOrchestrator:
 
         summary = {
             'session_id': session.session_id,
+            'active_document': session.active_document if not live else None,
             'reply': final_text,
             'cancelled': cancelled,
             'stop_reason': stop_reason,
