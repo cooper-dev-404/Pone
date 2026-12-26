@@ -209,6 +209,9 @@ class TurnReview:
     """只跟踪本轮未解决的写入、排版及交付问题。只读查询不能消除写入错误。"""
     live_document: str | None = None
     export_requested: bool = False
+    require_text_edit: bool = False
+    edited_text: set[str] = field(default_factory=set)
+    before_edit: dict[str, bool] = field(default_factory=dict)
     requested_count: int | None = None
     output_count: int = 0
     performed: set[str] = field(default_factory=set)
@@ -243,6 +246,8 @@ class TurnReview:
         for (doc, layer), warning in self.warnings.items():
             if doc in sources:
                 return f'图层 #{layer} 尚未通过校验。请用 edit_text_layer 修正该层后再导出。{warning}'
+        if self.require_text_edit and self.export_requested and not self.edited_text.intersection(sources):
+            return '尚未执行要求的文字修改，已暂停导出。'
         return None
 
     def record(self, tool: str, args: dict[str, Any], result: dict[str, Any], ok: bool,
@@ -273,11 +278,11 @@ class TurnReview:
                 self.failed_targets[call_id] = (key, args.get('text'))
             return
 
-        if result.get('placement_verified') is False:
-            self.missing.append('置入命令已提交，未能回读新图层边界。请先查看画布，避免重复置入。')
         self.performed.add(tool)
         self.failures.pop(key, None)
         self.failures.pop((doc, tool, 'null'), None)
+        if result.get('placement_verified') is False:
+            self.failures[key] = '置入命令已提交，未能回读新图层边界。请先查看画布，避免重复置入。'
         # 文案相同不能证明是同一目标。换引用重试必须指明失败的调用。
         retry_id = args.get('retry_of')
         retry = self.failed_targets.get(retry_id) if isinstance(retry_id, str) else None
@@ -294,15 +299,21 @@ class TurnReview:
             if snapshot in self.before:
                 path, restored = self.before[snapshot]
                 self._replace_warnings(path, restored)
+                if not self.before_edit.get(snapshot):
+                    self.edited_text.discard(path)
                 # 引擎在恢复快照时也会丢弃同一文件更晚的快照。
                 for sid in reversed(list(self.before)):
                     if self.before[sid][0] == path:
                         del self.before[sid]
+                        self.before_edit.pop(sid, None)
                     if sid == snapshot:
                         break
             return
         if snapshot:
             self.before[snapshot] = (doc, self._layer_warnings(doc))
+            self.before_edit[snapshot] = doc in self.edited_text
+        if tool == 'edit_text_layer' or src in self.edited_text:
+            self.edited_text.add(doc)
         if doc != src:
             self._replace_warnings(doc, self._layer_warnings(src))
         if tool in ('edit_text_layer', 'create_text_layer') and 'verification_warnings' in result:
@@ -328,7 +339,10 @@ class TurnReview:
         return next(reversed(self.before), None)
 
     def finalize(self, active: str | None, reply: str) -> None:
-        if not self.performed and not self.failures and re.search(r'已(?:经)?(?:帮你|为你)?(?:修改|改好|编辑|调整|移动|隐藏|置入)了?', reply):
+        if (self.require_text_edit and self.export_requested and not self.failures
+                and not self.exports and self._document(active) not in self.edited_text):
+            self.missing.append('未核实要求的文字修改。')
+        elif not self.performed and not self.failures and re.search(r'已(?:经)?(?:帮你|为你)?(?:修改|改好|编辑|调整|移动|隐藏|置入)了?', reply):
             self.missing.append('未记录到成功的稿件修改，请检查目标文档。')
         claimed = re.search(r'(?:已|成功|帮你)[^。！？\n]{0,18}(?<!未)(?<!不)导出|导出(?:了|成功|完成)', reply)
         if not (self.export_requested or claimed or self.delivered) or self.exports:

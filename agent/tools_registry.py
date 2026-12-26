@@ -1517,7 +1517,7 @@ class DesignToolRegistry:
                         fit_cmds,
                         document_path=target_doc,
                         output_path=target_doc,
-                        snapshot_label=None,
+                        continue_snapshot=exec_res.get('snapshot_id'),
                     )
                     type_details = _last_type_info(fit_res)
                     auto_fitted = bool(type_details)
@@ -1534,7 +1534,7 @@ class DesignToolRegistry:
                     ],
                     document_path=target_doc,
                     output_path=target_doc,
-                    snapshot_label=None,
+                    continue_snapshot=exec_res.get('snapshot_id'),
                 )
                 type_details = _last_type_info(adj)
 
@@ -1654,7 +1654,7 @@ class DesignToolRegistry:
                 steps.insert(0, ('layer.select', {'layer': new_layer_id}))
             steps.append(('type.info', {}))
             response = self.backend.execute_commands(
-                steps, document_path=target_doc, output_path=target_doc, snapshot_label=None,
+                steps, document_path=target_doc, output_path=target_doc, continue_snapshot=exec_res.get('snapshot_id'),
             )
             return _last_type_info(response)
 
@@ -2088,6 +2088,24 @@ class DesignToolRegistry:
         manifest = json.loads((final / '链接清单.json').read_text(encoding='utf-8'))
         return {'package_dir': str(final), 'manifest': manifest}
 
+    def _generation_guard(self, path: str | None, info: dict[str, Any]) -> Callable[[], None]:
+        """等待外部服务时不能沿用已过期的图层、选区和尺寸。"""
+        live = self.backend.is_bridge and (not path or self.backend._should_use_bridge(path))
+        source = resolve_user_path(path, must_exist=True) if path and not live else None
+        revision = batch_export.source_revision(source) if source else info.get('revision')
+
+        def verify() -> None:
+            check_write()
+            if source:
+                same = source.is_file() and batch_export.source_revision(source) == revision
+            else:
+                current = self.backend.inspect(path)
+                same = canvas_identity(current) == canvas_identity(info) and current.get('revision') == revision
+            if not same:
+                raise CanvasChanged('生图期间画布或版本已改变，未置入素材。')
+
+        return verify
+
     def _place_generated_layer(self, args: dict[str, Any]) -> dict[str, Any]:
         doc_path = args.get('document_path')
         prompt = str(args['prompt']).strip()
@@ -2097,6 +2115,7 @@ class DesignToolRegistry:
         want_cutout = bool(args.get('remove_background', True))
 
         info = self.backend.inspect(doc_path)
+        verify_target = self._generation_guard(doc_path, info)
         doc_w, doc_h = int(info['width']), int(info['height'])
         layers = info.get('layers') or []
         existing_names = _collect_all_layer_names(layers)
@@ -2175,11 +2194,7 @@ class DesignToolRegistry:
         commands.append(('layer.setProps', {'name': layer_name, 'visible': True}))
 
         try:
-            check_write()
-            if self.backend.is_bridge and not doc_path:
-                current = self.backend.inspect(None)
-                if canvas_identity(current) != canvas_identity(info) or current.get('revision') != info.get('revision'):
-                    raise CanvasChanged('生图期间画布或版本已改变，未置入素材。')
+            verify_target()
             exec_res = self.backend.execute_commands(
                 commands,
                 document_path=doc_path,
@@ -2278,6 +2293,7 @@ class DesignToolRegistry:
 
         # 外部低价开源生图编辑 API：硅基流动直走 /v1/images/generations；其他供应商优先 /v1/images/edits，遇 400/404/405/501 自动回退 /v1/images/generations
         info = self.backend.inspect(doc_path)
+        verify_target = self._generation_guard(doc_path, info)
         doc_w, doc_h = int(info['width']), int(info['height'])
         layers = info.get('layers') or []
         existing_names = _collect_all_layer_names(layers)
@@ -2401,6 +2417,7 @@ class DesignToolRegistry:
             created_layers.append(layer_name)
 
         try:
+            verify_target()
             exec_res = self.backend.execute_commands(
                 commands,
                 document_path=doc_path,
@@ -2541,6 +2558,7 @@ class DesignToolRegistry:
             place_commands,
             document_path=working_doc,
             output_path=working_doc,
+            continue_snapshot=expand_res.get('snapshot_id'),
         )
         return {
             'mode': final_res['mode'],

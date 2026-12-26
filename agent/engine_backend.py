@@ -672,6 +672,8 @@ class EngineBackend:
         canvas = canvas_identity(info) if live else None
         path = str(resolve_user_path(document_path, must_exist=False)) if document_path and not live else None
         if not live and not path and not snapshot_id:
+            if any(s.mode == 'bridge' for s in self._snapshots):
+                raise ValueError('实时画布已断开，请明确指定磁盘稿件。')
             paths = {s.source_path for s in self._snapshots if s.mode == 'headless'}
             if len(paths) > 1:
                 raise ValueError('存在多份稿件，请明确指定撤销的文档或快照。')
@@ -825,9 +827,21 @@ class EngineBackend:
 
     def _execute_live(
         self, commands: list[tuple[str, dict[str, Any]]], snapshot_label: str | None,
+        continue_snapshot: str | None,
     ) -> dict[str, Any]:
         assert self._bridge is not None
-        snap = self.create_snapshot(snapshot_label, None) if snapshot_label else None
+        prior_steps = 0
+        if continue_snapshot:
+            # 校准和扩图的第二次提交必须仍在第一次提交产生的版本上。
+            current = self.inspect()
+            snap = next((s for s in reversed(self._snapshots)
+                         if s.mode == 'bridge' and s.canvas == canvas_identity(current)), None)
+            if (not snap or snap.snapshot_id != continue_snapshot or snap.partial
+                    or snap.after_revision != current.get('revision')):
+                raise CanvasChanged('后续校准前画布已改变，原修改可通过快照检查。')
+            prior_steps = snap.history_steps
+        else:
+            snap = self.create_snapshot(snapshot_label, None) if snapshot_label else None
         if self._bridge.kind == 'desktop':
             step_results: list[dict[str, Any]] = []
             executed_count = 0
@@ -851,7 +865,7 @@ class EngineBackend:
             except Exception:
                 # 切页时不能在新画布上补发 undo。没有快照时也不能猜测历史步数。
                 if snap is not None and executed_count:
-                    snap.history_steps = executed_count
+                    snap.history_steps = prior_steps + executed_count
                     current = self.inspect()
                     if canvas_identity(current) != snap.canvas:
                         raise CanvasChanged('操作中画布已切换，原稿可能已有部分修改。')
@@ -860,7 +874,7 @@ class EngineBackend:
                         self.undo_snapshot(snap.snapshot_id)
                     except Exception as exc:
                         raise RuntimeError(f'执行失败且未能完整回滚，保留快照 {snap.snapshot_id}。') from exc
-                elif snap is not None and snap.engine_snapshot_id is None:
+                elif snap is not None and not prior_steps and snap.engine_snapshot_id is None:
                     self._snapshots.remove(snap)
                 raise
         else:
@@ -877,7 +891,8 @@ class EngineBackend:
                 raise CanvasChanged('操作期间画布已切换，请核对修改。')
             snap.after_revision = current.get('revision')
             # 仅统计实际改变文档状态的命令步数
-            snap.history_steps = sum(1 for cmd, _ in commands if not cmd.endswith('.info') and cmd != 'layer.select') or 1
+            writes = sum(1 for cmd, _ in commands if not cmd.endswith('.info') and cmd != 'layer.select')
+            snap.history_steps = prior_steps + max(1, writes)
         return {
             'mode': 'bridge',
             'snapshot_id': snap.snapshot_id if snap else None,
@@ -890,6 +905,7 @@ class EngineBackend:
         document_path: str | None = None,
         output_path: str | None = None,
         snapshot_label: str | None = None,
+        continue_snapshot: str | None = None,
     ) -> dict[str, Any]:
         """在 Bridge 实时画布或 Headless 稿件上事务化执行命令列表。"""
         if not commands:
@@ -899,7 +915,7 @@ class EngineBackend:
         if self._should_use_bridge(document_path, output_path) and self._bridge is not None:
             with self._commit_lock:
                 check_write()
-                return self._execute_live(commands, snapshot_label)
+                return self._execute_live(commands, snapshot_label, continue_snapshot)
         if not document_path:
             raise ValueError('当前未连接到运行中的 P一下 桌面画布，请提供 document_path。')
         src = resolve_user_path(document_path, must_exist=True)

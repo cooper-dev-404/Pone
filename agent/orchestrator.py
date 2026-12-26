@@ -481,8 +481,15 @@ class AgentOrchestrator:
         generated_assets: dict[tuple[str, str], bytes] = {}
         cached_request = None
         protect_text = bool(re.search(r'(?:不(?:要|能|可|许)?|避免|别|禁止|勿).{0,6}(?:遮|挡|重叠|叠字|盖住)', raw_user_text))
-        review = TurnReview(live_document=canvas_id[0] if canvas_id else None,
-                            export_requested=requests_export(raw_user_text), requested_count=export_count(raw_user_text))
+        review = TurnReview(
+            live_document=canvas_id[0] if canvas_id else None,
+            export_requested=requests_export(raw_user_text),
+            requested_count=export_count(raw_user_text),
+            require_text_edit=bool(re.search(
+                r'(?:^|[，、。]|请|帮我|先)(?:修改|改|更换)(?:主|海报)?(?:标题|文案|字)(?:并|再|后|为|成|[，、])',
+                raw_user_text,
+            )),
+        )
         turn_start_cost = session.usage.estimated_cost_cny
         missing_usage_before = session.usage.missing_usage_calls
         dispatched = writes = 0
@@ -522,8 +529,6 @@ class AgentOrchestrator:
                     session.epoch_compactions += 1
             _emit('step_start', {'step': step, 'max_steps': max_steps})
 
-            # 待核验时允许模型继续调工具，但不能把未经核实的完成声明流式发给用户。
-            pending = review.has_issues()
             # 导出声明须等完整回复和交付记录核对后才能发给用户。
             buffered: list[str] = []
 
@@ -556,7 +561,7 @@ class AgentOrchestrator:
 
             if cancel_ev.is_set() or turn.finish_reason == 'cancelled':
                 cancelled = True
-                final_text = (turn.content + '\n\n（已停止生成）').strip() if turn.content and not pending else '已停止生成。'
+                final_text = '已停止生成。'
                 break
 
             if turn.finish_reason in ('incomplete', 'length', 'content_filter') or (
@@ -663,9 +668,13 @@ class AgentOrchestrator:
                     external = self.registry.uses_image_api(tool_name, parsed_args)
                     signature = action_signature(tool_name, parsed_args, external)
                     blocked = guard.check(tool_name, signature, external)
-                    if external and generated_assets and (tool_name != 'place_generated_layer' or cached_request != compact_json(parsed_args)):
+                    if external and generated_assets and (
+                        tool_name != 'place_generated_layer' or cached_request != compact_json(parsed_args)
+                    ):
                         blocked = '已生成素材，请重试原置入请求以复用素材，不能再次生图。'
                     needs_confirm, reason = (False, '') if blocked else self.registry.needs_confirmation(tool_name, parsed_args)
+                    if needs_confirm and generated_assets and tool_name == 'place_generated_layer':
+                        reason = '已生成素材，本次只重试置入，不会再次请求生图。'
                 except (ValueError, RecursionError) as err:
                     if isinstance(err, InvalidToolArguments):
                         tool_name = err.tool_name

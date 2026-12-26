@@ -506,6 +506,17 @@ class TurnReplay(unittest.TestCase):
             self.planner.chat.side_effect = [ChatTurnResult(content='收到')]
             self.assertEqual(self.orch.run_turn(text)['stop_reason'], 'completed')
 
+    def test_export_cannot_skip_required_title_change_or_follow_undo(self):
+        for calls in ([], [call('edit_text_layer', {'layer': 5, 'text': '上新'}),
+                           call('snapshot_undo', {'action': 'undo'})]):
+            self.registry.call.reset_mock()
+            self.registry.call.side_effect = [{'snapshot_id': 's'}, {'snapshot_id': 's', 'restored': True}]
+            self.planner.chat.side_effect = [batch(*calls, call('batch_export')), ChatTurnResult(content='已完成')]
+            out = self.orch.run_turn('改标题并导出', context={'document_path': 'A.psd'})
+            self.assertEqual(out['stop_reason'], 'needs_review')
+            self.assertEqual(self.registry.call.call_count, len(calls))
+            self.assertTrue(out['tool_trace'][-1]['deferred'])
+
     def test_distinct_targets_cannot_clear_failure_using_identical_text(self):
         self.registry.call.side_effect = [ValueError('找不到图层「A」'), {'layer_id': 2}]
         out = self.replay(batch(call('edit_text_layer', {'layer': 'A', 'text': '上新'}),
@@ -743,6 +754,37 @@ class TurnReplay(unittest.TestCase):
         stats = restarted.get_or_create_session('poster').usage
         self.assertEqual(stats.missing_usage_calls, 1)
         self.assertEqual(stats.calls, 1)
+
+    def test_live_calibration_tracks_version_and_rejects_intervening_save(self):
+        from agent.engine_backend import EngineBackend, CanvasChanged
+
+        bridge = Mock(kind='desktop')
+        state = {'name': 'A', 'revision': 1}
+
+        def dispatch(method, params):
+            if method == 'ui.inspect':
+                return {'document': dict(state)}
+            if params['command'] == 'history.newSnapshot':
+                return {'snapshot': 5}
+            state['revision'] += 1
+            return {'ok': True}
+
+        bridge.call.side_effect = dispatch
+        backend = EngineBackend(bridge=bridge, snapshot_dir=self.root / 'history')
+        edit = [('type.edit', {'layer': 1, 'text': '上新'})]
+        snap = backend.execute_commands(edit, snapshot_label='edit')['snapshot_id']
+        backend.execute_commands(edit, continue_snapshot=snap)
+        self.assertEqual(state['revision'], 3)
+        self.assertEqual(len(backend.list_snapshots()), 1)
+        backend.undo_snapshot(snap)
+        self.assertEqual(state['revision'], 4)
+        snap = backend.execute_commands(edit, snapshot_label='edit')['snapshot_id']
+        state['revision'] += 1
+        with self.assertRaises(CanvasChanged):
+            backend.execute_commands(edit, continue_snapshot=snap)
+        with self.assertRaises(RuntimeError):
+            backend.undo_snapshot(snap)
+        self.assertEqual(state['revision'], 6)
 
     def test_partial_undo_stops_and_cannot_consume_more_history(self):
         from agent.engine_backend import EngineBackend, BridgeError
