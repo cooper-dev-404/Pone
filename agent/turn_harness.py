@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 import secrets
@@ -70,6 +71,42 @@ def parse_call(fn: dict[str, str]) -> tuple[str, dict[str, Any]]:
     return name, args
 
 
+def validate_arguments(schema: dict[str, Any], value: Any, path: str) -> None:
+    """校验工具表声明的参数类型，避免 Python 将字符串 false 转为真。"""
+    types = schema.get('type')
+    actual = {str: 'string', int: 'integer', float: 'number', bool: 'boolean',
+              list: 'array', dict: 'object'}.get(type(value), 'null')
+    allowed = types if isinstance(types, list) else [types]
+    if types and actual not in allowed and not (actual == 'integer' and 'number' in allowed):
+        raise ValueError(f'{path} 参数类型应为 {types}。')
+    if 'enum' in schema and value not in schema['enum']:
+        raise ValueError(f'{path} 必须是 {schema["enum"]} 之一。')
+    if actual in ('number', 'integer'):
+        if (actual == 'number' and not math.isfinite(value)) or not (
+            schema.get('minimum', -math.inf) <= value <= schema.get('maximum', math.inf)
+        ):
+            raise ValueError(f'{path} 数值超出允许范围。')
+    if isinstance(value, dict):
+        missing = [k for k in schema.get('required', []) if k not in value]
+        if missing:
+            raise ValueError(f'工具 {path} 缺少必填参数：{", ".join(missing)}')
+        for key, sub in schema.get('properties', {}).items():
+            if key in value:
+                validate_arguments(sub, value[key], f'{path}.{key}')
+    elif isinstance(value, list):
+        if not schema.get('minItems', 0) <= len(value) <= schema.get('maxItems', math.inf):
+            raise ValueError(f'{path} 数组长度不正确。')
+        if 'items' in schema:
+            for index, item in enumerate(value):
+                validate_arguments(schema['items'], item, f'{path}[{index}]')
+
+
+def action_signature(name: str, args: dict[str, Any], external: bool) -> str:
+    if external and isinstance(args.get('prompt'), str):
+        args = {**args, 'prompt': args['prompt'].strip().rstrip('。.!！?？')}
+    return f'{name}:{compact_json(args)}'
+
+
 _CALL_LIMITS = {'canvas_observe': 2, 'command_search': 3, 'command_batch': 6}
 
 
@@ -80,11 +117,14 @@ class TurnGuard:
     repeats: Counter[str] = field(default_factory=Counter)
     declined: set[str] = field(default_factory=set)
     generated: bool = False
+    relative_writes: set[str] = field(default_factory=set)
     last_write: str | None = None
 
     def check(self, name: str, signature: str, external: bool) -> str | None:
         if signature in self.declined:
             return '本轮此操作已被拒绝，请勿再次申请。'
+        if signature in self.relative_writes:
+            return '本轮已执行相同的相对变换，不重复累加。请回读图层确认位置。'
         if name == 'create_text_layer' and signature == self.last_write:
             return '已创建相同文字层，请用 edit_text_layer 调整现有图层，避免叠字。'
         if external and self.generated:
@@ -101,9 +141,14 @@ class TurnGuard:
         self.attempts[name] += 1
         self.repeats[signature] += 1
 
-    def succeeded(self, name: str, signature: str, *, write: bool, generated: bool) -> None:
+    def succeeded(self, name: str, signature: str, *, write: bool, generated: bool, args: dict[str, Any]) -> None:
         self.failures[name] = 0
         if write:
+            if name == 'snapshot_undo':
+                self.relative_writes.clear()
+            elif ((name == 'edit_text_layer' and (args.get('dx') or args.get('dy')))
+                  or (name == 'set_layer_props' and args.get('transform'))):
+                self.relative_writes.add(signature)
             self.last_write = signature
             self.repeats.clear()
         self.generated |= generated

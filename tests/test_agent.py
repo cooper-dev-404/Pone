@@ -1431,6 +1431,8 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
 
             def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
                 params = params or {}
+                if method == 'ui.inspect':
+                    return {'document': {'name': '测试稿.psd'}}
                 if method == 'engine.execute':
                     cmd = str(params.get('command'))
                     cparams = dict(params.get('params') or {})
@@ -1476,6 +1478,14 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
 
             def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
                 params = params or {}
+                if method == 'app.open':
+                    self.open_asset = params['path']
+                if method == 'engine.execute' and params.get('command') == 'file.close':
+                    self.open_asset = None
+                if method == 'ui.inspect' and getattr(self, 'open_asset', None):
+                    return {'document': {'path': self.open_asset}}
+                if method == 'ui.inspect':
+                    return {'document': {'name': '测试稿.psd'}}
                 if method == 'engine.execute':
                     cmd = str(params.get('command'))
                     place_events.append((cmd, dict(params.get('params') or {})))
@@ -1757,6 +1767,12 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
 
             def call(self, method: str, params: dict[str, Any] | None = None):
                 p = params or {}
+                if method == 'app.open':
+                    self.open_asset = params['path']
+                if method == 'engine.execute' and params.get('command') == 'file.close':
+                    self.open_asset = None
+                if method == 'ui.inspect' and getattr(self, 'open_asset', None):
+                    return {'document': {'path': self.open_asset}}
                 if method == 'ui.inspect':
                     return {
                         'document': {'name': '产品合成.psd', 'width': 800, 'height': 600, 'path': str(self.tmp_doc)},

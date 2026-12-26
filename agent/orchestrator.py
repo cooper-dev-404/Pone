@@ -22,10 +22,12 @@ from .context_opt import (
     maybe_compact_intra_turn,
     offload_large_tool_result,
 )
+from .engine_backend import CanvasChanged, WriteScope, canvas_identity, write_scope
 from .model_client import ModelAPIError, OpenAICompatClient, UsageStats
 from .tools_registry import DesignToolRegistry
 from .turn_harness import (
     InvalidToolArguments, TurnGuard, TurnReview, normalize_calls, parse_call, review_message,
+    action_signature, validate_arguments,
 )
 
 
@@ -71,11 +73,6 @@ def _use_active_document(tool: str, args: dict[str, Any], document: str | None) 
         args['document_path'] = document
     if tool == 'batch_export' and not args.get('sources'):
         args['sources'] = [document]
-
-
-def _canvas_identity(summary: dict[str, Any]) -> tuple[str, int | None]:
-    # revision 会被本轮成功写入更新，不能用作跨步骤的文档标识。
-    return str(summary.get('document') or ''), summary.get('tab_index')
 
 
 def build_static_system_prompt(specialist_catalog: str) -> str:
@@ -380,13 +377,13 @@ class AgentOrchestrator:
 
     def _collect_live_canvas_outline(
         self, session: AgentSession,
-    ) -> tuple[str | None, tuple[str, int | None] | None]:
+    ) -> tuple[str | None, tuple[str, int | None, Any] | None]:
         """在实时 Bridge 模式下自动内联 ≤30 层画布微摘要，并用 doc_revision 防切页/手动修改后的脏上下文。"""
         try:
             doc_sum = self.registry.backend.inspect(None)
             outline, fp = build_inline_canvas_outline(doc_sum, revision=doc_sum.get('revision'), max_layers=30)
             session.last_layer_names = _collect_layer_names(doc_sum.get('layers') or [])
-            identity = _canvas_identity(doc_sum)
+            identity = canvas_identity(doc_sum)
             if fp == session.last_doc_fingerprint:
                 return None, identity  # 画布未变动，不重复灌入相同图层骨架，进一步省 Token
             changed_tag = '（画布已更新，以当前图层及选区为准）' if session.last_doc_fingerprint else ''
@@ -478,6 +475,8 @@ class AgentOrchestrator:
         stalled_batches = 0
         failed_output = None
         guard = TurnGuard()
+        generated_assets: dict[tuple[str, str], bytes] = {}
+        cached_request = None
         review = TurnReview(live_document=canvas_id[0] if canvas_id else None)
         turn_start_cost = session.usage.estimated_cost_cny
         max_steps = max(1, int(self.config.max_steps_per_turn))
@@ -485,6 +484,22 @@ class AgentOrchestrator:
 
         def cost_limit_reached() -> bool:
             return round(session.usage.estimated_cost_cny - turn_start_cost, 6) >= max_turn_cost
+
+        def check_target() -> None:
+            if cancel_ev.is_set():
+                raise InterruptedError('已停止，取消后续写入。')
+            backend = self.registry.backend
+            if live != backend.is_bridge:
+                raise CanvasChanged('画布连接已改变，已停止写入。')
+            if live:
+                try:
+                    current = canvas_identity(backend.inspect(None))
+                except Exception as exc:
+                    raise CanvasChanged('无法读取当前画布。') from exc
+                if current != canvas_id:
+                    raise CanvasChanged('画布已切换，已停止写入。')
+            if cancel_ev.is_set():
+                raise InterruptedError('已停止，取消后续写入。')
 
         for step in range(1, max_steps + 1):
             if cancel_ev.is_set():
@@ -622,12 +637,12 @@ class AgentOrchestrator:
                     if spec is None and tool_name != 'describe_tool':
                         raise ValueError(f'未知工具：{tool_name}')
                     if spec:
-                        missing = [k for k in spec.input_schema.get('required', []) if k not in parsed_args]
-                        if missing:
-                            raise ValueError(f'工具 {tool_name} 缺少必填参数：{", ".join(missing)}')
+                        validate_arguments(spec.input_schema, parsed_args, tool_name)
                     external = self.registry.uses_image_api(tool_name, parsed_args)
-                    signature = f'{tool_name}:{compact_json(parsed_args)}'
+                    signature = action_signature(tool_name, parsed_args, external)
                     blocked = guard.check(tool_name, signature, external)
+                    if external and generated_assets and (tool_name != 'place_generated_layer' or cached_request != compact_json(parsed_args)):
+                        blocked = '已生成素材，请重试原置入请求以复用素材，不能再次生图。'
                     needs_confirm, reason = (False, '') if blocked else self.registry.needs_confirmation(tool_name, parsed_args)
                 except (ValueError, RecursionError) as err:
                     if isinstance(err, InvalidToolArguments):
@@ -666,7 +681,7 @@ class AgentOrchestrator:
                     same_target = live == self.registry.backend.is_bridge
                     if live and same_target:
                         try:
-                            same_target = canvas_id == _canvas_identity(self.registry.backend.inspect(None))
+                            same_target = canvas_id == canvas_identity(self.registry.backend.inspect(None))
                         except Exception:
                             same_target = False
                     if not same_target:
@@ -683,7 +698,19 @@ class AgentOrchestrator:
                     if tool_name == 'describe_tool':
                         result = self.registry.describe_tools(parsed_args['names'])
                     else:
-                        result = self.registry.call(tool_name, parsed_args, usage_sink=session.usage)
+                        token = write_scope.set(WriteScope(session.session_id, check_target, generated_assets))
+                        try:
+                            result = self.registry.call(tool_name, parsed_args, usage_sink=session.usage)
+                        finally:
+                            write_scope.reset(token)
+                            if generated_assets and tool_name == 'place_generated_layer':
+                                cached_request = compact_json(parsed_args)
+                except CanvasChanged as err:
+                    stop_reason = 'canvas_changed'
+                    session.last_doc_fingerprint = ''
+                    session.last_layer_names = []
+                    record({'blocked': True, 'error': str(err)})
+                    continue
                 except Exception as err:
                     guard.failures[tool_name] += 1
                     record(enrich_tool_error(
@@ -693,7 +720,7 @@ class AgentOrchestrator:
                     continue
 
                 guard.succeeded(
-                    tool_name, signature, write=is_write,
+                    tool_name, signature, write=is_write, args=parsed_args,
                     generated=external and result.get('engine_used', 'api') == 'api',
                 )
                 # 只有已提交的编辑结果才能切换工作稿，不能把预览、导出目录或失败的另存当作下一步输入。
@@ -710,7 +737,7 @@ class AgentOrchestrator:
                 if tool_name == 'doc_summary' and isinstance(result.get('layers'), list):
                     session.last_layer_names = _collect_layer_names(result['layers'])
                     if live and canvas_id is None and not parsed_args.get('document_path'):
-                        canvas_id = _canvas_identity(result)
+                        canvas_id = canvas_identity(result)
                         review.live_document = canvas_id[0]
                 stripped = _strip_large_blobs(result)
                 for_llm = stripped if tool_name == 'describe_tool' else offload_large_tool_result(tool_name, stripped)
@@ -742,6 +769,8 @@ class AgentOrchestrator:
         if cancelled:
             stop_reason = 'cancelled'
             final_text = final_text or '已停止生成。'
+            if review.latest_snapshot:
+                final_text += f'停止前已有修改，最近快照为 {review.latest_snapshot}。'
         elif stop_reason != 'completed':
             reason = {
                 'step_limit': '已达到本轮步数上限',

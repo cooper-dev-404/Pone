@@ -555,6 +555,109 @@ class TurnReplay(unittest.TestCase):
         self.assertEqual(undo['args']['document_path'], '副本.psd')
         self.assertEqual(out['active_document'], '副本.psd')
 
+    def test_disk_undo_rejects_newer_manual_save_even_after_another_agent_edit(self):
+        from agent.engine_backend import EngineBackend
+        backend = EngineBackend(snapshot_dir=self.root / 'history')
+        doc = self.root / 'a.psd'
+        doc.write_bytes(b'original')
+
+        def write(tmp):
+            tmp.write_bytes(b'agent')
+            return {}
+
+        old = backend.edit_disk_file(doc, 'first', write)['snapshot_id']
+        doc.write_bytes(b'manual')
+        with self.assertRaisesRegex(RuntimeError, '改变'):
+            backend.undo_snapshot(old)
+        self.assertEqual(doc.read_bytes(), b'manual')
+        new = backend.edit_disk_file(doc, 'second', write)['snapshot_id']
+        with self.assertRaises(RuntimeError):
+            backend.undo_snapshot(old)
+        backend.undo_snapshot(new)
+        with self.assertRaises(RuntimeError):
+            backend.undo_snapshot(old)
+        self.assertEqual(doc.read_bytes(), b'manual')
+        self.assertEqual(len(backend.list_snapshots()), 1)
+
+    def test_bridge_undo_is_scoped_and_keeps_failed_history(self):
+        from agent.engine_backend import EngineBackend, BridgeError
+        backend = EngineBackend(snapshot_dir=self.root / 'history')
+        doc = self.root / 'a.psd'
+        doc.write_bytes(b'original')
+        backend.create_snapshot('disk', str(doc))
+        doc.write_bytes(b'manual')
+        state = {'document': {'name': 'live'}, 'session': {'active': 0}}
+        bridge = Mock(kind='desktop')
+        commands = []
+
+        def dispatch(method, params):
+            if method == 'ui.inspect':
+                return state
+            commands.append(params['command'])
+            if params['command'] == 'history.newSnapshot':
+                return {'snapshot': 10}
+            raise BridgeError('撤销不可用')
+
+        bridge.call.side_effect = dispatch
+        backend._bridge = bridge
+        with self.assertRaises(ValueError):
+            backend.undo_snapshot()
+        self.assertEqual(doc.read_bytes(), b'manual')
+        snap = backend.create_snapshot('live')
+        state['session']['active'] = 1
+        with self.assertRaises(ValueError):
+            backend.undo_snapshot(snap.snapshot_id)
+        self.assertEqual(commands, ['history.newSnapshot'])
+        state['session']['active'] = 0
+        with self.assertRaises((RuntimeError, BridgeError)):
+            backend.undo_snapshot(snap.snapshot_id)
+        self.assertIn(snap.snapshot_id, [s['snapshot_id'] for s in backend.list_snapshots()])
+
+    def test_relative_write_replay_until_undo(self):
+        move = call('edit_text_layer', {'layer': 5, 'dx': 20})
+        out = self.replay(batch(move), batch(move), batch(call('snapshot_undo', {'action': 'undo'}), move))
+        self.assertEqual([t['ok'] for t in out['tool_trace']], [True, False, True, True])
+
+    def test_false_string_is_rejected_before_execution(self):
+        out = self.replay(batch(call('set_layer_props', {'layer': 5, 'visible': 'false'})))
+        self.registry.call.assert_not_called()
+        self.assertTrue(out['tool_trace'][0]['invalid_arguments'])
+
+    def test_waiting_for_image_rechecks_target_and_reuses_generated_asset(self):
+        png = (Path(__file__).resolve().parents[1] / 'examples/templates/海蓝款.png').read_bytes()
+        for case in ('cancel', 'switch', 'revision', 'retry'):
+            with self.subTest(case=case):
+                backend = Mock(is_bridge=True, _bridge=None)
+                backend.bridge_workspace_dir.return_value = self.root
+                state = {'document': 'A', 'tab_index': 0, 'revision': 2, 'width': 900, 'height': 700}
+                backend.inspect.side_effect = lambda *_: dict(state)
+                backend.execute_commands.side_effect = [RuntimeError('置入失败'), {'mode': 'bridge'}]
+                model = Mock()
+                reg = DesignToolRegistry(backend, model, self.cfg)
+                orch = AgentOrchestrator(self.cfg, reg, model, self.root)
+
+                def provider(*args, **kwargs):
+                    if case == 'cancel':
+                        orch.cancel_session(case)
+                    elif case == 'switch':
+                        state['tab_index'] = 1
+                    elif case == 'revision':
+                        state['revision'] += 1
+                    return png
+
+                model.generate_image.side_effect = provider
+                step = batch(call('place_generated_layer', {'prompt': '树'}))
+                model.chat.side_effect = [step, step, ChatTurnResult(content='结束')]
+                with patch('agent.tools_registry.prepare_subject_rgba_png', return_value=(png, {'cutout_mode': 'none', 'fg_ratio': 1.0})):
+                    out = orch.run_turn('置入树', session_id=case, auto_approve=True)
+                self.assertEqual(model.generate_image.call_count, 1)
+                if case == 'retry':
+                    self.assertEqual(backend.execute_commands.call_count, 2)
+                    self.assertTrue(out['tool_trace'][-1]['ok'])
+                else:
+                    backend.execute_commands.assert_not_called()
+                    self.assertEqual(out['stop_reason'], 'cancelled' if case == 'cancel' else 'canvas_changed')
+
     def test_disk_snapshot_scope_and_concurrent_save(self):
         from agent.engine_backend import EngineBackend
 

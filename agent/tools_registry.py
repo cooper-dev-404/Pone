@@ -16,7 +16,8 @@ from typing import Any, Callable
 from . import brand_kit
 from .config import AgentConfig, TOOLS_DIR, agent_home, resolve_user_path
 from .context_opt import layer_page
-from .engine_backend import BATCH_RECIPE_JSON, EngineBackend
+from .engine_backend import BATCH_RECIPE_JSON, EngineBackend, CanvasChanged, canvas_identity, check_write, write_scope
+from .turn_harness import validate_arguments
 from .layer_context import find_layer, walk_layers
 from .milestone4_ops import (
     GRADING_RECIPES,
@@ -588,6 +589,7 @@ class DesignToolRegistry:
         if spec is None:
             raise KeyError(f'未知工具：{name}')
         args = args or {}
+        validate_arguments(spec.input_schema, args, name)
         # 文字校准、纵向定位和外部扩图可能需要多次调用引擎。只提交最终成稿。
         multi_step = name in ('edit_text_layer', 'create_text_layer') or (
             name == 'generative_expand' and self.uses_image_api(name, args)
@@ -2003,7 +2005,7 @@ class DesignToolRegistry:
             final = batch_export.deliver(
                 self.backend.editor, sources, variants, formats, out_dir,
                 mode=mode, scales=scales, prefix=prefix, protect_text=protect_text,
-                preflight=_check_export_text if protect_text else None,
+                preflight=_check_export_text if protect_text else None, before_publish=check_write,
             )
             manifest = json.loads((final / '交付清单.json').read_text(encoding='utf-8'))
             return {
@@ -2098,7 +2100,13 @@ class DesignToolRegistry:
         if want_cutout and not any(k in t2i_prompt.lower() for k in ('background', '背景', '纯白', '白底', 'isolated')):
             t2i_prompt = f'{t2i_prompt}，单个独立主体居中，纯白无缝棚拍背景(#FFFFFF)，无漂浮花瓣粒子彩屑，无多余装饰杂物与投影，边缘清晰完整'
 
-        img_bytes = self.model_client.generate_image(t2i_prompt, size=size)
+        scope = write_scope.get()
+        cache = scope.generated_assets if scope else {}
+        key = (t2i_prompt, size)
+        if key not in cache:
+            cache[key] = self.model_client.generate_image(t2i_prompt, size=size)
+        img_bytes = cache[key]
+        check_write()
         gw, gh = _probe_image_size(img_bytes)
         if 'scale' in args and args['scale'] is not None:
             sc_val = float(args['scale'])
@@ -2140,6 +2148,11 @@ class DesignToolRegistry:
         commands.append(('layer.setProps', {'name': layer_name, 'visible': True}))
 
         try:
+            check_write()
+            if self.backend.is_bridge and not doc_path:
+                current = self.backend.inspect(None)
+                if canvas_identity(current) != canvas_identity(info) or current.get('revision') != info.get('revision'):
+                    raise CanvasChanged('生图期间画布或版本已改变，未置入素材。')
             exec_res = self.backend.execute_commands(
                 commands,
                 document_path=doc_path,
@@ -2293,6 +2306,7 @@ class DesignToolRegistry:
                 else:
                     raise
 
+        check_write()
         use_subject_cutout = (api_mode == 'generations') and want_cutout
         gen_dir = self.backend.bridge_workspace_dir() or (agent_home() / 'generated')
         gen_dir.mkdir(parents=True, exist_ok=True)
@@ -2476,6 +2490,7 @@ class DesignToolRegistry:
             size=f'{rendered["width"]}x{rendered["height"]}',
             n=1,
         )
+        check_write()
         gen_dir = agent_home() / 'generated'
         gen_dir.mkdir(parents=True, exist_ok=True)
         asset = gen_dir / f'expand-{secrets.token_hex(4)}.png'

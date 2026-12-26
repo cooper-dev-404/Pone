@@ -333,7 +333,7 @@ def source_revision(source):
 
 
 def deliver(editor, sources, variants, formats, destination, *, mode='document', scales=(1, 2),
-            prefix='', protect_text=False, preflight=None):
+            prefix='', protect_text=False, preflight=None, before_publish=None):
     destination.mkdir(parents=True, exist_ok=True)
     destination = destination.resolve(strict=True)
     run_name = '交付-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + secrets.token_hex(8)
@@ -381,6 +381,8 @@ def deliver(editor, sources, variants, formats, destination, *, mode='document',
         (stage / '交付清单.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
         if final.exists():
             raise FileExistsError(f'交付目录已存在：{final}')
+        if before_publish:
+            before_publish()
         stage.rename(final)
     return final
 

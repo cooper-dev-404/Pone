@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import csv
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -32,6 +33,31 @@ ACTIONS_JSON = REPO_ROOT / 'app' / 'profile' / 'actions.json'
 BATCH_RECIPE_JSON = REPO_ROOT / 'tools' / 'batch_recipe.json'
 
 
+class CanvasChanged(RuntimeError):
+    """目标画布或版本不再匹配，不能重试当前批次。"""
+
+
+@dataclass
+class WriteScope:
+    session_id: str
+    check: Callable[[], None]
+    generated_assets: dict[tuple[str, str], bytes]
+
+
+# 工具可嵌套调用引擎。不同会话的取消信号和画布检查不能共用可变字段。
+write_scope: ContextVar[WriteScope | None] = ContextVar('write_scope', default=None)
+
+
+def check_write() -> None:
+    scope = write_scope.get()
+    if scope:
+        scope.check()
+
+
+def canvas_identity(info: dict[str, Any]) -> tuple[str, int | None, Any]:
+    return str(info.get('document') or ''), info.get('tab_index'), info.get('document_id')
+
+
 @dataclass
 class SnapshotRecord:
     snapshot_id: str
@@ -42,6 +68,11 @@ class SnapshotRecord:
     backup_path: str | None = None
     history_steps: int = 1
     engine_snapshot_id: Any = None
+    owner: str | None = None
+    canvas: tuple[str, int | None, Any] | None = None
+    before_revision: Any = None
+    after_revision: Any = None
+    partial: bool = False
 
 
 def compact_layer_tree(layers: list[dict[str, Any]], max_depth: int = 8) -> list[dict[str, Any]]:
@@ -301,6 +332,9 @@ class EngineBackend:
             else:
                 raw = self._bridge.call('doc.inspect', {})
             summary = summarize_document_info(raw, raw.get('path') or raw.get('name') or document_path)
+            doc_id = raw.get('documentId', raw.get('id'))
+            if doc_id is not None:
+                summary['document_id'] = doc_id
             if raw.get('revision') is not None:
                 summary['revision'] = raw['revision']
             if index is not None:
@@ -518,6 +552,8 @@ class EngineBackend:
         if self._should_use_bridge(document_path) and self._bridge is not None:
             stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
             snap_id = f'snap-{stamp}-{secrets.token_hex(6)}'
+            info = self.inspect()
+            check_write()
             engine_snap_id: Any = None
             try:
                 snap_res = self._bridge.call('engine.execute', {
@@ -533,7 +569,9 @@ class EngineBackend:
                 created_at=stamp,
                 label=label,
                 mode='bridge',
-                source_path=document_path or '(live-canvas)',
+                source_path=info['document'], canvas=canvas_identity(info),
+                owner=write_scope.get().session_id if write_scope.get() else None,
+                before_revision=info.get('revision'), after_revision=info.get('revision'),
                 engine_snapshot_id=engine_snap_id,
             )
             with self._commit_lock:
@@ -553,13 +591,18 @@ class EngineBackend:
         snap_id = f'snap-{stamp}-{secrets.token_hex(6)}'
         backup = self._snapshot_dir / f'{snap_id}-{component(src.stem)}{src.suffix}'
         try:
+            revision = source_revision(src)
             shutil.copy2(src, backup)
+            if source_revision(src) != revision:
+                raise RuntimeError(f'备份期间目标文件已改变：{src}')
         except Exception:
             backup.unlink(missing_ok=True)
             raise
         return SnapshotRecord(
             snapshot_id=snap_id, created_at=stamp, label=label, mode='headless',
             source_path=str(src), backup_path=str(backup),
+            owner=write_scope.get().session_id if write_scope.get() else None,
+            before_revision=revision, after_revision=revision,
         )
 
     def edit_disk_file(
@@ -584,7 +627,8 @@ class EngineBackend:
                 # 新建副本没有旧内容。覆盖已有文件时总是备份目标，而不是输入稿。
                 snap = self._disk_backup(dest, label) if initial and label else None
                 try:
-                    if snap and version() != initial:
+                    check_write()
+                    if version() != initial:
                         raise RuntimeError(f'备份期间目标文件已改变，未覆盖。请重新读取：{dest}')
                     staged.replace(dest)
                 except Exception:
@@ -592,6 +636,7 @@ class EngineBackend:
                         Path(snap.backup_path).unlink(missing_ok=True)
                     raise
                 if snap:
+                    snap.after_revision = source_revision(dest)
                     self._snapshots.append(snap)
         return {**result, 'mode': 'headless', 'output': str(dest),
                 'snapshot_id': snap.snapshot_id if snap else None}
@@ -620,77 +665,86 @@ class EngineBackend:
             return self._undo_snapshot(snapshot_id, document_path)
 
     def _undo_snapshot(self, snapshot_id: str | None, document_path: str | None) -> dict[str, Any]:
-        path = str(resolve_user_path(document_path, must_exist=False)) if document_path else None
-        for target_idx in range(len(self._snapshots) - 1, -1, -1):
-            target = self._snapshots[target_idx]
-            if path and (target.mode != 'headless' or target.source_path != path):
-                continue
-            if not snapshot_id or target.snapshot_id == snapshot_id:
-                break
-        else:
-            if snapshot_id:
-                raise ValueError(f'未找到快照：{snapshot_id}')
-            if not path and self.is_bridge and self._bridge is not None:
-                res = self._bridge.call('engine.execute', {'command': 'history.undo', 'params': {}})
-                return {'restored': True, 'mode': 'bridge', 'result': res}
+        scope = write_scope.get()
+        live = self._should_use_bridge(document_path)
+        info = self.inspect() if live else {}
+        canvas = canvas_identity(info) if live else None
+        path = str(resolve_user_path(document_path, must_exist=False)) if document_path and not live else None
+        if not live and not path and not snapshot_id:
+            paths = {s.source_path for s in self._snapshots if s.mode == 'headless'}
+            if len(paths) > 1:
+                raise ValueError('存在多份稿件，请明确指定撤销的文档或快照。')
+
+        def matches(snap: SnapshotRecord) -> bool:
+            if live:
+                return snap.mode == 'bridge' and snap.canvas == canvas
+            return snap.mode == 'headless' and (path is None or snap.source_path == path)
+
+        target = next((s for s in reversed(self._snapshots)
+                       if matches(s) and (not snapshot_id or s.snapshot_id == snapshot_id)), None)
+        if target is None:
             raise ValueError('当前稿件没有可回退的快照。')
-
-        def discard_restored_history() -> None:
-            self._snapshots[target_idx:] = [
-                s for s in self._snapshots[target_idx:]
-                if (s.mode, s.source_path) != (target.mode, target.source_path)
-            ]
-
-        if target.mode == 'bridge' and self.is_bridge and self._bridge is not None:
-            # 优先使用 PhotoCraft 命名快照原子回退整轮多步修改（history.selectSnapshot），失败再回退 history.undo
-            if target.engine_snapshot_id is not None:
-                try:
-                    self._bridge.call('engine.execute', {
-                        'command': 'history.selectSnapshot',
-                        'params': {'snapshot': target.engine_snapshot_id},
-                    })
-                    discard_restored_history()
-                    return {
-                        'restored': True,
-                        'mode': 'bridge',
-                        'atomic_snapshot': True,
-                        'snapshot_id': target.snapshot_id,
-                        'label': target.label,
-                        'restored_to': f'执行「{target.label}」之前的画布状态',
-                    }
-                except Exception:
-                    pass
-            steps = max(1, target.history_steps)
-            for _ in range(steps):
-                try:
-                    self._bridge.call('engine.execute', {'command': 'history.undo', 'params': {}})
-                except BridgeError:
-                    break
-            discard_restored_history()
-            return {
-                'restored': True,
-                'mode': 'bridge',
-                'snapshot_id': target.snapshot_id,
-                'label': target.label,
-                'restored_to': f'执行「{target.label}」之前的画布状态',
-            }
-
-        if not target.backup_path or not Path(target.backup_path).is_file():
-            raise RuntimeError(f'快照备份文件不存在：{target.backup_path}')
-        dest = Path(target.source_path)
-        with tempfile.TemporaryDirectory(prefix='.pyixia-undo-', dir=dest.parent) as tmp:
-            temp = Path(tmp) / dest.name
-            shutil.copy2(target.backup_path, temp)
-            temp.replace(dest)
-        discard_restored_history()
-        return {
-            'restored': True,
-            'mode': 'headless',
-            'snapshot_id': target.snapshot_id,
-            'label': target.label,
+        history = [s for s in self._snapshots if matches(s) and s.source_path == target.source_path]
+        index = history.index(target)
+        undo = history[index:]
+        if scope and any(s.owner is not None and s.owner != scope.session_id for s in undo):
+            raise ValueError('不能撤销其他会话的修改。')
+        if any(s.partial for s in undo):
+            raise RuntimeError('上次回退未完整执行，请人工检查画布和快照。')
+        if any(a.after_revision != b.before_revision for a, b in zip(undo, undo[1:])):
+            raise RuntimeError('稿件在两次编辑之间已改变，无法跨版本撤销。')
+        latest = undo[-1].after_revision
+        result = {
+            'mode': target.mode, 'snapshot_id': target.snapshot_id, 'label': target.label,
             'restored_to': f'执行「{target.label}」之前的画布状态',
-            'restored_path': str(dest),
         }
+        if live:
+            if info.get('revision') != latest:
+                raise RuntimeError('画布版本已改变，未执行撤销。')
+            assert self._bridge is not None
+            if target.engine_snapshot_id is not None:
+                # 命名快照失败时无法确定引擎是否已经执行，禁止盲目追加普通撤销。
+                response = self._bridge.call('engine.execute', {
+                    'command': 'history.selectSnapshot', 'params': {'snapshot': target.engine_snapshot_id},
+                })
+                if not isinstance(response, dict) or response.get('restored') is False or response.get('ok') is False:
+                    raise RuntimeError('引擎未能恢复快照。')
+                result['atomic_snapshot'] = True
+            else:
+                if len(undo) != 1:
+                    raise RuntimeError('无命名快照，请逐次撤销。')
+                for step in range(max(1, target.history_steps)):
+                    if step and canvas_identity(self.inspect()) != canvas:
+                        raise CanvasChanged('回退期间画布已切换。')
+                    response = self._bridge.call('engine.execute', {'command': 'history.undo', 'params': {}})
+                    if not isinstance(response, dict) or response.get('undone') is False or response.get('ok') is False:
+                        raise RuntimeError('引擎未能撤销修改。')
+                    target.partial = True
+            target.partial = True
+            after = self.inspect()
+            if canvas_identity(after) != canvas:
+                raise CanvasChanged('无法确认恢复后的画布。')
+            restored_revision = after.get('revision')
+        else:
+            if not target.backup_path or not Path(target.backup_path).is_file():
+                raise RuntimeError(f'快照备份文件不存在：{target.backup_path}')
+            dest = Path(target.source_path)
+            with tempfile.TemporaryDirectory(prefix='.pyixia-undo-', dir=dest.parent) as tmp:
+                temp = Path(tmp) / dest.name
+                shutil.copy2(target.backup_path, temp)
+                check_write()
+                if not dest.is_file() or source_revision(dest) != latest:
+                    raise RuntimeError('目标文件已改变，未覆盖。原稿和快照均已保留。')
+                temp.replace(dest)
+                restored_revision = source_revision(dest)
+            result['restored_path'] = str(dest)
+
+        # replace 改变 inode。只有确实相邻的历史才允许继续回退，不能跨过手工保存。
+        if index and history[index - 1].after_revision == target.before_revision:
+            history[index - 1].after_revision = restored_revision
+        consumed = {s.snapshot_id for s in undo}
+        self._snapshots[:] = [s for s in self._snapshots if s.snapshot_id not in consumed]
+        return {**result, 'restored': True}
 
     def _desktop_place_embedded(self, params: dict[str, Any]) -> tuple[dict[str, Any], int]:
         """在桌面版 P一下 通过 capability-scoped `app.open` + 剪贴板粘贴实现无损置入图层，绕开被安全策略禁用的 `file.placeEmbedded`。"""
@@ -713,21 +767,31 @@ class EngineBackend:
             shutil.copy2(src, staged)
             cleanup_staged = True
 
-        opened_temp = False
+        original = canvas_identity(self.inspect())
+
+        def ensure_asset() -> None:
+            doc = self.inspect()
+            if canvas_identity(doc) == original or doc['document'] not in (str(staged), staged.name):
+                raise CanvasChanged('当前标签页不是临时素材，已停止复制和关闭操作。')
+
         try:
+            check_write()
             self._bridge.call('app.open', {'path': str(staged)})
-            opened_temp = True
-            self._bridge.call('engine.execute', {'command': 'select.all', 'params': {}})
-            self._bridge.call('engine.execute', {'command': 'edit.copy', 'params': {}})
+            try:
+                ensure_asset()
+                self._bridge.call('engine.execute', {'command': 'select.all', 'params': {}})
+                ensure_asset()
+                self._bridge.call('engine.execute', {'command': 'edit.copy', 'params': {}})
+            finally:
+                ensure_asset()
+                self._bridge.call('engine.execute', {'command': 'file.close', 'params': {'save': 'discard'}})
         finally:
-            if opened_temp:
-                try:
-                    self._bridge.call('engine.execute', {'command': 'file.close', 'params': {'save': 'discard'}})
-                except Exception:
-                    pass
             if cleanup_staged:
                 staged.unlink(missing_ok=True)
 
+        if canvas_identity(self.inspect()) != original:
+            raise CanvasChanged('未返回原画布，已取消粘贴。')
+        check_write()
         target_steps = 0
         # 切换回图层复合通道（选中带蒙版的调整层如「主体曲线」或单通道/蒙版时，显式 as='pixels' 会报 explicit Paste requires the layer composite target）
         try:
@@ -738,15 +802,18 @@ class EngineBackend:
         center = params.get('center')
         if isinstance(center, (list, tuple)) and len(center) == 2:
             paste_params['center'] = [float(center[0]), float(center[1])]
+        check_write()
         paste_res = self._bridge.call('engine.execute', {'command': 'edit.paste', 'params': paste_params})
         target_steps += 1
 
         if params.get('smartObject', True):
+            check_write()
             self._bridge.call('engine.execute', {'command': 'layer.smartObjects.convertToSmartObject', 'params': {}})
             target_steps += 1
 
         scale = float(params.get('scale', 100.0))
         if abs(scale - 100.0) > 0.1:
+            check_write()
             self._bridge.call('engine.execute', {
                 'command': 'edit.transform',
                 'params': {'scaleX': scale, 'scaleY': scale, 'reference': 'center'},
@@ -754,6 +821,67 @@ class EngineBackend:
             target_steps += 1
 
         return (paste_res if isinstance(paste_res, dict) else {'result': paste_res}), target_steps
+
+    def _execute_live(
+        self, commands: list[tuple[str, dict[str, Any]]], snapshot_label: str | None,
+    ) -> dict[str, Any]:
+        assert self._bridge is not None
+        snap = self.create_snapshot(snapshot_label, None) if snapshot_label else None
+        if self._bridge.kind == 'desktop':
+            step_results: list[dict[str, Any]] = []
+            executed_count = 0
+            try:
+                for cmd, params in commands:
+                    check_write()
+                    if cmd == 'file.placeEmbedded':
+                        step_res, added = self._desktop_place_embedded(params)
+                        step_results.append({'ok': True, 'command': cmd, 'result': step_res})
+                        executed_count += added
+                    else:
+                        try:
+                            step_res = self._bridge.call('engine.execute', {'command': cmd, 'params': params})
+                            step_results.append({'ok': True, 'command': cmd, 'result': step_res})
+                            executed_count += 1
+                        except Exception as step_err:
+                            if cmd == 'select.deselect' and 'no selection' in str(step_err).lower():
+                                step_results.append({'ok': True, 'command': cmd, 'result': {'skipped': 'no_selection'}})
+                            else:
+                                raise
+            except Exception:
+                # 切页时不能在新画布上补发 undo。没有快照时也不能猜测历史步数。
+                if snap is not None and executed_count:
+                    snap.history_steps = executed_count
+                    current = self.inspect()
+                    if canvas_identity(current) != snap.canvas:
+                        raise CanvasChanged('操作中画布已切换，原稿可能已有部分修改。')
+                    snap.after_revision = current.get('revision')
+                    try:
+                        self.undo_snapshot(snap.snapshot_id)
+                    except Exception as exc:
+                        raise RuntimeError(f'执行失败且未能完整回滚，保留快照 {snap.snapshot_id}。') from exc
+                elif snap is not None and snap.engine_snapshot_id is None:
+                    self._snapshots.remove(snap)
+                raise
+        else:
+            steps = [{'method': 'engine.execute', 'params': {'command': cmd, 'params': params}} for cmd, params in commands]
+            check_write()
+            res = self._bridge.call('batch', {'steps': steps})
+            step_results = res.get('results', []) if isinstance(res, dict) else []
+            if isinstance(res, dict) and res.get('failed'):
+                errors = [item.get('error') for item in step_results if isinstance(item, dict) and not item.get('ok', True)]
+                raise RuntimeError(f'实时画布批处理失败：{errors[0] if errors else res}')
+        if snap is not None:
+            current = self.inspect()
+            if canvas_identity(current) != snap.canvas:
+                raise CanvasChanged('操作期间画布已切换，请核对修改。')
+            snap.after_revision = current.get('revision')
+            # 仅统计实际改变文档状态的命令步数
+            snap.history_steps = sum(1 for cmd, _ in commands if not cmd.endswith('.info') and cmd != 'layer.select') or 1
+        return {
+            'mode': 'bridge',
+            'snapshot_id': snap.snapshot_id if snap else None,
+            'results': step_results,
+        }
 
     def execute_commands(
         self,
@@ -766,59 +894,11 @@ class EngineBackend:
         if not commands:
             raise ValueError('commands 不能为空。')
 
+        check_write()
         if self._should_use_bridge(document_path, output_path) and self._bridge is not None:
-            snap = self.create_snapshot(snapshot_label or commands[0][0], document_path) if snapshot_label else None
-            if self._bridge.kind == 'desktop':
-                step_results: list[dict[str, Any]] = []
-                executed_count = 0
-                try:
-                    for cmd, params in commands:
-                        if cmd == 'file.placeEmbedded':
-                            step_res, added = self._desktop_place_embedded(params)
-                            step_results.append({'ok': True, 'command': cmd, 'result': step_res})
-                            executed_count += added
-                        else:
-                            try:
-                                step_res = self._bridge.call('engine.execute', {'command': cmd, 'params': params})
-                                step_results.append({'ok': True, 'command': cmd, 'result': step_res})
-                                executed_count += 1
-                            except Exception as step_err:
-                                if cmd == 'select.deselect' and 'no selection' in str(step_err).lower():
-                                    step_results.append({'ok': True, 'command': cmd, 'result': {'skipped': 'no_selection'}})
-                                else:
-                                    raise
-                except Exception:
-                    # 事务原子回滚：任一步失败立即回退到执行前快照，避免画布残留空图层或遗留选区
-                    if executed_count > 0:
-                        if snap is not None:
-                            snap.history_steps = executed_count
-                            try:
-                                self.undo_snapshot(snap.snapshot_id)
-                            except Exception:
-                                pass
-                        else:
-                            for _ in range(executed_count):
-                                try:
-                                    self._bridge.call('engine.execute', {'command': 'history.undo', 'params': {}})
-                                except Exception:
-                                    break
-                    raise
-            else:
-                steps = [{'method': 'engine.execute', 'params': {'command': cmd, 'params': params}} for cmd, params in commands]
-                res = self._bridge.call('batch', {'steps': steps})
-                step_results = res.get('results', []) if isinstance(res, dict) else []
-                if isinstance(res, dict) and res.get('failed'):
-                    errors = [item.get('error') for item in step_results if isinstance(item, dict) and not item.get('ok', True)]
-                    raise RuntimeError(f'实时画布批处理失败：{errors[0] if errors else res}')
-            if snap is not None:
-                # 仅统计实际改变文档状态的命令步数
-                snap.history_steps = sum(1 for cmd, _ in commands if not cmd.endswith('.info') and cmd != 'layer.select') or 1
-            return {
-                'mode': 'bridge',
-                'snapshot_id': snap.snapshot_id if snap else None,
-                'results': step_results,
-            }
-
+            with self._commit_lock:
+                check_write()
+                return self._execute_live(commands, snapshot_label)
         if not document_path:
             raise ValueError('当前未连接到运行中的 P一下 桌面画布，请提供 document_path。')
         src = resolve_user_path(document_path, must_exist=True)
