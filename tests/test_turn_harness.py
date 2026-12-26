@@ -105,6 +105,53 @@ class MatteQuality(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '局部检查'):
             choose(candidates, votes)
 
+    def test_color_trial_keeps_the_baseline_and_visual_review_can_veto_it(self):
+        import base64
+        from agent.matte import check_color_candidate, try_color_candidate
+        from agent.matte_review import Candidate, choose, inspect_mask
+        from agent.milestone4_ops import _rgba_to_png_bytes
+
+        def trial(value, hole=False):
+            pixels = bytearray(100*80*4)
+            for y in range(10, 70):
+                pixels[(100*y+10)*4+3:(100*y+90)*4:4] = bytes([255])*80
+            for y in range(10, 22):
+                pixels[(100*y+52)*4+3:(100*y+64)*4:4] = bytes([value])*12
+            if hole:
+                for y in range(40, 45):
+                    pixels[(100*y+40)*4+3:(100*y+45)*4:4] = bytes(5)
+            return Candidate('isnet', Path('base.png'), _rgba_to_png_bytes(100, 80, pixels),
+                             inspect_mask(100, 80, pixels))
+
+        base, better = trial(99), trial(220)
+        for rejected in (base, trial(220, hole=True)):
+            self.assertFalse(check_color_candidate(base, rejected.preview)['color_check']['accepted'])
+        backend = Mock()
+        backend.render_preview_png.return_value = {'png_base64': base64.b64encode(better.preview)}
+        candidates, failures = [base], []
+        regions = base.metrics['focus'].copy()
+        with TemporaryDirectory() as folder, patch('agent.matte.run_worker') as worker:
+            root = Path(folder)
+            args = (backend, root, root/'source.png', candidates, failures)
+            try_color_candidate(*args, regions, {'refine_radius': 0})
+            try_color_candidate(*args, [], {})
+            worker.assert_not_called()
+            worker.side_effect = InterruptedError()
+            with self.assertRaises(InterruptedError):
+                try_color_candidate(*args, regions, {})
+            worker.side_effect = RuntimeError()
+            try_color_candidate(*args, regions, {})
+            self.assertEqual(failures[0]['method'], 'isnet_color')
+            self.assertIs(choose(candidates, None), base)
+            worker.side_effect = lambda *cmd: cmd[-1].write_bytes(better.preview)
+            try_color_candidate(*args, regions, {})
+        self.assertEqual(len(candidates), 2)
+        self.assertEqual(choose(candidates, None).method, 'isnet_color')
+        self.assertEqual(regions, base.metrics['focus'])
+        vote = {'complete': True, 'clean': True, 'score': 81, 'regions': ['intact']}
+        votes = {'isnet': vote, 'isnet_color': {**vote, 'score': 99, 'regions': ['residue']}}
+        self.assertIs(choose(candidates, votes), base)
+
     def test_combined_trial_cancellation_and_size_limit(self):
         from agent.matte import combined_trials
         from agent.matte_review import Candidate

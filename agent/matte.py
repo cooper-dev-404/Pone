@@ -55,6 +55,15 @@ def isolate(backend, source, info, layer, output, *, remove_mask=True):
     backend.editor.edit(source, steps, output, options=['--metadata', 'none'])
 
 
+def run_worker(runtime, script, *paths):
+    cmd = [str(runtime), '-I', str(Path(__file__).with_name(script)), *map(str, paths)]
+    scope = write_scope.get()
+    if scope and scope.control:
+        scope.control.infer(cmd)
+    else:
+        subprocess.run(cmd, timeout=90, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def candidates_for(backend, root, original, args):
     candidates = []
     failures = []
@@ -78,13 +87,7 @@ def candidates_for(backend, root, original, args):
         path = root / (method + '.png')
         try:
             if method == 'isnet':
-                cmd = [str(runtime), '-I', str(Path(__file__).with_name('matte_isnet.py')),
-                       str(weights), str(original), str(path)]
-                scope = write_scope.get()
-                if scope and scope.control:
-                    scope.control.infer(cmd)
-                else:
-                    subprocess.run(cmd, timeout=90, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                run_worker(runtime, 'matte_isnet.py', weights, original, path)
             elif method in ('subject', 'subject_raw'):
                 steps = [('select.subject', {'mode': 'replace', 'sampleAllLayers': False})]
                 if radius:
@@ -106,6 +109,69 @@ def candidates_for(backend, root, original, args):
     if not candidates:
         raise ValueError(f'未生成可检查的蒙版，原稿未改动。{failures}')
     return candidates, failures
+
+
+def check_color_candidate(base, preview):
+    w, h, original = _decode_png_to_rgba(base.preview)
+    pw, ph, pixels = _decode_png_to_rgba(preview)
+    if (w, h) != (pw, ph):
+        raise ValueError('校正候选尺寸不一致。')
+    before = base.metrics
+    after = inspect_mask(w, h, pixels)
+    iou, changes = compare_alpha(w, h, original[3::4], pixels[3::4], ('isnet', 'isnet_color'))
+    reduction = 1 - after['soft_fraction'] / max(before['soft_fraction'], 1e-5)
+    accepted = (iou >= 0.95 and not changes and reduction >= 0.15 and locally_acceptable(after)
+                and after['holes'] <= before['holes']
+                and after['hole_fraction'] <= before['hole_fraction'] + 0.0005
+                and after['detached'] <= before['detached'] + 0.001)
+    after['color_check'] = {'accepted': accepted, 'iou': round(iou, 4),
+                            'soft_reduction': round(reduction, 4)}
+    return after
+
+
+def add_trial(candidate, candidates, failures, regions):
+    # 派生候选可能围成新孔洞或断开局部，保留原来的验收位置，放不下新增风险时舍弃方案。
+    w, h = int.from_bytes(candidate.preview[16:20], 'big'), int.from_bytes(candidate.preview[20:24], 'big')
+    proposed = regions.copy()
+    for point in candidate.metrics['focus']:
+        if not covered(proposed, w, h, *point[1:]):
+            proposed.append(point)
+    if len(proposed) > 3:
+        failures.append({'method': candidate.method, 'error': '新增风险超过局部复核上限'})
+        return
+    regions[:] = proposed
+    candidates.append(candidate)
+
+
+def try_color_candidate(backend, root, original, candidates, failures, regions, args):
+    """图像特征提供依据时才重算。和原候选共用一次视觉请求，优先保留已有的组合方案。"""
+    base = next((c for c in candidates if c.method == 'isnet'), None)
+    if (not base or len(candidates) >= 5 or args.get('refine_radius') == 0
+            or not locally_acceptable(base.metrics)):
+        return
+    w, h = int.from_bytes(base.preview[16:20], 'big'), int.from_bytes(base.preview[20:24], 'big')
+    points = [(x, y) for kind, x, y in base.metrics['focus'] if kind == 'soft']
+    if not points or not all(covered(regions, w, h, x, y) for x, y in points):
+        return
+    path = root / 'isnet_color.png'
+    try:
+        checkpoint_write()
+        runtime = agent_home() / 'matte' / 'venv' / 'bin' / 'python'
+        run_worker(runtime, 'matte_color.py', original, base.path, path)
+        checkpoint_write()
+        if not path.exists():
+            failures.append({'method': 'isnet_color', 'error': '原片不适用或颜色区分不足'})
+            return
+        preview = base64.b64decode(backend.render_preview_png(str(path), max_side=384)['png_base64'])
+        metrics = check_color_candidate(base, preview)
+        if not metrics['color_check']['accepted']:
+            failures.append({'method': 'isnet_color', 'error': '结构或校正幅度未通过', **metrics['color_check']})
+            return
+        add_trial(Candidate('isnet_color', path, preview, metrics), candidates, failures, regions)
+    except (CanvasChanged, InterruptedError):
+        raise
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        failures.append({'method': 'isnet_color', 'error': type(exc).__name__})
 
 
 def combined_trials(backend, root, original, candidates, pair, failures, regions):
@@ -138,16 +204,7 @@ def combined_trials(backend, root, original, candidates, pair, failures, regions
             preview = base64.b64decode(backend.render_preview_png(str(path), max_side=384)['png_base64'])
             pw, ph, rgba = _decode_png_to_rgba(preview)
             metrics = inspect_mask(pw, ph, rgba)
-            # 交集可能产生原先没有的断裂，并集也可能围成新孔洞。未能逐处复核时不予参选。
-            proposed = regions.copy()
-            for kind, x, y in metrics['focus']:
-                if not covered(proposed, pw, ph, x, y):
-                    proposed.append((kind, x, y))
-            if len(proposed) > 3:
-                failures.append({'method': method, 'error': '新增风险超过局部复核上限'})
-                continue
-            regions[:] = proposed
-            candidates.append(Candidate(method, path, preview, metrics))
+            add_trial(Candidate(method, path, preview, metrics), candidates, failures, regions)
     except (CanvasChanged, InterruptedError):
         raise
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -252,6 +309,8 @@ def run(backend, args, client, endpoint, usage):
                 combined_trials(backend, root, original, candidates, pair, failures, regions)
             if len(candidates) > count:
                 combined = pair
+        with staged_cli():
+            try_color_candidate(backend, root, original, candidates, failures, regions, args)
         checkpoint_write()
         review = {'verified': False, 'regions': regions, 'combined_from': combined,
                   'differences': [asdict(d) for d in differences[:6]],

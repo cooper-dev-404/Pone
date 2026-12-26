@@ -98,7 +98,8 @@ def inspect_mask(width: int, height: int, rgba: bytearray) -> dict[str, Any]:
         issues.append('存在明显分离的前景块')
     if holes:
         issues.append('主体内部有透明孔洞')
-    return {'coverage': round(fraction, 4), 'holes': len(holes), 'hole_fraction': round(gap, 5),
+    return {'soft_fraction': round(sum(64 <= v < 176 for v in alpha) / n, 5),
+            'coverage': round(fraction, 4), 'holes': len(holes), 'hole_fraction': round(gap, 5),
             'detached': round(detached, 4), 'issues': issues, 'focus': focus}
 
 
@@ -251,6 +252,10 @@ def choose(candidates: list[Candidate], reviews: dict[str, dict] | None) -> Cand
         if not 0.005 <= m['coverage'] <= 0.985:
             continue
         score = 90 if c.method == 'isnet' else 72
+        if c.method == 'isnet_color':
+            if not m.get('color_check', {}).get('accepted'):
+                continue
+            score = 92
         if reviews is not None:
             vote = reviews[c.method]
             if (not vote['complete'] or not vote['clean'] or vote['score'] < 75
