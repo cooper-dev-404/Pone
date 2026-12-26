@@ -707,6 +707,82 @@ class TurnReplay(unittest.TestCase):
                     backend.execute_commands.assert_not_called()
                     self.assertEqual(out['stop_reason'], 'cancelled' if case == 'cancel' else 'canvas_changed')
 
+    def test_repeated_compaction_keeps_bounded_user_constraints(self):
+        from agent.context_opt import maybe_compact_epoch
+        from agent.orchestrator import _history_tail
+
+        messages = [{'role': 'system', 'content': '固定'}]
+        for turn in range(12):
+            text = '[画布上下文：当前文档：品牌.psd；参考图：A]\n保留原始商标' if turn == 0 else '继续'
+            messages.extend([{'role': 'user', 'content': text}, {'role': 'assistant', 'content': '进度'}])
+            maybe_compact_epoch(messages, char_threshold=1)
+        tail = _history_tail(messages, limit=4)
+        self.assertEqual(str(tail).count('保留原始商标'), 1)
+        self.assertIn('品牌.psd', str(tail))
+        self.assertNotIn('参考图', str(tail))
+
+    def test_distinct_writes_and_calls_have_separate_limits(self):
+        self.cfg.max_writes_per_turn = 2
+        out = self.replay(batch(*(call('edit_text_layer', {'layer': i, 'dx': 1}) for i in range(20))))
+        self.assertEqual(out['stop_reason'], 'tool_limit')
+        self.assertEqual(out['write_calls_dispatched'], 2)
+        self.assertEqual(self.registry.call.call_count, 2)
+        self.assertEqual(len(out['tool_trace']), 20)
+        self.events.clear()
+        self.cfg.max_tool_calls_per_turn = 1
+        out = self.replay(batch(call('doc_summary'), call('place_generated_layer', {'prompt': '树'})))
+        self.assertEqual(out['stop_reason'], 'tool_limit')
+        self.assertEqual(out['tool_calls_dispatched'], 1)
+        self.assertEqual(out['write_calls_dispatched'], 0)
+
+    def test_unreported_usage_is_counted_and_persisted(self):
+        out = self.replay()
+        self.assertFalse(out['turn_usage_complete'])
+        self.assertEqual(out['usage']['calls'], 1)
+        restarted = AgentOrchestrator(self.cfg, self.registry, self.planner, self.root)
+        stats = restarted.get_or_create_session('poster').usage
+        self.assertEqual(stats.missing_usage_calls, 1)
+        self.assertEqual(stats.calls, 1)
+
+    def test_partial_undo_stops_and_cannot_consume_more_history(self):
+        from agent.engine_backend import EngineBackend, BridgeError
+
+        bridge = Mock(kind='desktop')
+        replies = iter([{}, {'undone': True}, BridgeError('中断')])
+
+        def dispatch(method, params):
+            if method == 'ui.inspect':
+                return {'document': {'name': 'A'}}
+            result = next(replies)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        bridge.call.side_effect = dispatch
+        backend = EngineBackend(bridge=bridge, snapshot_dir=self.root / 'history')
+        snap = backend.create_snapshot('first')
+        snap.history_steps = 2
+        with self.assertRaises(BridgeError):
+            backend.undo_snapshot()
+        with self.assertRaisesRegex(RuntimeError, '未完整执行'):
+            backend.undo_snapshot()
+        self.assertEqual(len(backend.list_snapshots()), 1)
+
+    def test_explicit_avoidance_respects_hidden_groups(self):
+        from agent.engine_backend import WriteScope, write_scope
+        from agent.tools_registry import _text_conflicts
+
+        layer = {'kind': 'Type', 'id': 1, 'name': '标题', 'bounds': [20, 10, 60, 30]}
+        bounds = [40, 20, 100, 50]
+        self.assertEqual(_text_conflicts([layer], 2, bounds), [])
+        token = write_scope.set(WriteScope('session', lambda: None, {}, True))
+        try:
+            self.assertIn('重叠', _text_conflicts([layer], 2, bounds)[0])
+            self.assertEqual(_text_conflicts([{'visible': False, 'children': [layer]}], 2, bounds), [])
+            self.assertEqual(_text_conflicts([layer], 2, [80, 0, 100, 30]), [])
+        finally:
+            write_scope.reset(token)
+
     def test_disk_snapshot_scope_and_concurrent_save(self):
         from agent.engine_backend import EngineBackend
 

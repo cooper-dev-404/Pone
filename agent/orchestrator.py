@@ -173,6 +173,7 @@ class AgentOrchestrator:
                     'completion_tokens': session.usage.completion_tokens,
                     'estimated_cost_cny': session.usage.estimated_cost_cny,
                     'calls': session.usage.calls,
+                    'missing_usage_calls': session.usage.missing_usage_calls,
                 },
                 'messages': _history_tail(session.messages),
                 'ui_items': session.ui_items[-MAX_PERSISTED_UI_ITEMS:],
@@ -208,6 +209,7 @@ class AgentOrchestrator:
                 completion_tokens=int(u.get('completion_tokens') or 0),
                 estimated_cost_cny=float(u.get('estimated_cost_cny') or 0.0),
                 calls=int(u.get('calls') or 0),
+                missing_usage_calls=int(u.get('missing_usage_calls') or 0),
             )
             return AgentSession(
                 session_id=str(raw.get('session_id') or session_id),
@@ -482,6 +484,8 @@ class AgentOrchestrator:
         review = TurnReview(live_document=canvas_id[0] if canvas_id else None,
                             export_requested=requests_export(raw_user_text), requested_count=export_count(raw_user_text))
         turn_start_cost = session.usage.estimated_cost_cny
+        missing_usage_before = session.usage.missing_usage_calls
+        dispatched = writes = 0
         max_steps = max(1, int(self.config.max_steps_per_turn))
         max_turn_cost = max(0.05, float(getattr(self.config, 'max_turn_cost_cny', 0.80)))
 
@@ -627,6 +631,10 @@ class AgentOrchestrator:
                     record({'blocked': True, 'error': '本轮估算费用已达到上限，未执行此工具。'})
                     continue
 
+                if stop_reason == 'tool_limit' or dispatched >= self.config.max_tool_calls_per_turn:
+                    stop_reason = 'tool_limit'
+                    record({'blocked': True, 'error': '本轮工具调用或写入已达上限。'})
+                    continue
                 if stop_reason == 'canvas_changed':
                     record({'blocked': True, 'error': '画布已切换或断开，跳过本批剩余请求。'})
                     continue
@@ -672,6 +680,12 @@ class AgentOrchestrator:
                     record({'blocked': True, 'error': blocked})
                     continue
 
+                is_undo = tool_name == 'snapshot_undo' and parsed_args.get('action') == 'undo'
+                is_write = is_undo or (spec is not None and spec.risk != 'safe')
+                if is_write and writes >= self.config.max_writes_per_turn:
+                    stop_reason = 'tool_limit'
+                    record({'blocked': True, 'error': '本轮写入已达上限，未执行后续请求。'})
+                    continue
                 _emit('tool_call', {'tool': tool_name, 'arguments': parsed_args, 'tool_call_id': tc['id']})
                 if needs_confirm and auto_approve is not True:
                     approved = False
@@ -687,8 +701,6 @@ class AgentOrchestrator:
                     record({'cancelled': True, 'message': '用户已停止本次生成。'})
                     continue
 
-                is_undo = tool_name == 'snapshot_undo' and parsed_args.get('action') == 'undo'
-                is_write = is_undo or (spec is not None and spec.risk != 'safe')
                 live_export = live and tool_name == 'batch_export' and review.exports_live_canvas(parsed_args)
                 if is_write and (tool_name in DOC_PATH_AUTO_FILL_TOOLS or live_export):
                     # 模型规划和人工审批都可能耗时。分派前核对标签页，禁止掉线后隐式改写磁盘稿。
@@ -707,6 +719,8 @@ class AgentOrchestrator:
                 if cancel_ev.is_set():
                     record({'cancelled': True, 'message': '用户已停止本次生成。'})
                     continue
+                dispatched += 1
+                writes += int(is_write)
                 guard.started(tool_name, signature)
                 try:
                     if tool_name == 'describe_tool':
@@ -768,7 +782,7 @@ class AgentOrchestrator:
             if cost_limit_reached():
                 stop_reason = 'cost_limit'
                 break
-            if stop_reason == 'canvas_changed':
+            if stop_reason in ('canvas_changed', 'tool_limit'):
                 break
             # 允许模型根据错误自纠一次，连续两批都未进入执行则收尾。
             batch = tool_trace[trace_start:]
@@ -792,6 +806,7 @@ class AgentOrchestrator:
             reason = {
                 'step_limit': '已达到本轮步数上限',
                 'cost_limit': '已达到本轮估算费用上限',
+                'tool_limit': '已达到本轮工具调用或写入上限',
                 'no_progress': '连续两批工具调用未能执行，已停止重试',
                 'incomplete': '模型响应不完整，该批操作未执行',
                 'planner_error': '后续模型请求失败，已停止规划。已执行的操作没有自动回滚',
@@ -829,6 +844,9 @@ class AgentOrchestrator:
                 'export_requested': review.export_requested,
                 'verified_files': review.output_count,
             },
+            'tool_calls_dispatched': dispatched,
+            'write_calls_dispatched': writes,
+            'turn_usage_complete': session.usage.missing_usage_calls == missing_usage_before,
             'turn_cost_cny': round(session.usage.estimated_cost_cny - turn_start_cost, 6),
             'tool_trace': tool_trace,
             'usage': session.usage.to_dict(),
@@ -856,7 +874,10 @@ def _history_tail(messages: list[dict[str, Any]], limit: int = 80) -> list[dict[
     else:
         while start < len(messages) and messages[start].get('role') == 'tool':
             start += 1
-    return messages[:1] + messages[start:]
+    prefix = messages[:1]
+    if start > 1 and str(messages[1].get('content') or '').startswith('[历史纪元摘要'):
+        prefix = messages[:2]
+    return prefix + messages[start:]
 
 
 def _close_dangling_tool_calls(messages: list[dict[str, Any]]) -> bool:

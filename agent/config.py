@@ -147,6 +147,8 @@ class AgentConfig:
     daemon_port: int = 18421
     daemon_token: str = ''
     max_steps_per_turn: int = 30
+    max_tool_calls_per_turn: int = 40
+    max_writes_per_turn: int = 12
     max_turn_cost_cny: float = 0.80
     preview_max_side: int = 1024
     require_approval_for_destructive: bool = True
@@ -169,6 +171,8 @@ class AgentConfig:
             'daemon_host': self.daemon_host,
             'daemon_port': self.daemon_port,
             'max_steps_per_turn': self.max_steps_per_turn,
+            'max_tool_calls_per_turn': self.max_tool_calls_per_turn,
+            'max_writes_per_turn': self.max_writes_per_turn,
             'max_turn_cost_cny': self.max_turn_cost_cny,
             'preview_max_side': self.preview_max_side,
             'require_approval_for_destructive': self.require_approval_for_destructive,
@@ -368,6 +372,9 @@ def load_config(path: Path | None = None) -> AgentConfig:
             if raw_steps == 12:
                 raw_steps = 30
             cfg.max_steps_per_turn = max(1, min(60, raw_steps))
+            for key in ('max_tool_calls_per_turn', 'max_writes_per_turn'):
+                if key in raw:
+                    setattr(cfg, key, max(1, min(256, int(raw[key]))))
             if 'max_turn_cost_cny' in raw:
                 cfg.max_turn_cost_cny = max(0.05, min(20.0, float(raw.get('max_turn_cost_cny', cfg.max_turn_cost_cny))))
             cfg.preview_max_side = max(256, min(2048, int(raw.get('preview_max_side', cfg.preview_max_side))))

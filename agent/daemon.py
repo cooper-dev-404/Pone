@@ -351,6 +351,9 @@ class AgentRuntime:
             self.config.ca_bundle = str(patch['ca_bundle']).strip()
         if 'max_steps_per_turn' in patch:
             self.config.max_steps_per_turn = max(1, min(60, int(patch['max_steps_per_turn'])))
+        for key in ('max_tool_calls_per_turn', 'max_writes_per_turn'):
+            if key in patch:
+                setattr(self.config, key, max(1, min(256, int(patch[key]))))
         if 'max_turn_cost_cny' in patch:
             self.config.max_turn_cost_cny = max(0.05, min(20.0, float(patch['max_turn_cost_cny'])))
         share_same_provider_keys(self.config)

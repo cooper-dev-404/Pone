@@ -132,9 +132,12 @@ class UsageStats:
     completion_tokens: int = 0
     estimated_cost_cny: float = 0.0
     calls: int = 0
+    missing_usage_calls: int = 0
 
     def add(self, model: str, usage: dict[str, Any] | None) -> None:
+        self.calls += 1
         if not usage:
+            self.missing_usage_calls += 1
             return
         pt = int(usage.get('prompt_tokens') or 0)
         ct = int(usage.get('completion_tokens') or 0)
@@ -150,7 +153,6 @@ class UsageStats:
         self.estimated_cost_cny = round(
             self.estimated_cost_cny + estimate_cost_cny(model, pt, cache_hit, ct), 6
         )
-        self.calls += 1
 
     def to_dict(self) -> dict[str, Any]:
         hit_rate = round(self.cache_hit_tokens / self.prompt_tokens, 3) if self.prompt_tokens else 0.0
@@ -161,6 +163,7 @@ class UsageStats:
             'completion_tokens': self.completion_tokens,
             'estimated_cost_cny': self.estimated_cost_cny,
             'calls': self.calls,
+            'missing_usage_calls': self.missing_usage_calls,
         }
 
 

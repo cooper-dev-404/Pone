@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 from typing import Any
 
@@ -316,18 +317,35 @@ def maybe_compact_epoch(
 
     old_slice = messages[1:cutoff]
     user_goals: list[str] = []
+    constraints: list[str] = []
+    constraint_prefix = '- 较早的保留与限制要求（以当前稿件和最新指令为准） '
     tool_events: list[str] = []
     snapshots: list[str] = []
 
     for msg in old_slice:
         role = msg.get('role')
         content = str(msg.get('content') or '')
-        if role == 'user':
+        if role == 'assistant' and content.startswith('[历史纪元摘要'):
+            # 仅合并结构化的用户约束，避免将上一份摘要递归塞入新摘要。
+            for line in content.splitlines():
+                if line.startswith(constraint_prefix):
+                    try:
+                        earlier = json.loads(line[len(constraint_prefix):])
+                    except ValueError:
+                        continue
+                    if isinstance(earlier, list):
+                        constraints.extend(x[:200] for x in earlier if isinstance(x, str))
+        elif role == 'user':
             # 去掉画布上下文前缀，只保留核心用户诉求
             if content.startswith('[系统续接]'):
                 continue
             clean = content.partition(']\n')[2] if content.startswith('[画布上下文') else content
             user_goals.append(clean.strip()[:80])
+            document = re.search(r'当前文档：([^；\]\n]+)', content) if content.startswith('[画布上下文') else None
+            label = f'[{document[1][:60]}] ' if document else ''
+            for part in re.split(r'[。！\n]', clean):
+                if re.search(r'保留|保持|禁止|不能|不要|不可|不得|必须|避免|不许|不动|勿|别改', part):
+                    constraints.append((label + part.strip())[:200])
         elif role == 'assistant' and msg.get('tool_calls'):
             for tc in msg.get('tool_calls') or []:
                 fn = (tc.get('function') or {}).get('name')
@@ -346,6 +364,9 @@ def maybe_compact_epoch(
         '[历史纪元摘要 — 以下为较早轮次压缩结果，最新画布状态以当前上下文为准]',
         f'- 历史用户需求({len(user_goals)}轮)：' + ' → '.join(user_goals[-6:]),
     ]
+    if constraints:
+        recent = list(dict.fromkeys(reversed(constraints)))[:12]
+        checkpoint_lines.append(constraint_prefix + compact_json(recent[::-1]))
     if tool_events:
         checkpoint_lines.append(f'- 历史工具请求({len(tool_events)}次)：' + ', '.join(tool_events[-12:]))
     if snapshots:
