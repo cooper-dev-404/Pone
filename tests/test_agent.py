@@ -1652,6 +1652,7 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
                 'engine': 'api',
             })
             self.assertTrue(r1['auto_cutout'])
+            self.assertIn(r1['cutout_mode'], ('corner_flood_alpha', 'soft_vignette_alpha', 'existing_alpha'))
             self.assertEqual(r1['active_variant'], '生成式填充 · 版本1')
             r2 = sf_rt.registry.call('generative_fill', {
                 'document_path': str(cut_doc),
@@ -1661,10 +1662,11 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
             })
             self.assertEqual(r2['active_variant'], '生成式填充 · 版本1 (2)')
             by_name = {l['name']: l for l in self.backend.inspect(str(cut_doc))['layers']}
-            self.assertTrue(by_name['生成式填充 · 版本1']['hasMask'])
-            self.assertTrue(by_name['生成式填充 · 版本1 (2)']['hasMask'])
+            self.assertIn('生成式填充 · 版本1', by_name)
+            self.assertIn('生成式填充 · 版本1 (2)', by_name)
+            self.assertFalse(_bounds_collapsed_check := (r1.get('layer_bounds') is not None and r1['layer_bounds'][2] < 32))
 
-            # 9. 一键 place_generated_layer（同时隐藏旧主体 + 避开剪贴蒙版组 + 位于标题下方 + 非坍缩蒙版）+ 报错自愈精准提示
+            # 9. 一键 place_generated_layer（同时隐藏旧主体 + 避开剪贴蒙版组 + 位于标题下方 + 前置透明 Alpha 抠底）+ 报错自愈精准提示
             from agent.context_opt import enrich_tool_error
             from agent.tools_registry import _bounds_collapsed, _safe_insert_anchor_layer
 
@@ -1695,17 +1697,213 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
                 'remove_background': True,
             })
             self.assertTrue(r_place['auto_cutout'])
+            self.assertIn(r_place['cutout_mode'], ('corner_flood_alpha', 'soft_vignette_alpha', 'existing_alpha'))
+            self.assertFalse(_bounds_collapsed(r_place['layer_bounds'], 440, 420))
             after_layers = self.backend.inspect(str(one_shot_doc))['layers']
             names_order = [l['name'] for l in after_layers]
             by_name2 = {l['name']: l for l in after_layers}
             self.assertFalse(by_name2['商品原图']['visible'])
-            self.assertTrue(by_name2['圣诞树']['hasMask'])
+            self.assertIn('圣诞树', by_name2)
             self.assertFalse(bool(by_name2['圣诞树'].get('clipped')))
             self.assertLess(names_order.index('海报标题'), names_order.index('圣诞树'))
             self.assertLess(names_order.index('圣诞树'), names_order.index('主体曲线'))
         finally:
             srv2.shutdown()
             srv2.server_close()
+
+    def test_pre_matte_doom_loop_budget_and_intra_turn_compaction(self):
+        """回归验证：1) 前置 RGBA 抠底与兜底；2) 桌面端置入零选区零变换；3) 死循环熔断；4) 轮内工作记忆压缩；5) 配置步数自动迁移。"""
+        from agent.config import load_config, save_config
+        from agent.context_opt import maybe_compact_intra_turn
+        from agent.milestone4_ops import _decode_png_to_rgba, _rgba_to_png_bytes, prepare_subject_rgba_png
+        from agent.model_client import ChatTurnResult
+        from agent.orchestrator import AgentOrchestrator
+
+        # 1. prepare_subject_rgba_png：白底主体抠底 / 全白图柔和兜底 / 原生透明保持
+        w, h = 100, 100
+        rgba = bytearray([255, 255, 255, 255] * (w * h))
+        for y in range(18, 86):
+            half = int((y - 18) * 0.42) + 4
+            for x in range(max(0, 50 - half), min(w, 50 + half)):
+                i = (y * w + x) * 4
+                rgba[i:i + 4] = bytes([30, 130, 55, 255])
+        tree_png = _rgba_to_png_bytes(w, h, rgba)
+        out_png, meta = prepare_subject_rgba_png(tree_png, 160, 160, remove_bg=True)
+        ow, oh, orgba = _decode_png_to_rgba(out_png)
+        self.assertEqual((ow, oh), (160, 160))
+        self.assertEqual(meta['cutout_mode'], 'corner_flood_alpha')
+        self.assertEqual(orgba[3], 0)
+        self.assertEqual(orgba[(80 * ow + 80) * 4 + 3], 255)
+
+        solid_png = _rgba_to_png_bytes(64, 64, bytearray([250, 250, 250, 255] * (64 * 64)))
+        out_solid, meta_solid = prepare_subject_rgba_png(solid_png, 96, 96, remove_bg=True)
+        _, _, orgba_s = _decode_png_to_rgba(out_solid)
+        self.assertEqual(meta_solid['cutout_mode'], 'soft_vignette_alpha')
+        self.assertEqual(orgba_s[3], 0)
+        self.assertEqual(orgba_s[(48 * 96 + 48) * 4 + 3], 255)
+
+        out_existing, meta_existing = prepare_subject_rgba_png(out_png, 160, 160, remove_bg=True)
+        self.assertEqual(meta_existing['cutout_mode'], 'existing_alpha')
+        self.assertTrue(len(out_existing) > 100)
+
+        # 2. 桌面 Bridge 置入零魔棒/零选区/零自由变换命令验证
+        ws_dir = self.tmp / 'desktop_ws_zero_sel'
+        ws_dir.mkdir(exist_ok=True)
+        recorded_cmds: list[str] = []
+
+        class FakeDesktopBridge:
+            kind = 'desktop'
+
+            def ping(self) -> bool:
+                return True
+
+            def workspace_dir(self):
+                return ws_dir
+
+            def call(self, method: str, params: dict[str, Any] | None = None):
+                p = params or {}
+                if method == 'ui.inspect':
+                    return {
+                        'document': {'name': '产品合成.psd', 'width': 800, 'height': 600, 'path': str(self.tmp_doc)},
+                        'layers': [
+                            {'id': 1, 'name': '海报标题', 'kind': 'text', 'visible': True},
+                            {'id': 2, 'name': '主体曲线', 'kind': 'adjustment', 'visible': True, 'clipped': True},
+                            {'id': 3, 'name': '商品原图', 'kind': 'pixel', 'visible': True},
+                            {'id': 4, 'name': '新背景', 'kind': 'pixel', 'visible': True},
+                        ],
+                    }
+                if method == 'app.open':
+                    recorded_cmds.append('app.open')
+                    return {'ok': True}
+                if method == 'engine.execute':
+                    cmd = str(p.get('command') or '')
+                    recorded_cmds.append(cmd)
+                    return {'ok': True}
+                return {'ok': True}
+
+        bridge = FakeDesktopBridge()
+        bridge.tmp_doc = str(PRACTICE / '产品合成.psd')
+        desktop_backend = EngineBackend(bridge=bridge, bridge_meta={'workspace_dir': str(ws_dir)})  # type: ignore[arg-type]
+
+        class StubImageClient:
+            def generate_image(self, prompt: str, *, size: str = '1024x1024') -> bytes:
+                return tree_png
+
+        rt_desk = AgentRuntime(AgentConfig(), backend=desktop_backend)
+        rt_desk.model_client = StubImageClient()  # type: ignore[assignment]
+        rt_desk.registry.model_client = rt_desk.model_client
+        res_desk = rt_desk.registry.call('place_generated_layer', {
+            'prompt': '一棵圣诞树',
+            'layer_name': '圣诞树',
+            'hide_layer': '商品原图',
+            'remove_background': True,
+        })
+        self.assertEqual(res_desk['cutout_mode'], 'corner_flood_alpha')
+        for forbidden in ('select.magicWand', 'select.inverse', 'select.modify.feather', 'layer.layerMask.revealSelection', 'edit.transform'):
+            self.assertNotIn(forbidden, recorded_cmds)
+        self.assertIn('edit.paste', recorded_cmds)
+
+        # 3. 死循环熔断（连续失败 2 次付费生图立即拦截，不弹第 3 次审批；重复同参读工具第 3 次拦截）
+        planner_calls = {'n': 0}
+
+        class DoomLoopPlanner:
+            def chat(self, messages, tools=None, on_delta=None, cancel_event=None):
+                planner_calls['n'] += 1
+                n = planner_calls['n']
+                if n <= 3:
+                    return ChatTurnResult(
+                        content='',
+                        tool_calls=[{
+                            'id': f'call_fail_{n}',
+                            'type': 'function',
+                            'function': {
+                                'name': 'place_generated_layer',
+                                'arguments': json.dumps({'prompt': f'tree v{n}', 'layer_name': '圣诞树'}),
+                            },
+                        }],
+                        model='deepseek-chat',
+                    )
+                if n <= 6:
+                    return ChatTurnResult(
+                        content='',
+                        tool_calls=[{
+                            'id': f'call_dup_{n}',
+                            'type': 'function',
+                            'function': {
+                                'name': 'doc_summary',
+                                'arguments': json.dumps({'document_path': str(PRACTICE / '产品合成.psd')}),
+                            },
+                        }],
+                        model='deepseek-chat',
+                    )
+                return ChatTurnResult(content='已停止重试并向用户说明原因。', tool_calls=[], model='deepseek-chat')
+
+        class AlwaysFailImageClient:
+            def generate_image(self, prompt: str, *, size: str = '1024x1024') -> bytes:
+                raise RuntimeError('HTTP 503 upstream overloaded')
+
+        rt_loop = AgentRuntime(AgentConfig(require_approval_for_destructive=True), backend=self.backend)
+        rt_loop.model_client = AlwaysFailImageClient()  # type: ignore[assignment]
+        rt_loop.registry.model_client = rt_loop.model_client
+        orch = AgentOrchestrator(rt_loop.config, rt_loop.registry, DoomLoopPlanner())  # type: ignore[arg-type]
+        approval_prompts = {'count': 0}
+
+        def on_event(ev_type: str, data: dict[str, Any]) -> None:
+            if ev_type == 'approval_required':
+                approval_prompts['count'] += 1
+                orch.resolve_approval(data['approval_id'], True)
+
+        turn = orch.run_turn(
+            '换一棵圣诞树',
+            session_id='test-doom-loop',
+            context={'document_path': str(PRACTICE / '产品合成.psd')},
+            emit=on_event,
+            auto_approve=False,
+        )
+        # place_generated_layer 连续失败 2 次后，第 3 次必须直接熔断且不弹第 3 次审批
+        self.assertEqual(approval_prompts['count'], 2)
+        blocked_events = [t for t in turn['tool_trace'] if t.get('blocked')]
+        self.assertEqual(len(blocked_events), 2)  # 1 次连续失败熔断 + 1 次重复同参熔断
+        self.assertIn('连续失败', blocked_events[0]['error'])
+        self.assertIn('重复调用', blocked_events[1]['error'])
+
+        # 4. 轮内工作记忆压缩：不制造悬空 tool_call_id 且保持角色交替
+        long_msgs: list[dict[str, Any]] = [
+            {'role': 'system', 'content': 'sys'},
+            {'role': 'user', 'content': '完成复杂海报排版'},
+        ]
+        for idx in range(10):
+            long_msgs.append({
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [{'id': f'tc_{idx}', 'type': 'function', 'function': {'name': 'edit_text_layer', 'arguments': '{}'}}],
+            })
+            long_msgs.append({
+                'role': 'tool',
+                'tool_call_id': f'tc_{idx}',
+                'content': json.dumps({'ok': True, 'snapshot_id': f'snap_{idx}', 'pad': 'x' * 4500}),
+            })
+        compacted = maybe_compact_intra_turn(long_msgs, turn_user_idx=1, char_threshold=10000, keep_recent_messages=6)
+        self.assertTrue(compacted)
+        # 检查：不存在孤立 tool 消息，且没有连续两个 assistant
+        for i, m in enumerate(long_msgs):
+            if m['role'] == 'tool':
+                self.assertGreater(i, 0)
+                self.assertIn(long_msgs[i - 1]['role'], ('assistant', 'tool'))
+            if i > 0 and m['role'] == 'assistant':
+                self.assertNotEqual(long_msgs[i - 1]['role'], 'assistant')
+
+        # 5. 旧配置 max_steps_per_turn=12 自动迁移升级为 30
+        cfg_file = self.tmp / 'legacy_config.json'
+        cfg_file.write_text(json.dumps({'max_steps_per_turn': 12}), encoding='utf-8')
+        migrated = load_config(cfg_file)
+        self.assertEqual(migrated.max_steps_per_turn, 30)
+        self.assertAlmostEqual(migrated.max_turn_cost_cny, 0.80, places=2)
+        # 若用户显式自定义过非 12 的值（例如 20），则完整保留
+        save_config(AgentConfig(max_steps_per_turn=20, max_turn_cost_cny=1.5), cfg_file)
+        custom = load_config(cfg_file)
+        self.assertEqual(custom.max_steps_per_turn, 20)
+        self.assertAlmostEqual(custom.max_turn_cost_cny, 1.5, places=2)
 
 
 if __name__ == '__main__':

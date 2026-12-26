@@ -146,7 +146,8 @@ class AgentConfig:
     daemon_host: str = '127.0.0.1'
     daemon_port: int = 18421
     daemon_token: str = ''
-    max_steps_per_turn: int = 12
+    max_steps_per_turn: int = 30
+    max_turn_cost_cny: float = 0.80
     preview_max_side: int = 1024
     require_approval_for_destructive: bool = True
     allow_external_mcp: bool = True
@@ -168,6 +169,7 @@ class AgentConfig:
             'daemon_host': self.daemon_host,
             'daemon_port': self.daemon_port,
             'max_steps_per_turn': self.max_steps_per_turn,
+            'max_turn_cost_cny': self.max_turn_cost_cny,
             'preview_max_side': self.preview_max_side,
             'require_approval_for_destructive': self.require_approval_for_destructive,
             'allow_external_mcp': self.allow_external_mcp,
@@ -362,7 +364,12 @@ def load_config(path: Path | None = None) -> AgentConfig:
             cfg.daemon_host = str(raw.get('daemon_host', cfg.daemon_host))
             cfg.daemon_port = int(raw.get('daemon_port', cfg.daemon_port))
             cfg.daemon_token = str(raw.get('daemon_token', cfg.daemon_token))
-            cfg.max_steps_per_turn = max(1, min(32, int(raw.get('max_steps_per_turn', cfg.max_steps_per_turn))))
+            raw_steps = int(raw.get('max_steps_per_turn', cfg.max_steps_per_turn))
+            if raw_steps == 12:
+                raw_steps = 30
+            cfg.max_steps_per_turn = max(1, min(60, raw_steps))
+            if 'max_turn_cost_cny' in raw:
+                cfg.max_turn_cost_cny = max(0.05, min(20.0, float(raw.get('max_turn_cost_cny', cfg.max_turn_cost_cny))))
             cfg.preview_max_side = max(256, min(2048, int(raw.get('preview_max_side', cfg.preview_max_side))))
             cfg.require_approval_for_destructive = bool(
                 raw.get('require_approval_for_destructive', cfg.require_approval_for_destructive)

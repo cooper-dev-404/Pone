@@ -348,7 +348,9 @@ class AgentRuntime:
         if 'ca_bundle' in patch and patch['ca_bundle'] is not None:
             self.config.ca_bundle = str(patch['ca_bundle']).strip()
         if 'max_steps_per_turn' in patch:
-            self.config.max_steps_per_turn = max(1, min(32, int(patch['max_steps_per_turn'])))
+            self.config.max_steps_per_turn = max(1, min(60, int(patch['max_steps_per_turn'])))
+        if 'max_turn_cost_cny' in patch:
+            self.config.max_turn_cost_cny = max(0.05, min(20.0, float(patch['max_turn_cost_cny'])))
         share_same_provider_keys(self.config)
         save_config(self.config)
         append_daemon_log('INFO', f'config updated (preset={self.config.provider_preset}, mode={self.config.planner_mode}, model={self.config.planner.model})')

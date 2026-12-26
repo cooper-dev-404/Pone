@@ -284,6 +284,64 @@ def maybe_compact_epoch(
     return True
 
 
+def maybe_compact_intra_turn(
+    messages: list[dict[str, Any]],
+    turn_user_idx: int,
+    *,
+    char_threshold: int = EPOCH_COMPACT_CHAR_THRESHOLD,
+    keep_recent_messages: int = 6,
+) -> bool:
+    """单轮长链条（≥8 步且上下文超阈值）的轮内工作记忆压缩：折叠本轮已完成早期步骤，保留首尾与最近工具往返。"""
+    if turn_user_idx < 0 or turn_user_idx + 1 >= len(messages):
+        return False
+    total_chars = sum(len(str(m.get('content') or '')) for m in messages)
+    if total_chars < char_threshold:
+        return False
+
+    # 从尾部保留 keep_recent_messages 条，并确保切分点落在 assistant（非 tool）边界，绝不制造悬空 tool_call_id
+    cut = len(messages) - keep_recent_messages
+    while cut > turn_user_idx + 1 and messages[cut].get('role') == 'tool':
+        cut -= 1
+    if cut <= turn_user_idx + 3:
+        return False
+
+    mid_slice = messages[turn_user_idx + 1:cut]
+    done_tools: list[str] = []
+    failed_tools: list[str] = []
+    snapshots: list[str] = []
+    for msg in mid_slice:
+        role = msg.get('role')
+        if role == 'assistant' and msg.get('tool_calls'):
+            for tc in msg.get('tool_calls') or []:
+                fn = (tc.get('function') or {}).get('name')
+                if fn:
+                    done_tools.append(str(fn))
+        elif role == 'tool':
+            content = str(msg.get('content') or '')
+            try:
+                parsed = json.loads(content)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                if parsed.get('snapshot_id'):
+                    snapshots.append(str(parsed['snapshot_id']))
+                if parsed.get('error'):
+                    failed_tools.append(str(parsed['error'])[:60])
+
+    lines = ['[本轮工作记忆检查点 — 早期步骤已折叠以防上下文膨胀与注意力漂移]']
+    if done_tools:
+        lines.append(f'- 本轮已调用({len(done_tools)}次)：' + ', '.join(done_tools[-12:]))
+    if snapshots:
+        lines.append('- 本轮快照：' + ', '.join(snapshots[-4:]))
+    if failed_tools:
+        lines.append('- 近期失败提示：' + '；'.join(failed_tools[-3:]))
+    messages[turn_user_idx + 1:cut] = [
+        {'role': 'assistant', 'content': '\n'.join(lines)},
+        {'role': 'user', 'content': '[系统续接] 请基于上述本轮工作记忆与最新工具结果继续完成当前设计任务。'},
+    ]
+    return True
+
+
 def enrich_tool_error(
     tool_name: str,
     err_text: str,

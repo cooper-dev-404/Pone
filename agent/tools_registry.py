@@ -15,7 +15,12 @@ from typing import Any, Callable
 from . import brand_kit
 from .config import AgentConfig, TOOLS_DIR, agent_home, resolve_user_path
 from .engine_backend import BATCH_RECIPE_JSON, EngineBackend
-from .milestone4_ops import GRADING_RECIPES, build_rect_mask_png, compute_anchor_origin
+from .milestone4_ops import (
+    GRADING_RECIPES,
+    build_rect_mask_png,
+    compute_anchor_origin,
+    prepare_subject_rgba_png,
+)
 from .model_client import OpenAICompatClient, UsageStats
 
 if str(TOOLS_DIR) not in sys.path:
@@ -1465,32 +1470,41 @@ class DesignToolRegistry:
         img_bytes = self.model_client.generate_image(t2i_prompt, size=size)
         gw, gh = _probe_image_size(img_bytes)
         if 'scale' in args and args['scale'] is not None:
-            place_scale = max(5.0, min(250.0, float(args['scale'])))
+            ratio = max(0.05, min(2.5, float(args['scale']) / 100.0))
         else:
-            fit_ratio = min(rw / gw, rh / gh) if want_cutout else max(rw / gw, rh / gh)
-            place_scale = max(10.0, min(250.0, round(fit_ratio * 100.0, 1)))
-        pw, ph = gw * place_scale / 100.0, gh * place_scale / 100.0
+            ratio = min(rw / gw, rh / gh) if want_cutout else max(rw / gw, rh / gh)
+        pw = max(32, min(doc_w, round(gw * ratio)))
+        ph = max(32, min(doc_h, round(gh * ratio)))
         cx, cy = rx + rw / 2.0, ry + rh / 2.0
+
+        # 在 Python 端直接完成精确缩放与确定性四角连通透明抠底，彻底绕开桌面端脆弱的魔棒/选区回滚
+        rgba_png, matte_meta = prepare_subject_rgba_png(
+            img_bytes,
+            pw,
+            ph,
+            remove_bg=want_cutout,
+            cli_editor=self.backend.editor,
+        )
 
         gen_dir = self.backend.bridge_workspace_dir() or (agent_home() / 'generated')
         gen_dir.mkdir(parents=True, exist_ok=True)
-        asset_path = gen_dir / f'genfill-{secrets.token_hex(4)}{_detect_image_ext(img_bytes)}'
-        asset_path.write_bytes(img_bytes)
+        asset_path = gen_dir / f'genfill-{secrets.token_hex(4)}.png'
+        asset_path.write_bytes(rgba_png)
 
         commands: list[tuple[str, dict[str, Any]]] = []
         if args.get('hide_layer') is not None:
-            commands.append(('layer.setProps', {'layer': args['hide_layer'], 'visible': False}))
+            hide_entry = _find_layer_entry(layers, args['hide_layer'])
+            if hide_entry is not None and hide_entry.get('id') is not None:
+                commands.append(('layer.setProps', {'layer': hide_entry['id'], 'visible': False}))
         anchor_id = _safe_insert_anchor_layer(layers)
         if anchor_id is not None:
             commands.append(('layer.select', {'layer': anchor_id}))
         commands.append(('file.placeEmbedded', {
             'path': str(asset_path),
             'center': [cx, cy],
-            'scale': place_scale,
-            'smartObject': not want_cutout,
+            'scale': 100.0,
+            'smartObject': False,
         }))
-        if want_cutout:
-            commands.extend(_corner_magic_wand_cutout_commands(cx, cy, pw, ph, doc_w, doc_h))
         commands.append(('layer.setProps', {'name': layer_name, 'visible': True}))
 
         try:
@@ -1500,13 +1514,14 @@ class DesignToolRegistry:
                 output_path=args.get('output_path'),
                 snapshot_label=f'置入 AI 生成层：{layer_name}',
             )
-            layer_bounds = self._verify_cutout_or_fallback(
-                doc_path=args.get('output_path') or doc_path,
-                layer_name=layer_name,
-                want_cutout=want_cutout,
-                rect=(rx, ry, rw, rh),
-                expected_size=(pw, ph),
-            )
+            layer_bounds: list[int] | None = None
+            try:
+                after_info = self.backend.inspect(args.get('output_path') or doc_path)
+                entry = _find_layer_entry(after_info.get('layers') or [], layer_name)
+                if entry and isinstance(entry.get('bounds'), list):
+                    layer_bounds = entry['bounds']
+            except Exception:
+                pass
         finally:
             if self.backend.is_bridge and self.backend._bridge is not None and self.backend._bridge.kind == 'desktop':
                 asset_path.unlink(missing_ok=True)
@@ -1517,52 +1532,12 @@ class DesignToolRegistry:
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
             'layer_name': layer_name,
-            'layer_bounds': layer_bounds,
+            'layer_bounds': layer_bounds or [round(cx - pw / 2.0), round(cy - ph / 2.0), pw, ph],
             'auto_cutout': want_cutout,
+            'cutout_mode': matte_meta['cutout_mode'],
+            'fg_ratio': matte_meta['fg_ratio'],
             'non_destructive': True,
         }
-
-    def _verify_cutout_or_fallback(
-        self,
-        *,
-        doc_path: str | None,
-        layer_name: str,
-        want_cutout: bool,
-        rect: tuple[int, int, int, int],
-        expected_size: tuple[float, float],
-    ) -> list[int] | None:
-        """抠图后立即校验新图层可见范围；若蒙版异常坍缩（如 6×6 px 黑蒙版）则自动替换为柔和羽化椭圆蒙版，杜绝画布空白。"""
-        try:
-            after_info = self.backend.inspect(doc_path)
-            entry = _find_layer_entry(after_info.get('layers') or [], layer_name)
-        except Exception:
-            return None
-        if not entry:
-            return None
-        bounds = entry.get('bounds')
-        if want_cutout and _bounds_collapsed(bounds, expected_size[0], expected_size[1]):
-            rx, ry, rw, rh = rect
-            try:
-                self.backend.execute_commands(
-                    [
-                        ('layer.select', {'layer': entry['id']}),
-                        ('layer.layerMask.delete', {'apply': False}),
-                        ('select.rect', {'x': rx, 'y': ry, 'width': rw, 'height': rh, 'ellipse': True}),
-                        ('select.modify.feather', {'radius': 20.0}),
-                        ('layer.layerMask.revealSelection', {}),
-                        ('select.deselect', {}),
-                    ],
-                    document_path=doc_path,
-                    output_path=doc_path,
-                    snapshot_label=None,
-                )
-                rechecked = self.backend.inspect(doc_path)
-                entry2 = _find_layer_entry(rechecked.get('layers') or [], layer_name)
-                if entry2 and isinstance(entry2.get('bounds'), list):
-                    return entry2['bounds']
-            except Exception:
-                pass
-        return bounds if isinstance(bounds, list) else None
 
     def _generative_fill(self, args: dict[str, Any]) -> dict[str, Any]:
         doc_path = args.get('document_path')
@@ -1693,46 +1668,62 @@ class DesignToolRegistry:
         run_tag = secrets.token_hex(4)
         created_layers: list[str] = []
         created_assets: list[Path] = []
+        cutout_meta: dict[str, Any] = {}
         commands = []
         anchor_id = _safe_insert_anchor_layer(layers)
         if anchor_id is not None:
             commands.append(('layer.select', {'layer': anchor_id}))
 
-        first_expected = (float(w), float(h))
         for idx, img_bytes in enumerate(images, 1):
             layer_name = _unique_layer_name(f'生成式填充 · 版本{idx}', existing_names)
             existing_names.add(layer_name)
-            asset = gen_dir / f'genfill-{run_tag}-v{idx}{_detect_image_ext(img_bytes)}'
-            asset.write_bytes(img_bytes)
-            created_assets.append(asset)
-            if api_mode == 'generations':
-                # 纯文生图结果按实际像素尺寸居中缩放适配到目标 rect
-                gw, gh = _probe_image_size(img_bytes)
-                place_center = [x + w / 2.0, y + h / 2.0]
-                fit_ratio = min(w / gw, h / gh) if use_subject_cutout else max(w / gw, h / gh)
-                place_scale = max(10.0, min(250.0, round(fit_ratio * 100.0, 1)))
-                pw, ph = gw * place_scale / 100.0, gh * place_scale / 100.0
-                if idx == 1:
-                    first_expected = (pw, ph)
-            else:
-                place_center = [doc_w / 2.0, doc_h / 2.0]
-                place_scale = 100.0
-                pw, ph = float(doc_w), float(doc_h)
-            commands.append(('file.placeEmbedded', {
-                'path': str(asset),
-                'center': place_center,
-                'scale': place_scale,
-                'smartObject': not use_subject_cutout,
-            }))
             if use_subject_cutout:
-                commands.extend(_corner_magic_wand_cutout_commands(place_center[0], place_center[1], pw, ph, doc_w, doc_h))
+                gw, gh = _probe_image_size(img_bytes)
+                ratio = min(w / gw, h / gh)
+                pw = max(32, min(doc_w, round(gw * ratio)))
+                ph = max(32, min(doc_h, round(gh * ratio)))
+                rgba_png, meta = prepare_subject_rgba_png(
+                    img_bytes,
+                    pw,
+                    ph,
+                    remove_bg=True,
+                    cli_editor=self.backend.editor,
+                )
+                if idx == 1:
+                    cutout_meta = meta
+                asset = gen_dir / f'genfill-{run_tag}-v{idx}.png'
+                asset.write_bytes(rgba_png)
+                created_assets.append(asset)
+                commands.append(('file.placeEmbedded', {
+                    'path': str(asset),
+                    'center': [x + w / 2.0, y + h / 2.0],
+                    'scale': 100.0,
+                    'smartObject': False,
+                }))
+                commands.append(('layer.setProps', {'name': layer_name, 'visible': idx == 1}))
             else:
+                asset = gen_dir / f'genfill-{run_tag}-v{idx}{_detect_image_ext(img_bytes)}'
+                asset.write_bytes(img_bytes)
+                created_assets.append(asset)
+                if api_mode == 'generations':
+                    gw, gh = _probe_image_size(img_bytes)
+                    place_center = [x + w / 2.0, y + h / 2.0]
+                    place_scale = max(10.0, min(250.0, round(max(w / gw, h / gh) * 100.0, 1)))
+                else:
+                    place_center = [doc_w / 2.0, doc_h / 2.0]
+                    place_scale = 100.0
+                commands.append(('file.placeEmbedded', {
+                    'path': str(asset),
+                    'center': place_center,
+                    'scale': place_scale,
+                    'smartObject': True,
+                }))
                 commands.append(('select.rect', {'x': x, 'y': y, 'width': w, 'height': h, 'ellipse': False}))
                 if feather > 0:
                     commands.append(('select.modify.feather', {'radius': feather}))
                 commands.append(('layer.layerMask.revealSelection', {}))
                 commands.append(('select.deselect', {}))
-            commands.append(('layer.setProps', {'name': layer_name, 'visible': idx == 1}))
+                commands.append(('layer.setProps', {'name': layer_name, 'visible': idx == 1}))
             created_layers.append(layer_name)
 
         try:
@@ -1742,15 +1733,15 @@ class DesignToolRegistry:
                 output_path=args.get('output_path'),
                 snapshot_label=f'生成式填充({len(created_layers)}版本)',
             )
-            active_bounds = self._verify_cutout_or_fallback(
-                doc_path=args.get('output_path') or doc_path,
-                layer_name=created_layers[0],
-                want_cutout=use_subject_cutout,
-                rect=(x, y, w, h),
-                expected_size=first_expected,
-            )
+            active_bounds: list[int] | None = None
+            try:
+                after_info = self.backend.inspect(args.get('output_path') or doc_path)
+                entry = _find_layer_entry(after_info.get('layers') or [], created_layers[0])
+                if entry and isinstance(entry.get('bounds'), list):
+                    active_bounds = entry['bounds']
+            except Exception:
+                pass
         finally:
-            # 桌面 Bridge 已通过粘贴内嵌进文档，立即清理沙盒临时图节约磁盘空间
             if self.backend.is_bridge and self.backend._bridge is not None and self.backend._bridge.kind == 'desktop':
                 for asset in created_assets:
                     asset.unlink(missing_ok=True)
@@ -1760,6 +1751,8 @@ class DesignToolRegistry:
             'engine_used': 'api',
             'api_mode': api_mode,
             'auto_cutout': use_subject_cutout,
+            'cutout_mode': cutout_meta.get('cutout_mode'),
+            'fg_ratio': cutout_meta.get('fg_ratio'),
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
             'rect': [x, y, w, h],
@@ -1770,7 +1763,7 @@ class DesignToolRegistry:
         }
         if api_mode == 'generations':
             payload['tip'] = (
-                '已生成独立带蒙版图层（已用四角魔棒抠出主体透明底并校验尺寸）。若原画布存在独立旧主体层请用 set_layer_props(visible=false) 隐藏，'
+                '已生成独立透明底图层并精确缩放置入。若原画布存在独立旧主体层请用 set_layer_props(visible=false) 隐藏，'
                 '无需再次调 semantic_matte 或重调生图。'
                 if use_subject_cutout
                 else '已生成独立带蒙版图层。若原画布存在独立旧主体层请用 set_layer_props(visible=false) 隐藏，切勿再次重调生图。'

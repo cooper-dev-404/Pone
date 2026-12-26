@@ -1,7 +1,14 @@
 """里程碑 4 辅助引擎：纯标准库 PNG 蒙版编码、扩图锚点几何与非破坏调色配方。"""
 from __future__ import annotations
 
+import collections
+import io
+import math
+from pathlib import Path
 import struct
+import subprocess
+import sys
+import tempfile
 from typing import Any
 import zlib
 
@@ -155,10 +162,381 @@ def _png_chunk(kind: bytes, data: bytes) -> bytes:
 
 def _encode_rgba_png(width: int, height: int, scanlines: bytes) -> bytes:
     ihdr = struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)
-    idat = zlib.compress(scanlines, level=6)
+    idat = zlib.compress(scanlines, level=4)
     return (
         b'\x89PNG\r\n\x1a\n'
         + _png_chunk(b'IHDR', ihdr)
         + _png_chunk(b'IDAT', idat)
         + _png_chunk(b'IEND', b'')
     )
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def _decode_png_to_rgba(png_bytes: bytes) -> tuple[int, int, bytearray]:
+    """零依赖解码标准 8-bit RGB/RGBA/Gray/GrayA PNG 为连续 RGBA bytearray。"""
+    if len(png_bytes) < 24 or png_bytes[:8] != b'\x89PNG\r\n\x1a\n':
+        raise ValueError('非 PNG 数据')
+    pos = 8
+    w = h = bit_depth = color_type = 0
+    idat_parts: list[bytes] = []
+    n = len(png_bytes)
+    while pos + 8 <= n:
+        length, kind = struct.unpack('>I4s', png_bytes[pos:pos + 8])
+        pos += 8
+        chunk = png_bytes[pos:pos + length]
+        pos += length + 4
+        if kind == b'IHDR':
+            w, h, bit_depth, color_type, _, _, interlace = struct.unpack('>IIBBBBB', chunk)
+            if bit_depth != 8 or interlace != 0:
+                raise ValueError(f'暂不支持非 8-bit 或交错 PNG (depth={bit_depth}, interlace={interlace})')
+        elif kind == b'IDAT':
+            idat_parts.append(chunk)
+        elif kind == b'IEND':
+            break
+
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}.get(color_type)
+    if not channels or w <= 0 or h <= 0:
+        raise ValueError(f'暂不支持 PNG 色彩类型 {color_type}')
+    raw = zlib.decompress(b''.join(idat_parts))
+    stride = w * channels
+    bpp = channels
+    prev = bytearray(stride)
+    out = bytearray(w * h * 4)
+    idx = 0
+    for y in range(h):
+        ftype = raw[idx]
+        idx += 1
+        row = bytearray(raw[idx:idx + stride])
+        idx += stride
+        if ftype == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + _paeth(a, b, c)) & 0xFF
+        prev = row
+        dst_base = y * w * 4
+        if channels == 4:
+            out[dst_base:dst_base + w * 4] = row
+        elif channels == 3:
+            for x in range(w):
+                s = x * 3
+                d = dst_base + x * 4
+                out[d] = row[s]
+                out[d + 1] = row[s + 1]
+                out[d + 2] = row[s + 2]
+                out[d + 3] = 255
+        elif channels == 2:
+            for x in range(w):
+                s = x * 2
+                d = dst_base + x * 4
+                g = row[s]
+                out[d] = g
+                out[d + 1] = g
+                out[d + 2] = g
+                out[d + 3] = row[s + 1]
+        else:
+            for x in range(w):
+                d = dst_base + x * 4
+                g = row[x]
+                out[d] = g
+                out[d + 1] = g
+                out[d + 2] = g
+                out[d + 3] = 255
+    return w, h, out
+
+
+def _rgba_to_png_bytes(w: int, h: int, rgba: bytearray) -> bytes:
+    row_bytes = w * 4
+    scanlines = bytearray((row_bytes + 1) * h)
+    for y in range(h):
+        dst = y * (row_bytes + 1)
+        src = y * row_bytes
+        scanlines[dst] = 0
+        scanlines[dst + 1:dst + 1 + row_bytes] = rgba[src:src + row_bytes]
+    return _encode_rgba_png(w, h, bytes(scanlines))
+
+
+def _decode_and_resize_rgba(
+    img_bytes: bytes,
+    target_w: int,
+    target_h: int,
+    *,
+    cli_editor: Any = None,
+) -> tuple[int, int, bytearray]:
+    """将任意 PNG/JPEG/WebP 字节解码并精确缩放到 target_w × target_h 的 RGBA 缓冲。"""
+    tw = max(16, int(target_w))
+    th = max(16, int(target_h))
+
+    # 1. 最快路径：Pillow（若环境已装）
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+        im = Image.open(io.BytesIO(img_bytes)).convert('RGBA')
+        if im.size != (tw, th):
+            resample = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS', 1)
+            im = im.resize((tw, th), resample)
+        return tw, th, bytearray(im.tobytes())
+    except Exception:
+        pass
+
+    ext = '.jpg' if img_bytes[:3] == b'\xff\xd8\xff' else ('.webp' if img_bytes[:4] == b'RIFF' else '.png')
+    with tempfile.TemporaryDirectory(prefix='pyixia-matte-') as tmp:
+        src = Path(tmp) / f'src{ext}'
+        out_png = Path(tmp) / 'resized.png'
+        src.write_bytes(img_bytes)
+
+        # 2. macOS 内置 sips（零依赖、毫秒级支持 JPEG/PNG/WebP 转 PNG 并精确缩放）
+        if sys.platform == 'darwin' and Path('/usr/bin/sips').is_file():
+            try:
+                proc = subprocess.run(
+                    ['/usr/bin/sips', '-s', 'format', 'png', '-z', str(th), str(tw), str(src), '--out', str(out_png)],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                if proc.returncode == 0 and out_png.is_file():
+                    return _decode_png_to_rgba(out_png.read_bytes())
+            except Exception:
+                pass
+
+        # 3. 跨平台 PhotoCraft CLI 缩放转 PNG（零外部依赖）
+        if cli_editor is not None:
+            try:
+                cli_editor.edit(
+                    src,
+                    [('image.imageSize', {'width': tw, 'height': th, 'constrain': False})],
+                    out_png,
+                    options=['--metadata', 'none'],
+                )
+                if out_png.is_file():
+                    return _decode_png_to_rgba(out_png.read_bytes())
+            except Exception:
+                pass
+
+    # 4. 纯标准库 PNG 解码 + 最近邻缩放兜底
+    sw, sh, srgba = _decode_png_to_rgba(img_bytes)
+    if sw == tw and sh == th:
+        return sw, sh, srgba
+    out = bytearray(tw * th * 4)
+    for y in range(th):
+        sy = min(sh - 1, int(y * sh / th))
+        for x in range(tw):
+            sx = min(sw - 1, int(x * sw / tw))
+            si = (sy * sw + sx) * 4
+            di = (y * tw + x) * 4
+            out[di:di + 4] = srgba[si:si + 4]
+    return tw, th, out
+
+
+def _apply_elliptical_vignette(w: int, h: int, rgba: bytearray, feather_frac: float = 0.16) -> None:
+    cx = (w - 1) / 2.0
+    cy = (h - 1) / 2.0
+    rx = max(1.0, w / 2.0)
+    ry = max(1.0, h / 2.0)
+    inner = max(0.5, 1.0 - feather_frac)
+    for y in range(h):
+        dy = (y - cy) / ry
+        dy2 = dy * dy
+        row_off = y * w * 4
+        for x in range(w):
+            dx = (x - cx) / rx
+            r = math.sqrt(dx * dx + dy2)
+            if r <= inner:
+                a = 255
+            elif r >= 1.0:
+                a = 0
+            else:
+                t = (1.0 - r) / max(1e-6, 1.0 - inner)
+                # smoothstep 柔和过渡
+                a = int(round(255.0 * (t * t * (3.0 - 2.0 * t))))
+            rgba[row_off + x * 4 + 3] = a
+
+
+def prepare_subject_rgba_png(
+    img_bytes: bytes,
+    target_w: int,
+    target_h: int,
+    *,
+    remove_bg: bool = True,
+    tolerance: int = 34,
+    soft_band: int = 24,
+    cli_editor: Any = None,
+) -> tuple[bytes, dict[str, Any]]:
+    """在置入画布前完成精确缩放与确定性四角连通去底，输出带透明 Alpha 的 PNG（彻底避免桌面端魔棒/选区回滚）。"""
+    w, h, rgba = _decode_and_resize_rgba(img_bytes, target_w, target_h, cli_editor=cli_editor)
+    if not remove_bg:
+        return _rgba_to_png_bytes(w, h, rgba), {
+            'width': w,
+            'height': h,
+            'cutout_mode': 'none',
+            'fg_ratio': 1.0,
+        }
+
+    # 采样四个角落 4×4 均值作为背景色参考
+    patch = max(2, min(6, min(w, h) // 20))
+    corner_boxes = [
+        (0, 0),
+        (w - patch, 0),
+        (0, h - patch),
+        (w - patch, h - patch),
+    ]
+    refs: list[tuple[int, int, int]] = []
+    corner_alpha_sum = 0
+    corner_alpha_cnt = 0
+    for bx, by in corner_boxes:
+        sr = sg = sb = cnt = 0
+        for yy in range(by, by + patch):
+            base = yy * w * 4
+            for xx in range(bx, bx + patch):
+                i = base + xx * 4
+                sr += rgba[i]
+                sg += rgba[i + 1]
+                sb += rgba[i + 2]
+                corner_alpha_sum += rgba[i + 3]
+                corner_alpha_cnt += 1
+                cnt += 1
+        if cnt:
+            refs.append((sr // cnt, sg // cnt, sb // cnt))
+
+    if corner_alpha_cnt and (corner_alpha_sum / corner_alpha_cnt) < 32:
+        fg_pixels = sum(1 for idx_a in range(3, len(rgba), 4) if rgba[idx_a] >= 128)
+        return _rgba_to_png_bytes(w, h, rgba), {
+            'width': w,
+            'height': h,
+            'cutout_mode': 'existing_alpha',
+            'fg_ratio': round(fg_pixels / float(max(1, w * h)), 4),
+        }
+
+    def min_ref_dist(r: int, g: int, b: int) -> int:
+        best = 999
+        for rr, rg, rb in refs:
+            d = max(abs(r - rr), abs(g - rg), abs(b - rb))
+            if d < best:
+                best = d
+        return best
+
+    tol_hard = max(12, int(tolerance))
+    tol_soft = tol_hard + max(8, int(soft_band))
+    total = w * h
+    visited = bytearray(total)
+    alpha_buf = bytearray([255]) * total
+    queue: collections.deque[int] = collections.deque()
+
+    # 从整圈四条边向内泛洪连通背景（不会误伤主体内部高光/白点）
+    def try_seed(px: int, py: int) -> None:
+        pos = py * w + px
+        if visited[pos]:
+            return
+        i = pos * 4
+        d = min_ref_dist(rgba[i], rgba[i + 1], rgba[i + 2])
+        if d <= tol_soft:
+            visited[pos] = 1
+            queue.append(pos)
+
+    for x in range(w):
+        try_seed(x, 0)
+        try_seed(x, h - 1)
+    for y in range(1, h - 1):
+        try_seed(0, y)
+        try_seed(w - 1, y)
+
+    while queue:
+        pos = queue.popleft()
+        i = pos * 4
+        r, g, b = rgba[i], rgba[i + 1], rgba[i + 2]
+        d = min_ref_dist(r, g, b)
+        if d <= tol_hard:
+            alpha_buf[pos] = 0
+            x = pos % w
+            y = pos // w
+            if x > 0:
+                np = pos - 1
+                if not visited[np]:
+                    ni = np * 4
+                    if min_ref_dist(rgba[ni], rgba[ni + 1], rgba[ni + 2]) <= tol_soft:
+                        visited[np] = 1
+                        queue.append(np)
+            if x + 1 < w:
+                np = pos + 1
+                if not visited[np]:
+                    ni = np * 4
+                    if min_ref_dist(rgba[ni], rgba[ni + 1], rgba[ni + 2]) <= tol_soft:
+                        visited[np] = 1
+                        queue.append(np)
+            if y > 0:
+                np = pos - w
+                if not visited[np]:
+                    ni = np * 4
+                    if min_ref_dist(rgba[ni], rgba[ni + 1], rgba[ni + 2]) <= tol_soft:
+                        visited[np] = 1
+                        queue.append(np)
+            if y + 1 < h:
+                np = pos + w
+                if not visited[np]:
+                    ni = np * 4
+                    if min_ref_dist(rgba[ni], rgba[ni + 1], rgba[ni + 2]) <= tol_soft:
+                        visited[np] = 1
+                        queue.append(np)
+        else:
+            alpha_buf[pos] = int(round(255.0 * (d - tol_hard) / max(1, tol_soft - tol_hard)))
+
+    fg_pixels = sum(1 for a in alpha_buf if a >= 128)
+    fg_ratio = fg_pixels / float(max(1, total))
+
+    if 0.08 <= fg_ratio <= 0.94:
+        # 对半透明边缘做 1 轮轻柔抗锯齿平滑
+        for y in range(1, h - 1):
+            row_p = y * w
+            for x in range(1, w - 1):
+                p = row_p + x
+                a = alpha_buf[p]
+                if 0 < a < 255 or (a == 255 and (alpha_buf[p - 1] == 0 or alpha_buf[p + 1] == 0 or alpha_buf[p - w] == 0 or alpha_buf[p + w] == 0)):
+                    avg = (
+                        a * 4
+                        + alpha_buf[p - 1]
+                        + alpha_buf[p + 1]
+                        + alpha_buf[p - w]
+                        + alpha_buf[p + w]
+                    ) // 8
+                    rgba[p * 4 + 3] = avg
+                else:
+                    rgba[p * 4 + 3] = a
+        # 边界行直接写入
+        for x in range(w):
+            rgba[x * 4 + 3] = alpha_buf[x]
+            rgba[((h - 1) * w + x) * 4 + 3] = alpha_buf[(h - 1) * w + x]
+        for y in range(h):
+            rgba[(y * w) * 4 + 3] = alpha_buf[y * w]
+            rgba[(y * w + w - 1) * 4 + 3] = alpha_buf[y * w + w - 1]
+        cutout_mode = 'corner_flood_alpha'
+    else:
+        # 覆盖率异常（背景过于复杂或全图同色）：自动兜底为柔和椭圆羽化透明边缘，绝不清空主体
+        _apply_elliptical_vignette(w, h, rgba, feather_frac=0.16)
+        cutout_mode = 'soft_vignette_alpha'
+        fg_ratio = 0.72
+
+    return _rgba_to_png_bytes(w, h, rgba), {
+        'width': w,
+        'height': h,
+        'cutout_mode': cutout_mode,
+        'fg_ratio': round(fg_ratio, 3),
+    }

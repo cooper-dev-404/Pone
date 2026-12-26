@@ -18,6 +18,7 @@ from .context_opt import (
     compute_prefix_hash,
     enrich_tool_error,
     maybe_compact_epoch,
+    maybe_compact_intra_turn,
     offload_large_tool_result,
 )
 from .model_client import OpenAICompatClient, UsageStats
@@ -44,8 +45,12 @@ STATIC_SYSTEM_PROMPT_HEADER = """你是「P一下 AI 设计助手」，内置在
 
 MAX_PERSISTED_UI_ITEMS = 80
 IMAGE_GEN_TOOLS = frozenset({'generative_fill', 'generative_expand', 'place_generated_layer'})
+READ_ONLY_TOOLS = frozenset({'doc_summary', 'render_preview', 'canvas_observe', 'check_fonts', 'check_links', 'list_presets', 'brand_kit_get', 'describe_tool'})
 MAX_IMAGE_GEN_SUCCESS_PER_TURN = 1
 MAX_VISION_OBSERVE_PER_TURN = 2
+MAX_CONSECUTIVE_PAID_FAILURES = 2
+MAX_CONSECUTIVE_LOCAL_FAILURES = 3
+MAX_DUPLICATE_CALL_REPEATS = 2
 DOC_PATH_AUTO_FILL_TOOLS = frozenset({
     'doc_summary', 'render_preview', 'canvas_observe', 'edit_text_layer',
     'adjust_layer_color', 'replace_smart_object', 'set_layer_props',
@@ -413,6 +418,7 @@ class AgentOrchestrator:
             user_content = f'[画布上下文：{"；".join(ctx_lines)}]\n{user_content}'
 
         _close_dangling_tool_calls(session.messages)
+        turn_user_idx = len(session.messages)
         session.messages.append({'role': 'user', 'content': user_content})
         session.ui_items.append({'kind': 'user', 'text': raw_user_text})
         session.updated_at = time.time()
@@ -421,14 +427,28 @@ class AgentOrchestrator:
         tool_trace: list[dict[str, Any]] = []
         final_text = ''
         cancelled = False
+        budget_stopped = False
         image_gen_success_count = 0
         vision_observe_count = 0
+        consecutive_failures: dict[str, int] = {}
+        recent_signatures: dict[str, int] = {}
+        turn_start_cost = session.usage.estimated_cost_cny
+        max_steps = max(1, int(self.config.max_steps_per_turn))
+        max_turn_cost = max(0.05, float(getattr(self.config, 'max_turn_cost_cny', 0.80)))
 
-        for step in range(1, self.config.max_steps_per_turn + 1):
+        for step in range(1, max_steps + 1):
             if cancel_ev.is_set():
                 cancelled = True
                 break
-            _emit('step_start', {'step': step, 'max_steps': self.config.max_steps_per_turn})
+            turn_cost = round(session.usage.estimated_cost_cny - turn_start_cost, 6)
+            if turn_cost >= max_turn_cost:
+                budget_stopped = True
+                break
+            # 长链条（≥8 步）触发轮内工作记忆检查点压缩，防止长上下文注意力漂移
+            if step >= 8 and step % 4 == 0:
+                if maybe_compact_intra_turn(session.messages, turn_user_idx):
+                    session.epoch_compactions += 1
+            _emit('step_start', {'step': step, 'max_steps': max_steps})
 
             def _on_delta(kind: str, piece: str) -> None:
                 if not cancel_ev.is_set():
@@ -457,6 +477,14 @@ class AgentOrchestrator:
             if not turn.tool_calls:
                 final_text = turn.content
                 break
+
+            remaining_steps = max_steps - step
+            turn_cost = round(session.usage.estimated_cost_cny - turn_start_cost, 6)
+            budget_notice: str | None = None
+            if remaining_steps <= 3:
+                budget_notice = f'本轮剩余 {remaining_steps} 步，请优先收尾并向用户清晰汇报已完成项与下一步建议。'
+            elif turn_cost >= max_turn_cost * 0.8:
+                budget_notice = f'本轮估算费用已达 ¥{turn_cost:.3f}（接近预算上限 ¥{max_turn_cost:.2f}），请立即收敛并向用户汇报。'
 
             for tc in turn.tool_calls:
                 if cancel_ev.is_set():
@@ -518,7 +546,7 @@ class AgentOrchestrator:
                     block_payload = {
                         'blocked': True,
                         'error': '本轮已成功调用 1 次外部生图并置入图层，为避免重复扣费与死循环，禁止同轮再次重新生图。',
-                        'hint': '请直接基于已生成图层精修（如用 set_layer_props 隐藏旧主体层、调 semantic_matte 抠主体去方框、或用 adjust_layer_color 统一色调），然后直接向用户汇报结果。',
+                        'hint': '请直接基于已生成图层精修（如用 set_layer_props 隐藏旧主体层、或用 adjust_layer_color 统一色调），然后直接向用户汇报结果。',
                     }
                     tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'blocked': True, 'error': block_payload['error']})
                     _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': block_payload})
@@ -529,7 +557,43 @@ class AgentOrchestrator:
                     })
                     continue
 
-                # 防循环硬熔断 2：视觉看图每轮最多 2 次（修改前定位 1 次 + 修改后验收 1 次）
+                # 防循环硬熔断 2：连续失败熔断（付费外部工具连续失败 2 次 / 本地工具连续失败 3 次立即停止重试）
+                fail_limit = MAX_CONSECUTIVE_PAID_FAILURES if is_external_img_gen else MAX_CONSECUTIVE_LOCAL_FAILURES
+                if consecutive_failures.get(tool_name, 0) >= fail_limit:
+                    block_payload = {
+                        'blocked': True,
+                        'doom_loop': True,
+                        'error': f'工具 {tool_name} 已连续失败 {consecutive_failures[tool_name]} 次，已触发死循环熔断，停止盲目重试。',
+                        'hint': '请直接向用户说明刚才报错的具体原因与建议操作（不要再反复尝试同一个失败工具）。',
+                    }
+                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'blocked': True, 'error': block_payload['error']})
+                    _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': block_payload})
+                    session.messages.append({
+                        'role': 'tool',
+                        'tool_call_id': tc_id,
+                        'content': compact_json(block_payload),
+                    })
+                    continue
+
+                # 防循环硬熔断 3：相同工具与完全相同参数在画布未变化时重复调用
+                call_sig = f'{tool_name}:{compact_json(parsed_args)}'
+                if recent_signatures.get(call_sig, 0) >= MAX_DUPLICATE_CALL_REPEATS:
+                    block_payload = {
+                        'blocked': True,
+                        'doom_loop': True,
+                        'error': f'工具 {tool_name} 使用完全相同的参数已重复调用 {recent_signatures[call_sig]} 次且画布未推进，已自动拦截。',
+                        'hint': '请改变策略或直接向用户汇报当前状态。',
+                    }
+                    tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'blocked': True, 'error': block_payload['error']})
+                    _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': block_payload})
+                    session.messages.append({
+                        'role': 'tool',
+                        'tool_call_id': tc_id,
+                        'content': compact_json(block_payload),
+                    })
+                    continue
+
+                # 防循环硬熔断 4：视觉看图每轮最多 2 次（修改前定位 1 次 + 修改后验收 1 次）
                 if tool_name == 'canvas_observe' and vision_observe_count >= MAX_VISION_OBSERVE_PER_TURN:
                     block_payload = {
                         'blocked': True,
@@ -544,6 +608,7 @@ class AgentOrchestrator:
                     })
                     continue
 
+                recent_signatures[call_sig] = recent_signatures.get(call_sig, 0) + 1
                 _emit('tool_call', {'tool': tool_name, 'arguments': parsed_args})
 
                 needs_confirm, reason = self.registry.needs_confirmation(tool_name, parsed_args)
@@ -591,6 +656,9 @@ class AgentOrchestrator:
 
                 try:
                     result = self.registry.call(tool_name, parsed_args, usage_sink=session.usage)
+                    consecutive_failures[tool_name] = 0
+                    if tool_name not in READ_ONLY_TOOLS:
+                        recent_signatures.clear()
                     if is_external_img_gen and isinstance(result, dict) and result.get('engine_used', 'api') == 'api':
                         image_gen_success_count += 1
                     if tool_name == 'canvas_observe':
@@ -601,6 +669,9 @@ class AgentOrchestrator:
                     for_llm = offload_large_tool_result(tool_name, stripped)
                     if isinstance(for_llm, dict) and for_llm.get('offloaded'):
                         session.offloaded_count += 1
+                    if budget_notice and isinstance(for_llm, dict):
+                        for_llm = dict(for_llm)
+                        for_llm['_budget_notice'] = budget_notice
                     tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': True, 'result': stripped})
                     _emit('tool_result', {'tool': tool_name, 'ok': True, 'result': stripped})
                     session.ui_items.append({
@@ -616,6 +687,7 @@ class AgentOrchestrator:
                         'content': compact_json(for_llm),
                     })
                 except Exception as err:
+                    consecutive_failures[tool_name] = consecutive_failures.get(tool_name, 0) + 1
                     spec = self.registry.get(tool_name)
                     req_params = list((spec.input_schema.get('required') or [])) if spec else None
                     err_payload = enrich_tool_error(
@@ -625,6 +697,8 @@ class AgentOrchestrator:
                         layer_names=session.last_layer_names,
                         required_params=req_params,
                     )
+                    if budget_notice:
+                        err_payload['_budget_notice'] = budget_notice
                     tool_trace.append({'tool': tool_name, 'args': parsed_args, 'ok': False, 'error': str(err)})
                     _emit('tool_result', {'tool': tool_name, 'ok': False, 'result': err_payload})
                     session.ui_items.append({
@@ -643,9 +717,21 @@ class AgentOrchestrator:
                 break
         else:
             if not cancelled:
-                final_text = final_text or f'已达到单轮最大工具步数上限（{self.config.max_steps_per_turn} 步），请查看以上执行结果或继续指示下一步。'
+                budget_stopped = True
 
         _close_dangling_tool_calls(session.messages)
+        if budget_stopped and not final_text:
+            ok_steps = [t['tool'] for t in tool_trace if t.get('ok')]
+            snaps = [
+                t['result']['snapshot_id']
+                for t in tool_trace
+                if t.get('ok') and isinstance(t.get('result'), dict) and t['result'].get('snapshot_id')
+            ]
+            snap_hint = f'；最近快照 `{snaps[-1]}` 可一键撤销' if snaps else ''
+            final_text = (
+                f'已达到本轮安全执行预算（共执行 {len(tool_trace)} 次工具调用，成功 {len(ok_steps)} 步{snap_hint}）。\n'
+                '当前画布改动已完整保留，你可以直接回复 **「继续」** 从当前状态无缝接力，或指示下一步调整。'
+            )
         if cancelled and not final_text:
             final_text = '已停止生成。'
         if final_text:
