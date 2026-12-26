@@ -4,10 +4,12 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 import json
+from pathlib import Path
 import re
 import secrets
 from typing import Any
 
+from .config import resolve_user_path
 from .context_opt import compact_json
 
 
@@ -35,6 +37,12 @@ def normalize_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return normalized
 
 
+class InvalidToolArguments(ValueError):
+    def __init__(self, tool_name: str, message: str):
+        super().__init__(message)
+        self.tool_name = tool_name
+
+
 def parse_call(fn: dict[str, str]) -> tuple[str, dict[str, Any]]:
     """拒绝不完整参数，避免把解析失败的写操作当作默认参数执行。"""
     name = fn['name']
@@ -47,9 +55,11 @@ def parse_call(fn: dict[str, str]) -> tuple[str, dict[str, Any]]:
     if name == 'run_tool':
         name = args.get('name')
         args = args.get('arguments')
-        if not isinstance(name, str) or not name.strip() or not isinstance(args, dict):
-            raise ValueError('run_tool 需要非空 name 和对象类型的 arguments。')
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError('run_tool 需要非空 name。')
         name = name.strip()
+        if not isinstance(args, dict):
+            raise InvalidToolArguments(name, 'run_tool 的 arguments 必须是对象。')
     if name == 'describe_tool':
         names = args.get('names')
         if isinstance(names, str):
@@ -97,3 +107,143 @@ class TurnGuard:
             self.last_write = signature
             self.repeats.clear()
         self.generated |= generated
+
+
+def _document_key(path: Any) -> str:
+    if not path:
+        return '(当前画布)'
+    try:
+        return str(resolve_user_path(str(path), must_exist=False))
+    except (OSError, RuntimeError, ValueError):
+        return str(path)
+
+
+@dataclass
+class TurnReview:
+    """只跟踪本轮未解决的写入、排版及交付问题。只读查询不能消除写入错误。"""
+    live_document: str | None = None
+    failures: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    warnings: dict[tuple[str, int], str] = field(default_factory=dict)
+    exports: dict[tuple[str, ...], str] = field(default_factory=dict)
+    before: dict[str, tuple[str, dict[int, str]]] = field(default_factory=dict)
+
+    def _document(self, path: Any) -> str:
+        if self.live_document and (not path or path == Path(self.live_document).name):
+            path = self.live_document
+        return _document_key(path)
+
+    def _sources(self, args: dict[str, Any]) -> tuple[str, ...]:
+        sources = args.get('sources') or [self.live_document]
+        if not isinstance(sources, list):
+            sources = [sources]
+        return tuple(sorted(self._document(path) for path in sources))
+
+    def exports_live_canvas(self, args: dict[str, Any]) -> bool:
+        return not args.get('sources') or self._document(None) in self._sources(args)
+
+    def export_blocker(self, args: dict[str, Any]) -> str | None:
+        sources = self._sources(args)
+        for (doc, tool, _), error in self.failures.items():
+            if doc in sources:
+                return f'{tool} 未成功，已暂停导出。请先修正写入再重试导出。{error}'
+        for (doc, layer), warning in self.warnings.items():
+            if doc in sources:
+                return f'图层 #{layer} 尚未通过校验。请用 edit_text_layer 修正该层后再导出。{warning}'
+        return None
+
+    def record(self, tool: str, args: dict[str, Any], result: dict[str, Any], ok: bool) -> None:
+        error = str(result.get('error') or result.get('message') or '未执行')[:300]
+        if tool == 'batch_export':
+            sources = self._sources(args)
+            if ok:
+                self.exports.pop(sources, None)
+            else:
+                self.exports[sources] = '修正后需要重新导出。' if result.get('deferred') else error
+            return
+
+        src = self._document(args.get('document_path'))
+        dest = result.get('output') or args.get('output_path')
+        doc = _document_key(dest) if dest else src
+        ref = args.get('layer', args.get('clip_to_layer'))
+        if tool == 'create_text_layer':
+            ref = args.get('layer_name') or args.get('text')
+        key = (doc, tool, compact_json(ref))
+        if not ok:
+            # 未找到的图层可能要改用另一个名称或 ID，按请求的文案识别这次重试。
+            if tool == 'edit_text_layer' and args.get('text') and ('找不到图层' in error or '同名项' in error):
+                key = (doc, tool, '文案=' + str(args['text']))
+            self.failures[key] = error
+            return
+
+        self.failures.pop(key, None)
+        # 参数损坏时没有可用的图层引用。同稿同工具的有效重试即可解除。
+        self.failures.pop((doc, tool, 'null'), None)
+        if tool == 'edit_text_layer' and args.get('text'):
+            self.failures.pop((doc, tool, '文案=' + str(args['text'])), None)
+
+        # 同一稿件内按 ID 跟踪排版状态。另存继承源图层告警，撤销恢复快照前的告警。
+        snapshot = result.get('snapshot_id')
+        if tool == 'snapshot_undo':
+            if snapshot in self.before:
+                path, restored = self.before[snapshot]
+                self._replace_warnings(path, restored)
+                # 引擎在恢复快照时也会丢弃同一文件更晚的快照。
+                for sid in reversed(list(self.before)):
+                    if self.before[sid][0] == path:
+                        del self.before[sid]
+                    if sid == snapshot:
+                        break
+            return
+        if snapshot:
+            self.before[snapshot] = (doc, self._layer_warnings(doc))
+        if doc != src:
+            self._replace_warnings(doc, self._layer_warnings(src))
+        if tool in ('edit_text_layer', 'create_text_layer') and 'verification_warnings' in result:
+            layer = result.get('layer_id')
+            if type(layer) is not int:
+                self.failures[key] = '未能回读文字图层 ID，请重新检查文档。'
+            elif result['verification_warnings']:
+                self.warnings[doc, layer] = ' '.join(map(str, result['verification_warnings']))[:300]
+            else:
+                self.warnings.pop((doc, layer), None)
+
+    def _layer_warnings(self, doc: str) -> dict[int, str]:
+        return {layer: text for (path, layer), text in self.warnings.items() if path == doc}
+
+    def _replace_warnings(self, doc: str, restored: dict[int, str]) -> None:
+        for layer in self._layer_warnings(doc):
+            del self.warnings[doc, layer]
+        for layer, warning in restored.items():
+            self.warnings[doc, layer] = warning
+
+    @property
+    def latest_snapshot(self) -> str | None:
+        return next(reversed(self.before), None)
+
+    def has_issues(self) -> bool:
+        return bool(self.failures or self.warnings or self.exports)
+
+    def issues(self) -> list[dict[str, Any]]:
+        return [
+            *({'kind': 'write_failed', 'document': doc, 'tool': tool, 'message': error}
+              for (doc, tool, _), error in self.failures.items()),
+            *({'kind': 'text_layout', 'document': doc, 'layer_id': layer, 'message': warning}
+              for (doc, layer), warning in self.warnings.items()),
+            *({'kind': 'export_failed', 'sources': list(sources), 'message': error}
+              for sources, error in self.exports.items()),
+        ]
+
+
+def review_message(issues: list[dict[str, Any]]) -> str:
+    lines = []
+    for issue in issues[:4]:
+        if issue['kind'] == 'export_failed':
+            name = '、'.join(Path(path).name for path in issue['sources'])
+            label = f'{name} 未导出'
+        else:
+            name = Path(issue['document']).name
+            label = f"{name} 图层 #{issue['layer_id']}" if 'layer_id' in issue else f"{name} 的 {issue['tool']} 未成功"
+        lines.append(f"{label}。{issue['message']}")
+    if len(issues) > 4:
+        lines.append(f'另有 {len(issues) - 4} 项待检查。')
+    return '\n'.join(lines)

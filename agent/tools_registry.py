@@ -242,6 +242,36 @@ def _box_overflow(details: dict[str, Any]) -> bool:
     return bool(str(details.get('text') or '')[end:].strip())
 
 
+def _text_warnings(
+    details: dict[str, Any], expected: str | None, frame: list[int], board_name: str | None = None,
+) -> list[str]:
+    """以最后一次 type.info 为准。缺失回读时不能用请求参数冒充实际排版结果。"""
+    warnings = list(details.get('warnings') or [])
+    if expected is not None and details.get('text') != expected:
+        warnings.append('引擎回读的文案与请求不一致或缺失，请重新检查文字层。')
+    if _box_overflow(details):
+        warnings.append('文字排版框空间不足，部分内容未显示，建议缩小字号、加宽文本框或精简文案。')
+    bounds = details.get('bounds')
+    if not isinstance(bounds, list) or len(bounds) != 4:
+        warnings.append('未能读取文字边界，无法确认文字是否完整显示。')
+    else:
+        left, top, right, bottom = bounds
+        x, y, w, h = frame
+        if right <= left or bottom <= top:
+            warnings.append('文字没有可见面积，请检查字号和排版。')
+        elif left < x or top < y or right > x + w or bottom > y + h:
+            area = f'画板「{board_name}」' if board_name else '画布'
+            warnings.append(f'文字可见范围 {bounds} 超出{area} {w}×{h}。')
+    return warnings
+
+
+def _last_type_info(response: dict[str, Any]) -> dict[str, Any]:
+    results = response.get('results') or []
+    if results and isinstance(results[-1], dict) and isinstance(results[-1].get('result'), dict):
+        return results[-1]['result']
+    return {}
+
+
 def _safe_insert_anchor_layer(layers: list[dict[str, Any]]) -> Any:
     """选择安全的插入锚点图层：位于顶部文字层下方且脱离任意剪贴蒙版组，避免新置入主体被旧调整层裁切或遮挡标题。"""
     top_layers = [l for l in layers if isinstance(l, dict) and l.get('id') is not None]
@@ -714,15 +744,15 @@ class DesignToolRegistry:
                         'description': '快捷摆放位置（默认 bottom 底部居中，top 顶部居中，center 画面居中，custom 使用 x/y）。',
                     },
                     'margin': {'type': 'number', 'description': 'position 为 top/bottom 时距画布边缘的像素留白（默认 44）。'},
-                    'x': {'type': 'number', 'description': '自定义 X 像素坐标（省略则水平居中）。'},
-                    'y': {'type': 'number', 'description': '自定义基线/顶部 Y 像素坐标。'},
+                    'x': {'type': 'number', 'description': '文字可见左边缘 X，省略时水平居中。'},
+                    'y': {'type': 'number', 'description': '文字可见顶部 Y 像素坐标。'},
                     'size_px': {'type': 'number', 'description': '直观画布像素字号（小字推荐 22~28，标题推荐 48~68；自动按文档 DPI 换算，绝不因 300DPI 放大爆框）。'},
                     'size': {'type': 'number', 'description': '可选 pt 单位字号（若不确定 DPI 请直接传 size_px）。'},
                     'bold': {'type': 'boolean', 'description': '是否加粗（默认 false）。'},
                     'font': {'type': 'string', 'description': '可选字体家族名（省略则自动继承稿件现有中文字体）。'},
                     'color': {'type': 'string', 'description': '可选文字颜色 #rrggbb（省略则继承稿件文字色或深色）。'},
                     'align': {'type': 'string', 'enum': ['left', 'center', 'right'], 'description': '文字对齐（默认 center）。'},
-                    'center_horizontal': {'type': 'boolean', 'description': '是否水平居中对齐画布（默认 true）。'},
+                    'center_horizontal': {'type': 'boolean', 'description': '强制水平居中时忽略 x。'},
                 },
                 'required': ['text'],
                 'additionalProperties': False,
@@ -1330,7 +1360,7 @@ class DesignToolRegistry:
         resolved_ref = entry['id']
         board = next((p for p in reversed(parents) if p.get('artboard')), None)
         frame = board['artboard']['rect'] if board else [0, 0, doc_w, doc_h]
-        x0, y0, frame_w, frame_h = frame
+        x0, _, frame_w, _ = frame
 
         px_per_pt = 1.0
         if args.get('size_px') is not None or args.get('size') is not None:
@@ -1389,12 +1419,7 @@ class DesignToolRegistry:
 
         # 读取真实排版结果：自动防溢出缩字号（解决 300DPI pt/px 误传 72pt 爆框切边）+ 可选纵向定位
         target_doc = exec_res.get('output') if exec_res['mode'] == 'headless' else None
-        type_details: dict[str, Any] = {}
-        raw_results = exec_res.get('results')
-        if isinstance(raw_results, list) and raw_results:
-            last = raw_results[-1]
-            if isinstance(last, dict) and isinstance(last.get('result'), dict):
-                type_details = last['result']
+        type_details = _last_type_info(exec_res)
 
         auto_fitted = False
         if (
@@ -1435,10 +1460,8 @@ class DesignToolRegistry:
                         output_path=target_doc,
                         snapshot_label=None,
                     )
-                    fit_items = fit_res.get('results') or []
-                    if fit_items and isinstance(fit_items[-1], dict) and isinstance(fit_items[-1].get('result'), dict):
-                        type_details = fit_items[-1]['result']
-                        auto_fitted = True
+                    type_details = _last_type_info(fit_res)
+                    auto_fitted = bool(type_details)
 
         if args.get('y') is not None and isinstance(type_details.get('bounds'), list) and len(type_details['bounds']) == 4:
             cur_top = float(type_details['bounds'][1])
@@ -1454,28 +1477,16 @@ class DesignToolRegistry:
                     output_path=target_doc,
                     snapshot_label=None,
                 )
-                adj_res = adj.get('results') or []
-                if adj_res and isinstance(adj_res[-1], dict) and isinstance(adj_res[-1].get('result'), dict):
-                    type_details = adj_res[-1]['result']
+                type_details = _last_type_info(adj)
 
-        # 程序化硬校验：检查排版框溢出与画布越界
-        warnings: list[str] = []
-        if type_details:
-            warnings.extend(type_details.get('warnings') or [])
-            if _box_overflow(type_details):
-                warnings.append('文字排版框空间不足，部分内容未显示，建议缩小字号、加宽文本框或精简文案。')
-            bounds = type_details.get('bounds')
-            if bounds and len(bounds) == 4:
-                left, top, right, bottom = bounds
-                if left < x0 or top < y0 or right > x0 + frame_w or bottom > y0 + frame_h:
-                    area = f"画板「{board['name']}」" if board else '画布'
-                    warnings.append(f'文字可见范围 {bounds} 超出{area} {frame_w}×{frame_h}。')
-
+        expected = str(args['text']) if 'text' in args else None
+        warnings = _text_warnings(type_details, expected, frame, board.get('name') if board else None)
         return {
             'mode': exec_res['mode'],
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
             'layer_id': resolved_ref,
+            'layer_name': entry.get('name'),
             'artboard': {'name': board.get('name'), 'rect': frame} if board else None,
             'text': type_details.get('text'),
             'bounds': type_details.get('bounds'),
@@ -1506,7 +1517,7 @@ class DesignToolRegistry:
         align = str(args.get('align') or 'center')
         position = str(args.get('position') or ('custom' if args.get('y') is not None else 'bottom'))
         margin = max(8.0, float(args.get('margin', 44.0)))
-        center_h = bool(args.get('center_horizontal', args.get('x') is None or align == 'center'))
+        center_h = bool(args.get('center_horizontal', args.get('x') is None))
 
         size_px_req = float(args['size_px']) if args.get('size_px') is not None else None
         if size_px_req is not None:
@@ -1559,77 +1570,55 @@ class DesignToolRegistry:
         )
 
         target_doc = exec_res.get('output') if exec_res['mode'] == 'headless' else None
-        type_details: dict[str, Any] = {}
-        raw_results = exec_res.get('results')
-        if isinstance(raw_results, list) and raw_results:
-            last = raw_results[-1]
-            if isinstance(last, dict) and isinstance(last.get('result'), dict):
-                type_details = last['result']
+        type_details = _last_type_info(exec_res)
 
         new_layer_id = type_details.get('layer')
         real_px_per_pt = float(type_details.get('pxPerPt') or px_per_pt or 1.0)
         bounds = type_details.get('bounds') if isinstance(type_details.get('bounds'), list) else None
 
-        # 二次校准（零新增快照）：
-        # 1) 若文档此前无文字层导致创建时未获知真实 DPI，按实测 pxPerPt 校准像素字号
-        # 2) 若文字过宽超过画布 90%，自动等比缩字号防溢出
-        # 3) 按 position='bottom'/'top'/'center' 精确对齐纵向边距
-        calib_cmds: list[tuple[str, dict[str, Any]]] = []
-        eff_size_pt = size_pt
-        if size_px_req is not None and abs(real_px_per_pt - px_per_pt) > 0.05:
-            eff_size_pt = round(max(1.0, size_px_req / real_px_per_pt), 2)
-            calib_cmds.append(('type.setStyle', {'size': eff_size_pt}))
-        elif bounds and len(bounds) == 4:
-            cur_w = float(bounds[2] - bounds[0])
-            max_w = doc_w * 0.90
-            if cur_w > max_w > 0:
-                eff_size_pt = round(max(1.0, eff_size_pt * (max_w / cur_w)), 2)
-                calib_cmds.append(('type.setStyle', {'size': eff_size_pt}))
+        # 根据实际字形同时校准 DPI 和横纵空间。避免校准 DPI 后跳过防溢出。
+        requested_pt = max(1.0, size_px_req / real_px_per_pt) if size_px_req is not None else size_pt
+        eff_size_pt = round(requested_pt, 2)
+        if bounds and len(bounds) == 4:
+            width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
+            max_h = doc_h - margin if position in ('top', 'bottom') else doc_h
+            if width > 0 and height > 0 and max_h > 0:
+                limit_pt = size_pt * min(doc_w * 0.90 / width, max_h / height)
+                if eff_size_pt > limit_pt:
+                    eff_size_pt = round(max(1.0, limit_pt * 0.98), 2)
 
-        if calib_cmds:
-            if center_h:
-                calib_cmds.append(('layer.align.horizontalCenters', {'to': 'canvas'}))
-            calib_cmds.append(('type.info', {}))
+        def calibrate(steps: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
             if new_layer_id is not None:
-                calib_cmds.insert(0, ('layer.select', {'layer': new_layer_id}))
-            c_res = self.backend.execute_commands(
-                calib_cmds,
-                document_path=target_doc,
-                output_path=target_doc,
-                snapshot_label=None,
+                steps.insert(0, ('layer.select', {'layer': new_layer_id}))
+            steps.append(('type.info', {}))
+            response = self.backend.execute_commands(
+                steps, document_path=target_doc, output_path=target_doc, snapshot_label=None,
             )
-            c_items = c_res.get('results') or []
-            if c_items and isinstance(c_items[-1], dict) and isinstance(c_items[-1].get('result'), dict):
-                type_details = c_items[-1]['result']
-                bounds = type_details.get('bounds') if isinstance(type_details.get('bounds'), list) else bounds
+            return _last_type_info(response)
 
-        # 纵向精调：确保 bottom/top 留白准确、绝不贴边或出画布
-        if bounds and len(bounds) == 4 and args.get('y') is None:
-            left, top, right, bottom = [float(v) for v in bounds]
-            delta_y = 0
-            if position == 'bottom':
-                target_bottom = doc_h - margin
-                delta_y = int(round(target_bottom - bottom))
+        if eff_size_pt != size_pt and type_details:
+            steps = [('type.setStyle', {'size': eff_size_pt})]
+            if center_h:
+                steps.append(('layer.align.horizontalCenters', {'to': 'canvas'}))
+            type_details = calibrate(steps)
+            bounds = type_details.get('bounds')
+
+        # type.create 的坐标是排版锚点。用实测可见边界兑现用户指定的左、上坐标。
+        if bounds and len(bounds) == 4:
+            left, top, right, bottom = bounds
+            dx = round(x_pos - left) if args.get('x') is not None and not center_h else 0
+            dy = 0
+            if args.get('y') is not None:
+                dy = round(y_pos - top)
+            elif position == 'bottom':
+                dy = round(doc_h - margin - bottom)
             elif position == 'top':
-                delta_y = int(round(margin - top))
+                dy = round(margin - top)
             elif position == 'center':
-                delta_y = int(round((doc_h / 2.0) - ((top + bottom) / 2.0)))
-            if abs(delta_y) >= 2:
-                pos_cmds: list[tuple[str, dict[str, Any]]] = []
-                if new_layer_id is not None:
-                    pos_cmds.append(('layer.select', {'layer': new_layer_id}))
-                pos_cmds.append(('layer.translate', {'dx': 0, 'dy': delta_y}))
-                pos_cmds.append(('type.info', {}))
-                p_res = self.backend.execute_commands(
-                    pos_cmds,
-                    document_path=target_doc,
-                    output_path=target_doc,
-                    snapshot_label=None,
-                )
-                p_items = p_res.get('results') or []
-                if p_items and isinstance(p_items[-1], dict) and isinstance(p_items[-1].get('result'), dict):
-                    type_details = p_items[-1]['result']
-                    bounds = type_details.get('bounds') if isinstance(type_details.get('bounds'), list) else bounds
+                dy = round((doc_h - top - bottom) / 2)
+            if dx or dy:
+                type_details = calibrate([('layer.translate', {'dx': dx, 'dy': dy})])
+                bounds = type_details.get('bounds')
 
         return {
             'mode': exec_res['mode'],
@@ -1637,7 +1626,9 @@ class DesignToolRegistry:
             'snapshot_id': exec_res.get('snapshot_id'),
             'layer_id': new_layer_id,
             'layer_name': layer_name,
-            'text': type_details.get('text', text),
+            'text': type_details.get('text'),
+            'auto_fitted': eff_size_pt < round(requested_pt, 2),
+            'verification_warnings': _text_warnings(type_details, text, [0, 0, doc_w, doc_h]),
             'font_used': font,
             'color_used': color,
             'size_pt': eff_size_pt,

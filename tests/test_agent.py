@@ -1985,6 +1985,77 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertNotIn('圣诞树', u2_by_name)
         self.assertTrue(u2_by_name['商品原图']['visible'])
 
+    def test_recover_clipped_title_before_delivery(self):
+        from unittest.mock import Mock
+        from agent.model_client import ChatTurnResult
+        from agent.orchestrator import AgentOrchestrator
+
+        doc = self.tmp / '交付稿.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', doc)
+        folder = self.tmp / '出图'
+        planner = Mock()
+
+        def call(name, **args):
+            return {'function': {'name': name, 'arguments': json.dumps(args)}}
+
+        export = call('batch_export', output_dir=str(folder))
+
+        def plan(messages, **kwargs):
+            results = [json.loads(m['content']) for m in messages if m['role'] == 'tool']
+            if not results:
+                return ChatTurnResult(tool_calls=[
+                    call('edit_text_layer', layer='海报标题', text='盛夏上新', dx=865), export,
+                ])
+            if len(results) == 2:
+                self.assertTrue(results[1]['deferred'])
+                self.assertFalse(folder.exists())
+                self.assertIn('超出画布', str(results[0]['verification_warnings']))
+                return ChatTurnResult(tool_calls=[
+                    call('edit_text_layer', layer=results[0]['layer_id'], align='center'), export,
+                ])
+            return ChatTurnResult(content='已修正并导出。')
+
+        planner.chat.side_effect = plan
+        orch = AgentOrchestrator(self.cfg, self.runtime.registry, planner, self.tmp / 'sessions')
+        out = orch.run_turn('改标题并导出', context={'document_path': str(doc)})
+        self.assertEqual([t['ok'] for t in out['tool_trace']], [True, False, True, True])
+        self.assertEqual(out['stop_reason'], 'completed')
+        self.assertEqual(out['pending_issues'], [])
+        layers = self.backend.inspect(str(doc))['layers']
+        self.assertEqual(layers[0]['text']['content'], '盛夏上新')
+        x, _, w, _ = layers[0]['bounds']
+        self.assertAlmostEqual(x + w / 2, 480, delta=1)
+        delivery = out['tool_trace'][-1]['result']
+        self.assertEqual(list(folder.iterdir()), [Path(delivery['delivery_dir'])])
+        outputs = delivery['manifest']['documents'][0]['outputs']
+        self.assertEqual(len(outputs), 3)
+        for output in outputs:
+            self.assertTrue((Path(delivery['delivery_dir']) / output['file']).is_file())
+
+    def test_new_text_visible_origin_and_multiline_height(self):
+        doc = self.tmp / '角标.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', doc)
+        original = doc.read_bytes()
+        for params in [
+            dict(x=80, y=0, size_px=48, text='新品角标'),
+            dict(position='bottom', size_px=96, text='盛\n夏\n上\n新\n季\n限\n时\n特\n惠'),
+        ]:
+            result = self.runtime.registry.call('create_text_layer', dict(params, document_path=str(doc)))
+            self.assertEqual(result['verification_warnings'], [])
+            layer = self.backend.inspect(str(doc))['layers'][0]
+            self.assertEqual(layer['text']['content'], params['text'])
+            x, y, w, h = layer['bounds']
+            self.assertGreaterEqual(y, 0)
+            self.assertEqual(result['bounds'], [x, y, x + w, y + h])
+            if 'x' in params:
+                self.assertEqual((x, y), (80, 0))
+                self.assertFalse(result['auto_fitted'])
+            else:
+                self.assertEqual(y + h, 720 - 44)
+                self.assertTrue(result['auto_fitted'])
+            self.runtime.registry.call('snapshot_undo', {'action': 'undo'})
+            self.assertEqual(doc.read_bytes(), original)
+
     def test_artboard_edit_from_planner_visible_index(self):
         import re
         from unittest.mock import Mock

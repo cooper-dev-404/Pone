@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -21,9 +22,11 @@ from .context_opt import (
     maybe_compact_intra_turn,
     offload_large_tool_result,
 )
-from .model_client import OpenAICompatClient, UsageStats
+from .model_client import ModelAPIError, OpenAICompatClient, UsageStats
 from .tools_registry import DesignToolRegistry
-from .turn_harness import TurnGuard, normalize_calls, parse_call
+from .turn_harness import (
+    InvalidToolArguments, TurnGuard, TurnReview, normalize_calls, parse_call, review_message,
+)
 
 
 # 固定在首条消息的系统提示词模板：不含动态时间戳，确保 DeepSeek Disk KV-Cache 高命中率。
@@ -37,6 +40,7 @@ STATIC_SYSTEM_PROMPT_HEADER = """你是「P一下 AI 设计助手」，内置在
    - 常见排版直接用常驻高阶工具一步完成：画布加高/改尺寸用 `resize_canvas`（自动无缝延展底层背景），改标题/加粗/居中用 `edit_text_layer(size_px, bold, align="center")`，新增副标题/祝福语用 `create_text_layer(text, position="bottom", size_px=26)`，**严禁绕路多次调 `command_search` 和 `command_batch` 猜底层命令**。
    - 磁盘稿另存成功后，后续编辑、读稿、撤销及导出默认使用新稿，省略 document_path 和 sources 即可。只有明确要操作其他文件时才传路径。
    - 互不依赖的操作可合并到同一步。依赖前一步成功的操作应先检查结果，失败时不要继续改原稿。
+   - 写入失败或 verification_warnings 非空时先查明原因。按 layer_id 修正原文字层并核对回读，不能重复创建。因未通过校验而暂停的 batch_export 需在修正后重新调用。未收到交付目录时不能声称已导出。
 3. **分层换主体与生图防循环**：
    - 若原主体是独立图层（如 `商品原图`），直接一次调用 `place_generated_layer(prompt, rect, hide_layer="商品原图", remove_background=true)`（或 `generative_fill`）一步完成隐藏旧层、居中缩放与自动去白底抠图，**无需再调 `semantic_matte` 或手动栅格化/解剪贴**。
    - 外部生图工具（`generative_fill` / `place_generated_layer` / `generative_expand`）**每轮最多成功调用 1 次**；生成后仅做位置/明暗微调或直接向用户汇报，严禁看图后循环重调生图！
@@ -58,6 +62,15 @@ DOC_PATH_AUTO_FILL_TOOLS = frozenset({
     'generative_fill', 'generative_expand', 'semantic_matte',
     'upscale_document', 'smart_relight_and_grade',
 })
+
+
+def _use_active_document(tool: str, args: dict[str, Any], document: str | None) -> None:
+    if not document:
+        return
+    if tool in DOC_PATH_AUTO_FILL_TOOLS and not args.get('document_path'):
+        args['document_path'] = document
+    if tool == 'batch_export' and not args.get('sources'):
+        args['sources'] = [document]
 
 
 def _canvas_identity(summary: dict[str, Any]) -> tuple[str, int | None]:
@@ -463,8 +476,9 @@ class AgentOrchestrator:
         cancelled = False
         stop_reason = 'completed'
         stalled_batches = 0
-        save_failed = False
+        failed_output = None
         guard = TurnGuard()
+        review = TurnReview(live_document=canvas_id[0] if canvas_id else None)
         turn_start_cost = session.usage.estimated_cost_cny
         max_steps = max(1, int(self.config.max_steps_per_turn))
         max_turn_cost = max(0.05, float(getattr(self.config, 'max_turn_cost_cny', 0.80)))
@@ -485,30 +499,46 @@ class AgentOrchestrator:
                     session.epoch_compactions += 1
             _emit('step_start', {'step': step, 'max_steps': max_steps})
 
+            # 待核验时允许模型继续调工具，但不能把未经核实的完成声明流式发给用户。
+            pending = review.has_issues()
+
             def _on_delta(kind: str, piece: str) -> None:
-                if not cancel_ev.is_set():
+                if not cancel_ev.is_set() and not (pending and kind == 'content'):
                     _emit('delta', {'kind': kind, 'text': piece})
 
-            turn = self.model_client.chat(
-                messages=session.messages,
-                tools=tools_schema,
-                on_delta=_on_delta if streaming_enabled else None,
-                cancel_event=cancel_ev,
-            )
+            try:
+                turn = self.model_client.chat(
+                    messages=session.messages,
+                    tools=tools_schema,
+                    on_delta=_on_delta if streaming_enabled else None,
+                    cancel_event=cancel_ev,
+                )
+            except (ModelAPIError, OSError, HTTPException, json.JSONDecodeError):
+                if cancel_ev.is_set():
+                    cancelled = True
+                elif tool_trace:
+                    # 引擎可能已经提交修改。保留可核对的结果，不重放已执行的工具。
+                    stop_reason = 'planner_error'
+                else:
+                    raise
+                break
             session.usage.add(turn.model, turn.usage)
             _emit('usage', session.usage.to_dict())
 
             if cancel_ev.is_set() or turn.finish_reason == 'cancelled':
                 cancelled = True
-                final_text = (turn.content + '\n\n（已停止生成）').strip() if turn.content else '已停止生成。'
+                final_text = (turn.content + '\n\n（已停止生成）').strip() if turn.content and not pending else '已停止生成。'
                 break
 
-            if turn.finish_reason == 'incomplete' or (
+            if turn.finish_reason in ('incomplete', 'length', 'content_filter') or (
                 turn.tool_calls and turn.finish_reason not in ('', 'tool_calls', 'stop', 'function_call')
             ):
                 stop_reason = 'incomplete'
                 break
             calls = normalize_calls(turn.tool_calls)
+            if pending and not calls:
+                stop_reason = 'needs_review'
+                break
             assistant_msg: dict[str, Any] = {'role': 'assistant', 'content': turn.content or ''}
             if calls:
                 assistant_msg['tool_calls'] = calls
@@ -531,17 +561,24 @@ class AgentOrchestrator:
             for tc in calls:
                 tool_name = tc['function']['name']
                 parsed_args: dict[str, Any] = {}
+                spec = None
 
                 def record(payload: dict[str, Any], *, ok: bool = False, model_result: Any = None) -> None:
-                    nonlocal save_failed
+                    nonlocal failed_output
                     if not live and parsed_args.get('output_path') and tool_name in DOC_PATH_AUTO_FILL_TOOLS:
-                        save_failed = not ok
+                        failed_output = None if ok else parsed_args['output_path']
                     entry = {'tool': tool_name, 'args': parsed_args, 'ok': ok, 'tool_call_id': tc['id'], 'step': step}
                     if ok:
                         entry['result'] = payload
                     else:
                         entry.update(payload)
                     tool_trace.append(entry)
+                    doc_write = tool_name in DOC_PATH_AUTO_FILL_TOOLS and (
+                        (spec is not None and spec.risk != 'safe')
+                        or (tool_name == 'snapshot_undo' and parsed_args.get('action') == 'undo')
+                    )
+                    if tool_name == 'batch_export' or (doc_write and not payload.get('blocked')):
+                        review.record(tool_name, parsed_args, payload, ok)
                     feedback = payload if model_result is None else model_result
                     if budget_notice and isinstance(feedback, dict):
                         feedback = {**feedback, '_budget_notice': budget_notice}
@@ -566,18 +603,22 @@ class AgentOrchestrator:
                     continue
                 try:
                     tool_name, parsed_args = parse_call(tc['function'])
-                    if save_failed and not parsed_args.get('output_path') and (
+                    if failed_output and not parsed_args.get('output_path') and (
                         (tool_name in DOC_PATH_AUTO_FILL_TOOLS and not parsed_args.get('document_path'))
                         or (tool_name == 'batch_export' and not parsed_args.get('sources'))
                     ):
+                        if tool_name == 'batch_export':
+                            parsed_args['sources'] = [failed_output]
                         record({'blocked': True, 'error': '先前另存未成功，未自动使用原稿。请修正另存请求后再继续。'})
                         continue
-                    if session.active_document and not live:
-                        if tool_name in DOC_PATH_AUTO_FILL_TOOLS and not parsed_args.get('document_path'):
-                            parsed_args['document_path'] = session.active_document
-                        if tool_name == 'batch_export' and not parsed_args.get('sources'):
-                            parsed_args['sources'] = [session.active_document]
+                    if not live:
+                        _use_active_document(tool_name, parsed_args, session.active_document)
                     spec = self.registry.get(tool_name)
+                    if tool_name == 'batch_export':
+                        blocker = review.export_blocker(parsed_args)
+                        if blocker:
+                            record({'blocked': True, 'deferred': True, 'error': blocker})
+                            continue
                     if spec is None and tool_name != 'describe_tool':
                         raise ValueError(f'未知工具：{tool_name}')
                     if spec:
@@ -589,6 +630,12 @@ class AgentOrchestrator:
                     blocked = guard.check(tool_name, signature, external)
                     needs_confirm, reason = (False, '') if blocked else self.registry.needs_confirmation(tool_name, parsed_args)
                 except (ValueError, RecursionError) as err:
+                    if isinstance(err, InvalidToolArguments):
+                        tool_name = err.tool_name
+                    if spec is None:
+                        spec = self.registry.get(tool_name)
+                        if not live:
+                            _use_active_document(tool_name, parsed_args, session.active_document)
                     record({'error': str(err), 'invalid_arguments': True,
                             'hint': '请检查参数类型，必要时调用 describe_tool 查询定义。'})
                     continue
@@ -613,7 +660,8 @@ class AgentOrchestrator:
 
                 is_undo = tool_name == 'snapshot_undo' and parsed_args.get('action') == 'undo'
                 is_write = is_undo or (spec is not None and spec.risk != 'safe')
-                if is_write and tool_name in DOC_PATH_AUTO_FILL_TOOLS:
+                live_export = live and tool_name == 'batch_export' and review.exports_live_canvas(parsed_args)
+                if is_write and (tool_name in DOC_PATH_AUTO_FILL_TOOLS or live_export):
                     # 模型规划和人工审批都可能耗时。分派前核对标签页，禁止掉线后隐式改写磁盘稿。
                     same_target = live == self.registry.backend.is_bridge
                     if live and same_target:
@@ -663,6 +711,7 @@ class AgentOrchestrator:
                     session.last_layer_names = _collect_layer_names(result['layers'])
                     if live and canvas_id is None and not parsed_args.get('document_path'):
                         canvas_id = _canvas_identity(result)
+                        review.live_document = canvas_id[0]
                 stripped = _strip_large_blobs(result)
                 for_llm = stripped if tool_name == 'describe_tool' else offload_large_tool_result(tool_name, stripped)
                 if isinstance(for_llm, dict) and for_llm.get('offloaded'):
@@ -689,6 +738,7 @@ class AgentOrchestrator:
         else:
             stop_reason = 'step_limit'
 
+        issues = review.issues()
         if cancelled:
             stop_reason = 'cancelled'
             final_text = final_text or '已停止生成。'
@@ -698,16 +748,24 @@ class AgentOrchestrator:
                 'cost_limit': '已达到本轮估算费用上限',
                 'no_progress': '连续两批工具调用未能执行，已停止重试',
                 'incomplete': '模型响应不完整，该批操作未执行',
+                'planner_error': '后续模型请求失败，已停止规划。已执行的操作没有自动回滚',
+                'needs_review': '本轮仍有未完成或需检查的操作',
                 'canvas_changed': '无法确认仍是原画布，已停止后续操作。请确认当前文档后重新发起修改',
             }[stop_reason]
             successes = [t for t in tool_trace if t['ok']]
-            snapshots = [t['result']['snapshot_id'] for t in successes if t['result'].get('snapshot_id')]
+            deliveries = [t['result']['delivery_dir'] for t in successes if t['result'].get('delivery_dir')]
             final_text = f'{reason}。本轮 {len(tool_trace)} 个工具请求中有 {len(successes)} 个成功。'
-            if stop_reason == 'no_progress':
+            if stop_reason == 'needs_review':
+                final_text = reason + '。'
+            if issues:
+                final_text += '\n' + review_message(issues)
+            elif stop_reason == 'no_progress':
                 last = tool_trace[-1]
                 final_text += '\n' + (last.get('error') or last.get('message') or '')
-            if snapshots:
-                final_text += f'\n最近快照 `{snapshots[-1]}` 可用于撤销。'
+            for folder in deliveries[-3:]:
+                final_text += f'\n已生成交付目录 `{folder}`。'
+            if review.latest_snapshot:
+                final_text += f'\n最近快照 `{review.latest_snapshot}` 可用于撤销。'
         if stop_reason != 'completed':
             session.messages.append({'role': 'assistant', 'content': final_text})
         if final_text:
@@ -719,6 +777,7 @@ class AgentOrchestrator:
             'reply': final_text,
             'cancelled': cancelled,
             'stop_reason': stop_reason,
+            'pending_issues': issues,
             'turn_cost_cny': round(session.usage.estimated_cost_cny - turn_start_cost, 6),
             'tool_trace': tool_trace,
             'usage': session.usage.to_dict(),

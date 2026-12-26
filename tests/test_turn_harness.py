@@ -339,12 +339,149 @@ class TurnReplay(unittest.TestCase):
             confirm.assert_called_once()
             self.registry.call.assert_called_once()
 
+    def test_model_outage_after_writes_retains_receipt_and_only_valid_snapshots(self):
+        from agent.model_client import ModelAPIError
+
+        self.registry.call.side_effect = [
+            {'snapshot_id': 'keep'}, {'snapshot_id': 'restored'},
+            {'snapshot_id': 'restored', 'restored': True}, {'delivery_dir': '/tmp/出图'},
+        ]
+        self.planner.chat.side_effect = [
+            batch(call('resize_canvas', {'height': 900}), call('edit_text_layer', {'layer': 2}),
+                  call('snapshot_undo', {'action': 'undo'}), call('batch_export')),
+            ModelAPIError('连接中断'),
+        ]
+        out = self.orch.run_turn('改稿', session_id='outage', context={'document_path': '海报.psd'},
+                                 emit=lambda e, d: self.events.append((e, d)))
+        self.assertEqual(self.registry.call.call_count, 4)
+        self.assertEqual(self.events[-1], ('done', out))
+        self.assertEqual(out['stop_reason'], 'planner_error')
+        self.assertIn('keep', out['reply'])
+        self.assertNotIn('restored', out['reply'])
+        self.assertIn('/tmp/出图', out['reply'])
+        check_history(self, self.orch.get_or_create_session('outage').messages)
+
+    def test_export_retry_after_save_recovers_intended_path(self):
+        dest = str(self.root / '另存.psd')
+        save = call('resize_canvas', {'height': 900, 'output_path': dest})
+        self.registry.call.side_effect = [
+            OSError('磁盘已满'), {'mode': 'headless', 'output': dest}, {'delivery_dir': '成稿'},
+        ]
+        out = self.replay(batch(save, call('batch_export')), batch(save, call('batch_export')))
+        self.assertEqual([item['ok'] for item in out['tool_trace']], [False, False, True, True])
+        self.assertEqual(out['pending_issues'], [])
+        self.assertEqual(out['stop_reason'], 'completed')
+
+    def test_unresolved_write_cannot_export_or_stream_a_success_claim(self):
+        self.registry.call.side_effect = ValueError('找不到图层「产品标题」')
+        fake = '已经修改并全部导出。'
+
+        def chat(messages, on_delta, **kwargs):
+            if messages[-1]['role'] == 'user':
+                return batch(call('edit_text_layer', {'layer': '产品标题', 'text': '新品'}),
+                             call('run_tool', {'name': 'batch_export', 'arguments': {}}))
+            self.assertTrue(json.loads(messages[-1]['content'])['deferred'])
+            on_delta('content', fake)
+            return ChatTurnResult(content=fake)
+
+        self.planner.chat.side_effect = chat
+        out = self.orch.run_turn('改标题并导出', session_id='poster',
+                                 context={'document_path': '测试稿.psd'},
+                                 emit=lambda e, d: self.events.append((e, d)))
+        self.assertEqual(self.registry.call.call_count, 1)
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.assertEqual([i['kind'] for i in out['pending_issues']], ['write_failed', 'export_failed'])
+        self.assertIn('找不到图层', out['reply'])
+        self.assertIn('未导出', out['reply'])
+        self.assertNotIn(fake, str(self.events))
+        self.assertEqual(self.events[-1], ('done', out))
+        restarted = AgentOrchestrator(self.cfg, self.registry, self.planner, self.root)
+        session = restarted.get_or_create_session('poster')
+        self.assertNotIn(fake, str(session.messages))
+        self.assertEqual(session.messages[-1]['content'], out['reply'])
+        self.assertEqual(session.ui_items[-1]['text'], out['reply'])
+        check_history(self, session.messages)
+
+    def test_export_checks_only_affected_sources_and_rechecks_repaired_layer(self):
+        def edit(layer):
+            return call('edit_text_layer', {'layer': layer, 'align': 'center'})
+
+        export = call('batch_export', {'sources': ['./测试稿.psd', '其他.psd']})
+        self.registry.call.side_effect = [
+            {'layer_id': 5, 'verification_warnings': ['截字']},
+            {'layers': []},
+            {'layer_id': 6, 'verification_warnings': []},
+            {'delivery_dir': '其他'},
+            {'layer_id': 5, 'verification_warnings': []},
+            {'delivery_dir': '全部'},
+        ]
+        out = self.replay(batch(edit(5), call('doc_summary'), edit(6), export,
+                                call('batch_export', {'sources': ['其他.psd']})),
+                          batch(edit(5), export))
+        trace = out['tool_trace']
+        self.assertTrue(trace[3]['deferred'])
+        self.assertIn('#5', trace[3]['error'])
+        self.assertTrue(trace[4]['ok'] and trace[6]['ok'])
+        self.assertEqual(out['pending_issues'], [])
+        self.assertEqual(out['stop_reason'], 'completed')
+
+    def test_deferred_export_stays_pending_until_retry(self):
+        edit = call('edit_text_layer', {'layer': 5, 'text': '标题'})
+        self.registry.call.side_effect = [
+            {'layer_id': 5, 'verification_warnings': ['越界']},
+            {'layer_id': 5, 'verification_warnings': []},
+        ]
+        out = self.replay(batch(edit, call('batch_export')), batch(edit))
+        self.assertEqual([p['kind'] for p in out['pending_issues']], ['export_failed'])
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.assertIn('重新导出', out['reply'])
+
+    def test_undo_of_fix_restores_warning_and_save_as_inherits_it(self):
+        self.registry.call.side_effect = [
+            {'layer_id': 5, 'verification_warnings': ['截字'], 'snapshot_id': 's1'},
+            {'layer_id': 5, 'verification_warnings': [], 'snapshot_id': 's2'},
+            {'snapshot_id': 's2', 'restored': True},
+            {'mode': 'headless', 'output': '副本.psd'},
+        ]
+        out = self.replay(batch(call('create_text_layer', {'text': '标题'}),
+                                call('edit_text_layer', {'layer': 5, 'size_px': 24}),
+                                call('snapshot_undo', {'action': 'undo'}),
+                                call('resize_canvas', {'height': 860, 'output_path': '副本.psd'}),
+                                call('batch_export')))
+        self.assertTrue(out['tool_trace'][-1]['deferred'])
+        self.assertIn('截字', out['reply'])
+        self.assertIn('副本.psd 未导出', out['reply'])
+
+    def test_live_warning_cannot_be_bypassed_by_explicit_sources(self):
+        state = {'document': str(self.root / '海报.psd'), 'tab_index': 0, 'layers': []}
+        self.registry.backend = SimpleNamespace(is_bridge=True, inspect=Mock(return_value=state))
+        self.registry.call.return_value = {'layer_id': 8, 'verification_warnings': ['文字越界']}
+        out = self.replay(batch(call('create_text_layer', {'text': '新品'}),
+                                call('batch_export', {'sources': [state['document']]})))
+        self.assertEqual(self.registry.call.call_count, 1)
+        self.assertTrue(out['tool_trace'][-1]['deferred'])
+
+    def test_malformed_edit_does_not_release_unmodified_export(self):
+        for malformed in (call('edit_text_layer', '{"layer":'),
+                          call('run_tool', {'name': 'edit_text_layer', 'arguments': []})):
+            self.events.clear()
+            out = self.replay(batch(malformed, call('batch_export')))
+            self.registry.call.assert_not_called()
+            self.assertTrue(out['tool_trace'][-1]['deferred'])
+
+    def test_truncated_final_reply_is_not_completed(self):
+        out = self.replay(ChatTurnResult(content='已经', finish_reason='length'))
+        self.assertEqual(out['stop_reason'], 'incomplete')
+        self.assertNotIn('已经', out['reply'])
+
     def test_model_can_fix_failed_call_after_feedback(self):
         self.registry.call.side_effect = [ValueError('找不到图层'), {'snapshot_id': 's1'}]
         out = self.replay(batch(call('edit_text_layer', {'layer': '标题', 'text': '新标题'})),
                           batch(call('edit_text_layer', {'layer': '海报标题', 'text': '新标题'})))
         self.assertEqual([t['ok'] for t in out['tool_trace']], [False, True])
         self.assertEqual(out['tool_trace'][-1]['result']['snapshot_id'], 's1')
+        self.assertEqual(out['pending_issues'], [])
+        self.assertEqual(out['stop_reason'], 'completed')
 
     def test_undo_allows_recreating_same_text(self):
         text = call('create_text_layer', {'text': '春日上新'})

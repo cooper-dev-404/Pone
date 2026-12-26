@@ -205,7 +205,6 @@ async function send() {
   addMsg('user', text);
   let currentEl = addMsg('assistant', '思考中…');
   let currentBuf = '';
-  let anyReply = false;
   const docField = document.getElementById('docPath');
   const startPath = docField.value.trim();
   const resp = await fetch('/api/chat', {
@@ -237,7 +236,6 @@ async function send() {
         if (!currentEl) { currentEl = addMsg('assistant', ''); currentBuf = ''; }
         currentBuf += data.text;
         currentEl.textContent = currentBuf;
-        anyReply = true;
       }
       if (ev === 'tool_call') {
         if (currentEl && !currentBuf) currentEl.remove();
@@ -264,7 +262,7 @@ async function send() {
       if (ev === 'done') {
         if (data.active_document && docField.value.trim() === startPath) setDoc(data.active_document);
         if (currentEl && !currentBuf) { currentEl.textContent = data.reply || '完成'; }
-        else if (!anyReply && data.reply) { addMsg('assistant', data.reply); }
+        else if (data.reply) { addMsg('assistant', data.reply); }
       }
       if (ev === 'error') {
         if (currentEl && !currentBuf) currentEl.textContent = '出错：' + data.message;
@@ -606,7 +604,7 @@ def build_http_server(runtime: AgentRuntime, host: str | None = None, port: int 
                     streamed_in_step = False
                 elif ev == 'delta' and data.get('kind') == 'content' and data.get('text'):
                     streamed_in_step = True
-                elif ev == 'done' and streamed_in_step and data.get('stop_reason') != 'incomplete':
+                elif ev == 'done' and streamed_in_step and data.get('stop_reason') not in ('incomplete', 'planner_error'):
                     data = {**data, 'full_reply': data.get('reply', ''), 'reply': ''}
                 frame = f'event: {ev}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n'.encode('utf-8')
                 try:
