@@ -652,7 +652,12 @@ class EngineBackend:
                 staged.unlink(missing_ok=True)
 
         target_steps = 0
-        paste_params: dict[str, Any] = {'as': 'pixels'}
+        # 切换回图层复合通道（选中带蒙版的调整层如「主体曲线」或单通道/蒙版时，显式 as='pixels' 会报 explicit Paste requires the layer composite target）
+        try:
+            self._bridge.call('engine.execute', {'command': 'channel.target.composite', 'params': {}})
+        except Exception:
+            pass
+        paste_params: dict[str, Any] = {'target': 'pixels'}
         center = params.get('center')
         if isinstance(center, (list, tuple)) and len(center) == 2:
             paste_params['center'] = [float(center[0]), float(center[1])]

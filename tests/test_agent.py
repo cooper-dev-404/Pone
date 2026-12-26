@@ -1520,6 +1520,7 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
                 'select.all',
                 'edit.copy',
                 'file.close',
+                'channel.target.composite',
                 'edit.paste',
                 'layer.smartObjects.convertToSmartObject',
                 'edit.transform',
@@ -1528,6 +1529,9 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
                 'layer.setProps',
             ],
         )
+        paste_ev_params = next(p for name, p in place_events if name == 'edit.paste')
+        self.assertEqual(paste_ev_params.get('target'), 'pixels')
+        self.assertNotIn('as', paste_ev_params)
 
         # 6. 单轮防循环熔断：同一轮内若 LLM 在第一次生图成功后再次调用 generative_fill，必须直接拦截不再调 API
         loop_doc = self.tmp / 'loop_guard.pcraft'
@@ -1904,6 +1908,41 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         custom = load_config(cfg_file)
         self.assertEqual(custom.max_steps_per_turn, 20)
         self.assertAlmostEqual(custom.max_turn_cost_cny, 1.5, places=2)
+
+        # 6. 真实 PhotoCraft 引擎复现：当「主体曲线」蒙版通道处于激活状态时，channel.target.composite + edit.paste(target='pixels') 稳定粘贴透明 RGBA
+        import base64
+        paste_doc = self.tmp / 'mask_paste_real.psd'
+        paste_out = self.tmp / 'mask_paste_out.psd'
+        orig_hide = self.tmp / 'mask_paste_orig_hide.psd'
+        tree_file = self.tmp / 'pre_matted_tree.png'
+        tree_file.write_bytes(out_png)
+        shutil.copy2(PRACTICE / '产品合成.psd', paste_doc)
+        self.backend.editor.edit(paste_doc, [
+            ('file.placeEmbedded', {'path': str(tree_file), 'center': [480.0, 360.0], 'scale': 100.0, 'smartObject': False}),
+            ('select.all', {}),
+            ('edit.copy', {}),
+            ('select.deselect', {}),
+            ('layer.delete', {}),
+            ('layer.setProps', {'layer': 3, 'visible': False}),
+            ('layer.select', {'layer': 4}),  # 主体曲线（带蒙版的调整层）
+            ('channel.target.layerMask', {}),  # 模拟桌面端选中调整层时焦点落在蒙版通道
+            ('channel.target.composite', {}),
+            ('edit.paste', {'target': 'pixels', 'center': [480.0, 360.0]}),
+            ('layer.setProps', {'name': '圣诞树', 'visible': True}),
+        ], paste_out)
+        self.backend.editor.edit(paste_doc, [('layer.setProps', {'layer': 3, 'visible': False})], orig_hide)
+        pasted_layers = self.backend.inspect(str(paste_out))['layers']
+        pasted_names = [l['name'] for l in pasted_layers]
+        self.assertEqual(pasted_names[:3], ['海报标题', '圣诞树', '主体曲线'])
+        tree_layer = next(l for l in pasted_layers if l['name'] == '圣诞树')
+        self.assertFalse(bool(tree_layer.get('clipped')))
+        # 逐像素核验：树框四角完全透出原背景色、中心为不透明绿色树体
+        orig_w, _, orig_rgba = _decode_png_to_rgba(base64.b64decode(self.backend.render_preview_png(str(orig_hide), max_side=2048)['png_base64']))
+        after_w, _, after_rgba = _decode_png_to_rgba(base64.b64decode(self.backend.render_preview_png(str(paste_out), max_side=2048)['png_base64']))
+        c_idx = (290 * orig_w + 410) * 4
+        m_idx = (360 * after_w + 480) * 4
+        self.assertEqual(bytes(orig_rgba[c_idx:c_idx + 4]), bytes(after_rgba[c_idx:c_idx + 4]))
+        self.assertGreater(after_rgba[m_idx + 1], after_rgba[m_idx] + 40)
 
 
 if __name__ == '__main__':
