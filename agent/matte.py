@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import asdict
 from pathlib import Path
 import secrets
 import subprocess
@@ -10,8 +11,10 @@ import tempfile
 from .config import agent_home, resolve_user_path
 from .engine_backend import CanvasChanged, SRGB, canvas_identity, check_write, checkpoint_write, source_revision, staged_cli, write_scope
 from .layer_context import find_layer, walk_layers
-from .matte_review import Candidate, MatteRejected, choose, evaluate, inspect_mask, locally_acceptable
-from .milestone4_ops import _decode_png_to_rgba
+from .mask_compare import compare_alpha, compare_candidates
+from .matte_review import (Candidate, MatteRejected, can_combine, choose, covered, evaluate, inspect_mask,
+                           locally_acceptable, review_regions)
+from .milestone4_ops import _decode_png_to_rgba, _rgba_to_png_bytes
 
 
 NAME = '语义主体 · 可编辑蒙版'
@@ -40,13 +43,13 @@ def original_layer(layers, ref):
     return layers[i], [layer['id'] for layer in layers[start:i] if layer['visible']]
 
 
-def isolate(backend, source, info, layer, output):
+def isolate(backend, source, info, layer, output, *, remove_mask=True):
     steps = [('layer.select', {'layer': layer['id']})]
     for node in info['layers']:
         visible = node['id'] == layer['id']
         if visible != node['visible']:
             steps.append(('layer.setProps', {'layer': node['id'], 'visible': visible}))
-    if layer.get('hasMask'):
+    if remove_mask and layer.get('hasMask'):
         steps.append(('layer.layerMask.delete', {'layer': layer['id']}))
     steps.append(SRGB)
     backend.editor.edit(source, steps, output, options=['--metadata', 'none'])
@@ -105,6 +108,52 @@ def candidates_for(backend, root, original, args):
     return candidates, failures
 
 
+def combined_trials(backend, root, original, candidates, pair, failures, regions):
+    """只生成待评审方案。用原图颜色和两张同尺寸蒙版的透明度，绝不在旧结果上叠加。"""
+    by_name = {c.method: c.path for c in candidates}
+
+    def load(path):
+        checkpoint_write()
+        with path.open('rb') as stream:
+            header = stream.read(24)
+            if int.from_bytes(header[16:20], 'big') * int.from_bytes(header[20:24], 'big') > 2_000_000:
+                raise ValueError('超出全尺寸合并上限')
+            return _decode_png_to_rgba(header + stream.read())
+
+    try:
+        w, h, source = load(original)
+        masks = []
+        for name in pair:
+            mw, mh, pixels = load(by_name[name])
+            if (mw, mh) != (w, h):
+                raise ValueError('候选与原稿尺寸不同')
+            masks.append(pixels[3::4])
+        alpha = source[3::4]
+        for method, combine in [('union', max), ('intersection', min)]:
+            checkpoint_write()
+            source[3::4] = bytearray(map(min, alpha, map(combine, *masks)))
+            path = root / (method + '.png')
+            path.write_bytes(_rgba_to_png_bytes(w, h, source))
+            checkpoint_write()
+            preview = base64.b64decode(backend.render_preview_png(str(path), max_side=384)['png_base64'])
+            pw, ph, rgba = _decode_png_to_rgba(preview)
+            metrics = inspect_mask(pw, ph, rgba)
+            # 交集可能产生原先没有的断裂，并集也可能围成新孔洞。未能逐处复核时不予参选。
+            proposed = regions.copy()
+            for kind, x, y in metrics['focus']:
+                if not covered(proposed, pw, ph, x, y):
+                    proposed.append((kind, x, y))
+            if len(proposed) > 3:
+                failures.append({'method': method, 'error': '新增风险超过局部复核上限'})
+                continue
+            regions[:] = proposed
+            candidates.append(Candidate(method, path, preview, metrics))
+    except (CanvasChanged, InterruptedError):
+        raise
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        failures.append({'method': 'combine', 'error': str(exc) if isinstance(exc, ValueError) else type(exc).__name__})
+
+
 def apply_steps(layer, previous, mask, args):
     src = layer['id']
     steps = [('select.deselect', {})]
@@ -140,21 +189,32 @@ def read_result(before, after, source_id):
 
 
 def verify_render(backend, doc, info, layer, best):
-    # 有其他可见层时合成图的 alpha 不等于该层蒙版，只核实独立层与蒙版。
+    # 合成图会被不透明底图遮蔽。在临时分层副本上单独渲染新图层，保留蒙版。
     if any(n['visible'] and n['id'] != layer['id'] for n in info['layers']):
-        return None
-    actual = backend.render_preview_png(doc, max_side=384)
+        source = Path(doc) if doc else backend.export_live_canvas_copy()
+        if not source:
+            raise ValueError('未能导出分层副本检查落稿。')
+        try:
+            with tempfile.TemporaryDirectory(prefix='pyixia-verify-') as folder:
+                isolated = Path(folder) / 'masked.png'
+                isolate(backend, source, info, layer, isolated, remove_mask=False)
+                actual = backend.render_preview_png(str(isolated), max_side=384)
+        finally:
+            if not doc:
+                source.unlink(missing_ok=True)
+    else:
+        actual = backend.render_preview_png(doc, max_side=384)
     w, h, rendered = _decode_png_to_rgba(base64.b64decode(actual['png_base64']))
     pw, ph, expected = _decode_png_to_rgba(best.preview)
     if (pw, ph) != (w, h):
         raise ValueError('落稿预览与候选尺寸不一致。')
-    union = intersection = 0
-    for a, b in zip(rendered[3::4], expected[3::4]):
-        union += a >= 128 or b >= 128
-        intersection += a >= 128 and b >= 128
-    iou = intersection / max(1, union)
+    iou, differences = compare_alpha(w, h, expected[3::4], rendered[3::4], ('candidate', 'render'))
     if iou < 0.96:
         raise ValueError('实际渲染与所选蒙版不一致，可能发生了偏移。')
+    if differences:
+        spot = differences[0]
+        kind = '丢失前景' if spot.foreground == 'candidate' else '多出前景'
+        raise ValueError(f'落稿局部与候选不一致，预览坐标 ({spot.x}, {spot.y}) 附近{kind}。')
     return round(iou, 4)
 
 
@@ -180,25 +240,52 @@ def run(backend, args, client, endpoint, usage):
         with staged_cli():
             candidates, failures = candidates_for(backend, root, original, args)
         checkpoint_write()
+        differences, pair = compare_candidates(candidates, checkpoint_write)
+        preview = candidates[0].preview
+        w, h = int.from_bytes(preview[16:20], 'big'), int.from_bytes(preview[20:24], 'big')
+        regions = review_regions(candidates, w, h, differences)
+        combined = None
+        if (endpoint is not None and pair and len(candidates) <= 3
+                and can_combine(pair, differences, regions, w, h)):
+            count = len(candidates)
+            with staged_cli():
+                combined_trials(backend, root, original, candidates, pair, failures, regions)
+            if len(candidates) > count:
+                combined = pair
+        checkpoint_write()
+        review = {'verified': False, 'regions': regions, 'combined_from': combined,
+                  'differences': [asdict(d) for d in differences[:6]],
+                  'retried_unrefined': any(c.method.endswith('_raw') for c in candidates),
+                  'candidates': {c.method: c.metrics for c in candidates}, 'votes': None, 'failed': failures}
         votes = None
         if endpoint is not None:
-            src = base64.b64decode(backend.render_preview_png(str(original), max_side=384)['png_base64'])
+            with staged_cli():
+                src = base64.b64decode(backend.render_preview_png(str(original), max_side=384)['png_base64'])
             checkpoint_write()
             scope = write_scope.get()
             try:
-                votes = evaluate(client, endpoint, usage, src, candidates,
+                votes = evaluate(client, endpoint, usage, src, candidates, regions=regions,
                                  cancel_event=scope.control if scope else None)
+                review['votes'] = votes
             except ValueError as exc:
-                raise MatteRejected(f'无法核实视觉评审，未提交蒙版。{exc}') from exc
+                raise MatteRejected(f'无法核实视觉评审，未提交蒙版。{exc}', report=review) from exc
             checkpoint_write()
             if scope and scope.cost_limit and scope.cost_limit():
                 raise ValueError('视觉评审后已达费用上限，未写入稿件。')
         try:
             best = choose(candidates, votes)
         except MatteRejected as exc:
-            if not any(c.method == 'isnet' for c in candidates):
-                raise MatteRejected(f'{exc} 可运行 app/安装本地抠图.command 启用独立分割模型。') from exc
-            raise
+            hint = '' if any(c.method == 'isnet' for c in candidates) else ' 可运行 app/安装本地抠图.command 启用独立分割模型。'
+            raise MatteRejected(f'{exc}{hint}', report=review) from exc
+        review.update(selected=best.method, semantic=votes is not None)
+
+        def validate(path, info):
+            try:
+                new = read_result(before, info, layer['id'])
+                return new, verify_render(backend, path, info, new, best)
+            except ValueError as exc:
+                raise MatteRejected(f'落稿验收未通过。{exc}', report=review) from exc
+
         steps = apply_steps(layer, previous, best.path, args)
         checkpoint_write()
         if live:
@@ -208,8 +295,7 @@ def run(backend, args, client, endpoint, usage):
             result = backend.execute_commands(steps, snapshot_label='主体抠图')
             try:
                 after = backend.inspect(None)
-                new = read_result(before, after, layer['id'])
-                overlap = verify_render(backend, None, after, new, best)
+                new, overlap = validate(None, after)
             except (ValueError, RuntimeError, OSError):
                 backend.undo_snapshot(result['snapshot_id'])
                 raise
@@ -226,8 +312,7 @@ def run(backend, args, client, endpoint, usage):
                     raise CanvasChanged('分析期间原稿已变更，已放弃候选。')
                 backend.editor.edit(source, steps, staged)
                 info = backend.inspect(str(staged))
-                new = read_result(before, info, layer['id'])
-                overlap = verify_render(backend, str(staged), info, new, best)
+                new, overlap = validate(str(staged), info)
                 return {'new': new, 'overlap': overlap}
 
             result = backend.edit_disk_file(dest, '主体抠图', write)
@@ -240,9 +325,11 @@ def run(backend, args, client, endpoint, usage):
             notes.append('本次未使用 IS-Net。可运行 app/安装本地抠图.command 安装或修复。')
         if args.get('decontaminate') and layer['kind'].lower() != 'pixel':
             notes.append('保留智能对象，未修改边缘像素颜色。')
-        review = {'verified': True, 'render_iou': overlap, 'selected': best.method, 'semantic': votes is not None,
-                  'retried_unrefined': any(c.method.endswith('_raw') for c in candidates),
-                  'candidates': {c.method: c.metrics for c in candidates}, 'votes': votes, 'failed': failures}
+        if votes is None and differences:
+            notes.append('候选轮廓存在局部分歧，请对照原图检查主体缺损或背景残留。')
+        if votes is None and any(kind == 'soft' for kind, _, _ in best.metrics['focus']):
+            notes.append('所选蒙版有成片半透明区域，请检查主体是否变淡或仍有背景。')
+        review.update(verified=True, render_iou=overlap)
         return {'mode': result['mode'], 'snapshot_id': result.get('snapshot_id'), 'output': result.get('output'),
                 'target': args['target'], 'source_layer_id': layer['id'], 'layer_id': new['id'],
                 'layer_name': NAME, 'editable_mask_preserved': True, 'matte_review': review,

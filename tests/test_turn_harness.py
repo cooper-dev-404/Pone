@@ -42,6 +42,89 @@ def check_history(test, messages):
 
 
 class MatteQuality(unittest.TestCase):
+    def test_missing_tail_without_holes_needs_review_and_blocks_render(self):
+        import base64
+        from agent.mask_compare import compare_candidates, compare_alpha
+        from agent.matte import verify_render
+        from agent.matte_review import Candidate, choose, evaluate, inspect_mask, review_regions
+        from agent.milestone4_ops import _rgba_to_png_bytes
+
+        def mask(method, tail):
+            rgba = bytearray(128*96*4)
+            for y in range(10, 82):
+                last = 92 + (tail if 60 <= y < 67 else 0)
+                rgba[(y*128+16)*4+3:(y*128+last)*4:4] = bytes([255])*(last-16)
+            png = _rgba_to_png_bytes(128, 96, rgba)
+            return Candidate(method, Path(method), png, inspect_mask(128, 96, rgba)), rgba[3::4]
+
+        full, a = mask('subject', 22)
+        short, b = mask('background', 0)
+        fringe, _ = mask('isnet', 21)
+        self.assertFalse(short.metrics['issues'] or full.metrics['issues'])
+        self.assertGreater(compare_alpha(128, 96, a, b, ('a', 'b'))[0], .97)
+        diffs, pair = compare_candidates([full, short], lambda: None)
+        self.assertIsNone(pair)
+        self.assertEqual(review_regions([full, short], 128, 96, diffs), [('difference', 102, 63)])
+        self.assertEqual(compare_candidates([full, fringe], lambda: None), ([], None))
+        with self.assertRaisesRegex(ValueError, '尺寸'):
+            compare_alpha(128, 96, a, b[:-1], ('a', 'b'))
+        client = Mock()
+        yes = {'id': 'subject', 'score': 80, 'complete': True, 'clean': True, 'regions': ['intact'], 'reason': '完整'}
+        no = {**yes, 'id': 'background', 'score': 99, 'regions': ['damage']}
+        client.chat.return_value = ChatTurnResult(content=json.dumps([yes, no]))
+        votes = evaluate(client, None, None, full.preview, [full, short])
+        self.assertIs(choose([full, short], votes), full)
+        self.assertIn('轮廓分歧', client.chat.call_args.kwargs['messages'][0]['content'][0]['text'])
+        backend = Mock()
+        for expected, actual, reason in [(full, short, '丢失前景'), (short, full, '多出前景')]:
+            backend.render_preview_png.return_value = {'png_base64': base64.b64encode(actual.preview)}
+            with self.assertRaisesRegex(ValueError, reason):
+                verify_render(backend, None, {'layers': []}, {'id': 7}, expected)
+
+    def test_shared_soft_patch_reviewed_without_penalizing_feathering(self):
+        from agent.matte_review import Candidate, choose, evaluate, inspect_mask
+        from agent.milestone4_ops import _rgba_to_png_bytes
+
+        pixels = bytearray(100*80*4)
+        for y in range(10, 70):
+            pixels[(100*y+10)*4+3:(100*y+90)*4:4] = bytes([96]+[255]*78+[96])
+        self.assertEqual(inspect_mask(100, 80, pixels)['focus'], [])
+        for y in range(10, 22):
+            pixels[(100*y+52)*4+3:(100*y+64)*4:4] = bytes([98])*12
+        metrics = inspect_mask(100, 80, pixels)
+        self.assertEqual(metrics['focus'], [('soft', 57, 15)])
+        png = _rgba_to_png_bytes(100, 80, pixels)
+        candidates = [Candidate(k, Path(k), png, metrics) for k in ('subject', 'isnet')]
+        self.assertIs(choose(candidates, None), candidates[1])
+        client = Mock()
+        rows = [{'id': c.method, 'complete': True, 'clean': True, 'score': 98,
+                 'reason': '未核实透明处'} for c in candidates]
+        client.chat.return_value = ChatTurnResult(content=json.dumps(rows))
+        votes = evaluate(client, None, None, png, candidates)
+        self.assertIn('成片半透明', client.chat.call_args.kwargs['messages'][0]['content'][0]['text'])
+        with self.assertRaisesRegex(ValueError, '局部检查'):
+            choose(candidates, votes)
+
+    def test_combined_trial_cancellation_and_size_limit(self):
+        from agent.matte import combined_trials
+        from agent.matte_review import Candidate
+        from agent.milestone4_ops import _rgba_to_png_bytes
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'original.png'
+            source.write_bytes(_rgba_to_png_bytes(10, 10, bytearray(400)))
+            candidates = [Candidate(key, source, b'', {}) for key in ('a', 'b')]
+            failures = []
+            with patch('agent.matte.checkpoint_write', side_effect=[None, InterruptedError()]):
+                with self.assertRaises(InterruptedError):
+                    combined_trials(Mock(), root, source, candidates, ('a', 'b'), failures, [])
+            self.assertEqual(failures, [])
+            source.write_bytes(source.read_bytes()[:16] + (2001).to_bytes(4, 'big') + (1000).to_bytes(4, 'big'))
+            combined_trials(Mock(), root, source, candidates, ('a', 'b'), failures, [])
+            self.assertIn('上限', failures[0]['error'])
+            self.assertEqual(len(candidates), 2)
+
     def test_paired_holes_and_detached_tail_fail_closed(self):
         from agent.matte_review import Candidate, choose, inspect_mask
 
@@ -659,7 +742,8 @@ class DeliveryRecovery(unittest.TestCase):
 
     def test_rejected_matte_cannot_retry_by_switching_modes_or_export(self):
         from agent.matte_review import MatteRejected
-        self.registry.call.side_effect = MatteRejected('关键部位缺损')
+        report = {'verified': False, 'regions': [['difference', 81, 62]]}
+        self.registry.call.side_effect = MatteRejected('关键部位缺损', report=report)
         self.planner.chat.side_effect = [
             batch(call('semantic_matte', {'target': 'subject', 'visual_review': True})),
             batch(call('semantic_matte', {'target': 'remove_background', 'visual_review': False}), self.export),
@@ -670,6 +754,7 @@ class DeliveryRecovery(unittest.TestCase):
         self.assertEqual(out['stop_reason'], 'needs_review')
         self.assertTrue(out['tool_trace'][1]['blocked'])
         self.assertTrue(out['tool_trace'][2]['deferred'])
+        self.assertEqual(out['tool_trace'][0]['matte_review'], report)
         self.registry.call.assert_called_once()
 
     def test_matte_requires_verified_result_and_blocks_repeat(self):

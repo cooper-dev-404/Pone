@@ -594,7 +594,7 @@ class DesignToolRegistry:
         if not self.config.require_approval_for_destructive:
             return False, ''
         if name == 'semantic_matte' and args.get('visual_review') and args.get('target') != 'sky':
-            return True, '视觉验收会向已配置的视觉模型发送原图层（含蒙版遮挡部分）和候选缩略图，可能产生费用。'
+            return True, '视觉验收会向已配置的视觉模型发送原图层（含蒙版遮挡部分）和候选缩略图（含局部放大及可能的合并方案），可能产生费用。'
         if spec.risk == 'confirm_required':
             return True, f'工具 {name} 涉及外部付费生成或高风险写操作，请确认执行。'
         if self.uses_image_api(name, args):

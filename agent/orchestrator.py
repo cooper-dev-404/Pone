@@ -47,7 +47,7 @@ STATIC_SYSTEM_PROMPT_HEADER = """你是「P一下 AI 设计助手」，内置在
    - 若画布已有选区，调 `retouch_region` 或 `generative_fill` 可省略 `rect` 直接复用选区。
    - 常见排版直接用常驻高阶工具一步完成：画布加高/改尺寸用 `resize_canvas`（自动无缝延展底层背景），改标题/加粗/居中用 `edit_text_layer(size_px, bold, align="center")`，新增副标题/祝福语用 `create_text_layer(text, position="bottom", size_px=26)`，**严禁绕路多次调 `command_search` 和 `command_batch` 猜底层命令**。
    - 磁盘稿另存成功后，后续编辑、读稿、撤销及导出默认使用新稿，省略 document_path 和 sources 即可。只有明确要操作其他文件时才传路径。
-   - 抠图或重新抠图只调用一次 semantic_matte，目标 subject 或 remove_background。工具从原图层比较候选，失败不要在旧蒙版上叠加。用户要求视觉验收或希望重抠缺损的主体时，如已配置视觉模型可申请 visual_review=true。只有 matte_review.semantic 为真才能声称经过视觉验收。未安装本地分割模型且结果不佳时，可提示运行 app/安装本地抠图.command。
+   - 抠图或重新抠图只调用一次 semantic_matte，目标 subject 或 remove_background。工具从原图层比较候选，失败不要在旧蒙版上叠加。用户要求视觉验收或希望重抠缺损的主体时，如已配置视觉模型可申请 visual_review=true。只有 matte_review.verified 和 matte_review.semantic 同时为真才能声称通过视觉验收。存在 differences 但未做视觉验收时，提示复查有分歧的区域，不能据此断言缺损或背景残留。未安装本地分割模型且结果不佳时，可提示运行 app/安装本地抠图.command。
    - 互不依赖的操作可合并到同一步。依赖前一步成功的操作应先检查结果，失败时不要继续改原稿。
    - 写入失败或 verification_warnings 非空时先查明原因。按 layer_id 修正原文字层并核对回读，不能重复创建。若因找不到图层而更换引用重试，edit_text_layer 的 retry_of 填原失败调用的 ID。因未通过校验而暂停的 batch_export 需在修正后重新调用。未收到交付目录时不能声称已导出。
 3. **分层换主体与生图防循环**：
@@ -990,6 +990,8 @@ class AgentOrchestrator:
                         tool_name, str(err), args=parsed_args, layer_names=session.last_layer_names,
                         required_params=list(spec.input_schema.get('required') or []) if spec else None,
                     )
+                    if isinstance(err, MatteRejected) and err.report:
+                        failure['matte_review'] = err.report
                     if tool_name == 'edit_text_layer':
                         failure['failed_call_id'] = tc['id']
                     record(failure)

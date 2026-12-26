@@ -679,6 +679,76 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(doc.read_bytes(), original)
         self.assertFalse(self.backend.list_snapshots(str(doc)))
 
+    def test_matte_complementary_masks_reviewed_once_and_verified_over_background(self):
+        from unittest.mock import Mock, patch
+        from agent.engine_backend import SRGB
+        from agent.matte_review import Candidate, inspect_mask, MatteRejected
+        from agent.milestone4_ops import _decode_png_to_rgba, _rgba_to_png_bytes
+        from agent.model_client import ChatTurnResult
+
+        source = self.tmp / '原片.png'
+        rgb = bytearray([20, 90, 220, 255] * (128*96))
+        source.write_bytes(_rgba_to_png_bytes(128, 96, rgb))
+        doc = self.tmp / '带底图.pcraft'
+        self.backend.editor.edit(source, [SRGB, ('layer.duplicate', {'name': '主体'})], doc)
+        original = doc.read_bytes()
+        layers = self.backend.inspect(str(doc))['layers']
+        self.assertTrue(len(layers) == 2 and all(n['visible'] for n in layers))
+
+        def trials(backend, root, original, args):
+            result = []
+            for method in ('subject', 'background'):
+                pixels = rgb.copy()
+                for y in range(96):
+                    for x in range(128):
+                        body = 16 <= x < 92 and 10 <= y < 82
+                        ear = 23 <= x < 33 and 1 <= y < 10
+                        tail = 92 <= x < 114 and 60 <= y < 67
+                        if not (body or (ear if method == 'subject' else tail)):
+                            pixels[(128*y+x)*4+3] = 0
+                path = root / (method + '.png')
+                png = _rgba_to_png_bytes(128, 96, pixels)
+                path.write_bytes(png)
+                result.append(Candidate(method, path, png, inspect_mask(128, 96, pixels)))
+            return result, []
+
+        registry = self.runtime.registry
+        registry.config.vision.api_key = 'mock'
+        client = Mock()
+        args = {'document_path': str(doc), 'layer': layers[0]['id'], 'target': 'subject'}
+        rows = [{'id': key, 'complete': True, 'clean': True, 'score': 99,
+                 'reason': '缺损', 'regions': ['damage', 'damage']}
+                for key in ['subject', 'background', 'union', 'intersection']]
+        with patch.object(registry, 'model_client', client), patch('agent.matte.candidates_for', side_effect=trials):
+            local = registry.call('semantic_matte', args)
+            self.assertIsNone(local['matte_review']['combined_from'])
+            self.assertEqual(len(local['matte_review']['candidates']), 2)
+            client.chat.assert_not_called()
+            self.backend.undo_snapshot(local['snapshot_id'])
+            client.chat.return_value = ChatTurnResult(content=json.dumps(rows))
+            with self.assertRaises(MatteRejected) as rejected:
+                registry.call('semantic_matte', {**args, 'visual_review': True})
+            self.assertEqual(len(rejected.exception.report['regions']), 2)
+            self.assertEqual(doc.read_bytes(), original)
+            client.chat.assert_called_once()
+            client.chat.reset_mock()
+            rows[2].update(score=83, regions=['intact', 'intact'], reason='保留耳朵和尾巴')
+            client.chat.return_value = ChatTurnResult(content=json.dumps(rows))
+            result = registry.call('semantic_matte', {**args, 'visual_review': True})
+        client.chat.assert_called_once()
+        review = result['matte_review']
+        self.assertEqual(review['selected'], 'union')
+        self.assertEqual(review['render_iou'], 1)
+        self.assertEqual(tuple(review['combined_from']), ('subject', 'background'))
+        self.assertEqual(len(review['differences']), 2)
+        self.assertTrue(self.backend.inspect(str(doc))['layers'][-1]['visible'])
+        check = self.tmp / '落稿.png'
+        self.backend.editor.edit(doc, [('layer.setProps', {'layer': layers[-1]['id'], 'visible': False})], check)
+        _, _, pixels = _decode_png_to_rgba(check.read_bytes())
+        self.assertEqual(sum(a == 255 for a in pixels[3::4]), 76*72 + 10*9 + 22*7)
+        self.backend.undo_snapshot(result['snapshot_id'])
+        self.assertEqual(doc.read_bytes(), original)
+
     def test_matte_semantic_rejection_never_commits(self):
         from unittest.mock import Mock, patch
         from agent.model_client import ChatTurnResult, UsageStats
