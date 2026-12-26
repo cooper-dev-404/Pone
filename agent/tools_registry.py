@@ -243,6 +243,35 @@ def _safe_insert_anchor_layer(layers: list[dict[str, Any]]) -> Any:
     return top_layers[idx]['id']
 
 
+def _normalize_transform_params(raw: dict[str, Any]) -> dict[str, Any]:
+    """规范化 edit.transform 参数：自动将倍率(如 0.85/1.15)转为 PhotoCraft 百分比(85/115)，防图层坍缩消失。"""
+    tx = dict(raw)
+    # 兼容别名 scale / scale_x / scale_y
+    if 'scale' in tx:
+        sc = tx.pop('scale')
+        tx.setdefault('scaleX', sc)
+        tx.setdefault('scaleY', sc)
+    if 'scale_x' in tx and 'scaleX' not in tx:
+        tx['scaleX'] = tx.pop('scale_x')
+    if 'scale_y' in tx and 'scaleY' not in tx:
+        tx['scaleY'] = tx.pop('scale_y')
+
+    for key in ('scaleX', 'scaleY'):
+        if key in tx and tx[key] is not None:
+            val = float(tx[key])
+            sign = -1.0 if val < 0 else 1.0
+            mag = abs(val)
+            # LLM 常传倍率(如 0.8 / 1.15)，但 PhotoCraft edit.transform 单位为百分比(100=原尺寸)
+            if 0.0 < mag <= 5.0:
+                mag *= 100.0
+            mag = max(10.0, min(500.0, mag))
+            tx[key] = round(sign * mag, 2)
+
+    tx.setdefault('reference', 'center')
+    tx.setdefault('target', 'pixels')
+    return tx
+
+
 def _corner_magic_wand_cutout_commands(
     cx: float,
     cy: float,
@@ -423,7 +452,12 @@ class DesignToolRegistry:
         clean = [str(v).strip() for v in variants if str(v).strip()]
         if not clean or active not in clean:
             raise ValueError('无效的候选版本列表或目标版本名称。')
-        commands = [('layer.setProps', {'layer': name, 'visible': name == active}) for name in clean]
+        layers = self.backend.inspect(document_path).get('layers') or []
+        commands = []
+        for name in clean:
+            entry = _find_layer_entry(layers, name)
+            target_ref = entry['id'] if (entry and entry.get('id') is not None) else name
+            commands.append(('layer.setProps', {'layer': target_ref, 'visible': name == active}))
         exec_res = self.backend.execute_commands(
             commands,
             document_path=document_path,
@@ -668,11 +702,11 @@ class DesignToolRegistry:
                     'transform': {
                         'type': 'object',
                         'properties': {
-                            'dx': {'type': 'number'},
-                            'dy': {'type': 'number'},
-                            'scaleX': {'type': 'number'},
-                            'scaleY': {'type': 'number'},
-                            'rotate': {'type': 'number'},
+                            'dx': {'type': 'number', 'description': '水平位移像素（右正左负）。'},
+                            'dy': {'type': 'number', 'description': '垂直位移像素（下正上负）。'},
+                            'scaleX': {'type': 'number', 'description': '水平缩放百分比（100=原尺寸，如放大15%传115，缩小15%传85；传0.1~5.0倍率会自动×100换算）。'},
+                            'scaleY': {'type': 'number', 'description': '垂直缩放百分比（100=原尺寸，如放大15%传115，缩小15%传85；传0.1~5.0倍率会自动×100换算）。'},
+                            'rotate': {'type': 'number', 'description': '旋转角度（度）。'},
                         },
                     },
                 },
@@ -1000,12 +1034,12 @@ class DesignToolRegistry:
 
         self._add(ToolSpec(
             name='snapshot_undo',
-            description='查看本次会话的操作快照列表，或一键回退到指定快照（或上一步修改前状态）。',
+            description='查看本次会话的操作快照列表，或一键回退画布。重要：每个写工具返回的 snapshot_id 都是「该工具执行之前」的画布状态；若只需撤销刚才最近一步修改，请直接省略 snapshot_id（切勿传入更早步骤的 snapshot_id，否则会把更早完成的图层一并撤销）。',
             input_schema={
                 'type': 'object',
                 'properties': {
                     'action': {'type': 'string', 'enum': ['list', 'undo'], 'description': 'list 查看快照，undo 回退。'},
-                    'snapshot_id': {'type': 'string', 'description': '可选，undo 时指定回退目标快照 ID；省略则回退最近一步。'},
+                    'snapshot_id': {'type': 'string', 'description': '可选，指定回退到该快照记录的「执行前」状态；仅撤销上一步时请务必省略此参数。'},
                 },
                 'required': ['action'],
                 'additionalProperties': False,
@@ -1226,9 +1260,21 @@ class DesignToolRegistry:
         }
 
     def _set_layer_props(self, args: dict[str, Any]) -> dict[str, Any]:
+        doc_path = args.get('document_path')
         layer = args['layer']
-        commands: list[tuple[str, dict[str, Any]]] = [('layer.select', {'layer': layer})]
-        props: dict[str, Any] = {'layer': layer}
+        resolved_ref: Any = layer
+        try:
+            pre_info = self.backend.inspect(doc_path)
+            entry = _find_layer_entry(pre_info.get('layers') or [], layer)
+            if entry is not None and entry.get('id') is not None:
+                resolved_ref = entry['id']
+        except Exception:
+            pass
+
+        commands: list[tuple[str, dict[str, Any]]] = [('layer.select', {'layer': resolved_ref})]
+        props: dict[str, Any] = {}
+        if isinstance(resolved_ref, int):
+            props['layer'] = resolved_ref
         if 'name' in args:
             props['name'] = str(args['name'])
         if 'visible' in args:
@@ -1238,22 +1284,40 @@ class DesignToolRegistry:
             props['opacity'] = op / 100.0 if op > 1.0 else op
         if 'blend' in args:
             props['blend'] = str(args['blend'])
-        if len(props) > 1:
+        if any(k != 'layer' for k in props):
             commands.append(('layer.setProps', props))
+        norm_tx: dict[str, Any] | None = None
         if isinstance(args.get('transform'), dict) and args['transform']:
-            commands.append(('edit.transform', dict(args['transform'])))
+            norm_tx = _normalize_transform_params(args['transform'])
+            commands.append(('channel.target.composite', {}))
+            commands.append(('edit.transform', norm_tx))
         exec_res = self.backend.execute_commands(
             commands,
-            document_path=args.get('document_path'),
+            document_path=doc_path,
             output_path=args.get('output_path'),
             snapshot_label=f'修改图层属性 {layer}',
         )
-        return {
+        out: dict[str, Any] = {
             'mode': exec_res['mode'],
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
             'steps_executed': len(commands),
         }
+        if norm_tx is not None:
+            out['applied_transform'] = norm_tx
+        try:
+            after_info = self.backend.inspect(args.get('output_path') or doc_path)
+            lookup_key = args.get('name') if 'name' in args else resolved_ref
+            after_entry = _find_layer_entry(after_info.get('layers') or [], lookup_key)
+            if after_entry is not None:
+                if isinstance(after_entry.get('bounds'), list):
+                    out['layer_bounds'] = after_entry['bounds']
+                out['layer_visible'] = after_entry.get('visible')
+            if after_info.get('width') and after_info.get('height'):
+                out['canvas_size'] = [int(after_info['width']), int(after_info['height'])]
+        except Exception:
+            pass
+        return out
 
     def _apply_preset_action(self, args: dict[str, Any]) -> dict[str, Any]:
         presets = self.backend.list_presets()['actions']
@@ -1453,10 +1517,20 @@ class DesignToolRegistry:
         layer_name = _unique_layer_name(raw_name, existing_names)
 
         raw_rect = args.get('rect')
+        hide_entry = _find_layer_entry(layers, args['hide_layer']) if args.get('hide_layer') is not None else None
         if isinstance(raw_rect, list) and len(raw_rect) == 4:
             rx, ry, rw, rh = [int(v) for v in raw_rect]
             if rw <= 0 or rh <= 0:
                 raise ValueError('rect 宽高必须大于 0。')
+        elif (
+            hide_entry is not None
+            and isinstance(hide_entry.get('bounds'), list)
+            and len(hide_entry['bounds']) == 4
+            and hide_entry['bounds'][2] >= 64
+            and hide_entry['bounds'][3] >= 64
+            and (hide_entry['bounds'][2] < doc_w * 0.92 or hide_entry['bounds'][3] < doc_h * 0.92)
+        ):
+            rx, ry, rw, rh = [int(v) for v in hide_entry['bounds']]
         else:
             target_side = max(120, round(min(doc_w, doc_h) * 0.68))
             rw, rh = target_side, target_side
@@ -1470,7 +1544,10 @@ class DesignToolRegistry:
         img_bytes = self.model_client.generate_image(t2i_prompt, size=size)
         gw, gh = _probe_image_size(img_bytes)
         if 'scale' in args and args['scale'] is not None:
-            ratio = max(0.05, min(2.5, float(args['scale']) / 100.0))
+            sc_val = float(args['scale'])
+            if 0.0 < sc_val <= 5.0:
+                sc_val *= 100.0
+            ratio = max(0.05, min(2.5, sc_val / 100.0))
         else:
             ratio = min(rw / gw, rh / gh) if want_cutout else max(rw / gw, rh / gh)
         pw = max(32, min(doc_w, round(gw * ratio)))
@@ -1492,10 +1569,8 @@ class DesignToolRegistry:
         asset_path.write_bytes(rgba_png)
 
         commands: list[tuple[str, dict[str, Any]]] = []
-        if args.get('hide_layer') is not None:
-            hide_entry = _find_layer_entry(layers, args['hide_layer'])
-            if hide_entry is not None and hide_entry.get('id') is not None:
-                commands.append(('layer.setProps', {'layer': hide_entry['id'], 'visible': False}))
+        if hide_entry is not None and hide_entry.get('id') is not None:
+            commands.append(('layer.setProps', {'layer': hide_entry['id'], 'visible': False}))
         anchor_id = _safe_insert_anchor_layer(layers)
         if anchor_id is not None:
             commands.append(('layer.select', {'layer': anchor_id}))
@@ -1533,10 +1608,12 @@ class DesignToolRegistry:
             'snapshot_id': exec_res.get('snapshot_id'),
             'layer_name': layer_name,
             'layer_bounds': layer_bounds or [round(cx - pw / 2.0), round(cy - ph / 2.0), pw, ph],
+            'canvas_size': [doc_w, doc_h],
             'auto_cutout': want_cutout,
             'cutout_mode': matte_meta['cutout_mode'],
             'fg_ratio': matte_meta['fg_ratio'],
             'non_destructive': True,
+            'tip': '新主体已精确居中缩放并抠好透明底；若仅需微调，set_layer_props.transform.scaleX/scaleY 单位为百分比(100=原尺寸)。注意 snapshot_id 是置入前快照。',
         }
 
     def _generative_fill(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -2146,5 +2223,21 @@ class DesignToolRegistry:
         if action == 'list':
             return {'snapshots': self.backend.list_snapshots()}
         if action == 'undo':
-            return self.backend.undo_snapshot(args.get('snapshot_id'))
+            res = self.backend.undo_snapshot(args.get('snapshot_id'))
+            try:
+                doc_ref = res.get('restored_path') if res.get('mode') == 'headless' else None
+                after = self.backend.inspect(doc_ref)
+                res['current_layers'] = [
+                    {
+                        'id': l.get('id'),
+                        'name': l.get('name'),
+                        'visible': l.get('visible'),
+                        'bounds': l.get('bounds'),
+                    }
+                    for l in (after.get('layers') or [])[:30]
+                    if isinstance(l, dict)
+                ]
+            except Exception:
+                pass
+            return res
         raise ValueError(f'未知快照动作：{action}')

@@ -547,6 +547,7 @@ class EngineBackend:
                 'snapshot_id': s.snapshot_id,
                 'created_at': s.created_at,
                 'label': s.label,
+                'state_description': f'执行「{s.label}」之前的画布状态',
                 'mode': s.mode,
                 'source_path': s.source_path,
                 'backup_path': s.backup_path,
@@ -562,10 +563,12 @@ class EngineBackend:
                 return {'restored': True, 'mode': 'bridge', 'result': res}
             raise ValueError('当前会话没有可回退的快照。')
         target: SnapshotRecord | None = None
+        target_idx = len(self._snapshots) - 1
         if snapshot_id:
-            for item in reversed(self._snapshots):
-                if item.snapshot_id == snapshot_id:
-                    target = item
+            for idx in range(len(self._snapshots) - 1, -1, -1):
+                if self._snapshots[idx].snapshot_id == snapshot_id:
+                    target = self._snapshots[idx]
+                    target_idx = idx
                     break
             if target is None:
                 raise ValueError(f'未找到快照：{snapshot_id}')
@@ -580,14 +583,14 @@ class EngineBackend:
                         'command': 'history.selectSnapshot',
                         'params': {'snapshot': target.engine_snapshot_id},
                     })
-                    if target in self._snapshots:
-                        self._snapshots.remove(target)
+                    del self._snapshots[target_idx:]
                     return {
                         'restored': True,
                         'mode': 'bridge',
                         'atomic_snapshot': True,
                         'snapshot_id': target.snapshot_id,
                         'label': target.label,
+                        'restored_to': f'执行「{target.label}」之前的画布状态',
                     }
                 except Exception:
                     pass
@@ -597,9 +600,14 @@ class EngineBackend:
                     self._bridge.call('engine.execute', {'command': 'history.undo', 'params': {}})
                 except BridgeError:
                     break
-            if target in self._snapshots:
-                self._snapshots.remove(target)
-            return {'restored': True, 'mode': 'bridge', 'snapshot_id': target.snapshot_id, 'label': target.label}
+            del self._snapshots[target_idx:]
+            return {
+                'restored': True,
+                'mode': 'bridge',
+                'snapshot_id': target.snapshot_id,
+                'label': target.label,
+                'restored_to': f'执行「{target.label}」之前的画布状态',
+            }
 
         if not target.backup_path or not Path(target.backup_path).is_file():
             raise RuntimeError(f'快照备份文件不存在：{target.backup_path}')
@@ -607,11 +615,13 @@ class EngineBackend:
         temp = dest.with_name(f'.restore-{dest.name}')
         shutil.copy2(target.backup_path, temp)
         temp.replace(dest)
+        del self._snapshots[target_idx:]
         return {
             'restored': True,
             'mode': 'headless',
             'snapshot_id': target.snapshot_id,
             'label': target.label,
+            'restored_to': f'执行「{target.label}」之前的画布状态',
             'restored_path': str(dest),
         }
 

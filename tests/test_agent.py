@@ -1944,6 +1944,56 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(bytes(orig_rgba[c_idx:c_idx + 4]), bytes(after_rgba[c_idx:c_idx + 4]))
         self.assertGreater(after_rgba[m_idx + 1], after_rgba[m_idx] + 40)
 
+        # 7. 真实 PhotoCraft 引擎复现：set_layer_props 传入倍率 scaleX=1.15/0.85 自动转为百分比(115%/85%)不坍缩 + snapshot_undo 返回回退后真实图层
+        tx_doc = self.tmp / 'transform_and_undo.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', tx_doc)
+        rt_tx = AgentRuntime(AgentConfig(), backend=EngineBackend(cli_binary=find_photocraft_cli()))
+        rt_tx.model_client = StubImageClient()  # type: ignore[assignment]
+        rt_tx.registry.model_client = rt_tx.model_client
+
+        p_res = rt_tx.registry.call('place_generated_layer', {
+            'document_path': str(tx_doc),
+            'prompt': '一棵圣诞树',
+            'layer_name': '圣诞树',
+            'hide_layer': '商品原图',
+            'remove_background': True,
+        })
+        orig_bw, orig_bh = p_res['layer_bounds'][2], p_res['layer_bounds'][3]
+        self.assertGreater(orig_bw, 100)
+
+        # 模拟 LLM 误传倍率 1.15（旧版会按 1.15% 缩成 4x4 消失）
+        t_res = rt_tx.registry.call('set_layer_props', {
+            'document_path': str(tx_doc),
+            'layer': '圣诞树',
+            'transform': {'dx': 10, 'dy': 20, 'scaleX': 1.15, 'scaleY': 1.15},
+        })
+        self.assertEqual(t_res['applied_transform']['scaleX'], 115.0)
+        self.assertEqual(t_res['applied_transform']['scaleY'], 115.0)
+        self.assertEqual(t_res['applied_transform']['reference'], 'center')
+        self.assertGreater(t_res['layer_bounds'][2], orig_bw)
+        self.assertGreater(t_res['layer_bounds'][3], orig_bh)
+
+        # 模拟 LLM 传 scale=0.85
+        t_res2 = rt_tx.registry.call('set_layer_props', {
+            'document_path': str(tx_doc),
+            'layer': '圣诞树',
+            'transform': {'scale': 0.85},
+        })
+        self.assertEqual(t_res2['applied_transform']['scaleX'], 85.0)
+        self.assertGreater(t_res2['layer_bounds'][2], 100)
+
+        # 省略 snapshot_id 撤销最近一步（只撤 scale=0.85，圣诞树仍在且返回真实 current_layers）
+        u1 = rt_tx.registry.call('snapshot_undo', {'action': 'undo'})
+        self.assertTrue(u1['restored'])
+        self.assertIn('执行「', u1['restored_to'])
+        u1_names = [l['name'] for l in u1['current_layers']]
+        self.assertIn('圣诞树', u1_names)
+        # 撤销到 place_generated_layer 之前：圣诞树消失、商品原图恢复可见
+        u2 = rt_tx.registry.call('snapshot_undo', {'action': 'undo', 'snapshot_id': p_res['snapshot_id']})
+        u2_by_name = {l['name']: l for l in u2['current_layers']}
+        self.assertNotIn('圣诞树', u2_by_name)
+        self.assertTrue(u2_by_name['商品原图']['visible'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
