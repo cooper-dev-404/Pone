@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 
 from .config import AgentConfig, ModelEndpoint, estimate_cost_cny
+from .turn_control import current_control
 
 
 class ModelAPIError(RuntimeError):
@@ -480,6 +481,12 @@ class OpenAICompatClient:
         url = f'{ep.base_url}/images/generations'
         count = max(1, min(4, int(n)))
         ssl_ctx = self._ssl_context()
+
+        def generate(payload):
+            raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, ssl_context=ssl_ctx,
+                                  cancel_event=current_control())
+            return _decode_image_items(raw, ep.timeout_sec, ssl_context=ssl_ctx)
+
         if 'siliconflow' in ep.base_url.lower():
             model_low = ep.model.lower()
             is_edit_model = ('edit' in model_low) and (source_image_png is not None)
@@ -502,8 +509,7 @@ class OpenAICompatClient:
                         payload['image_size'] = size
                         if img_data_uri:
                             payload['image'] = img_data_uri
-                    raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False, ssl_context=ssl_ctx)
-                    out.extend(_decode_image_items(raw, ep.timeout_sec, ssl_context=ssl_ctx))
+                    out.extend(generate(payload))
                 return out
             payload = {
                 'model': ep.model,
@@ -513,8 +519,7 @@ class OpenAICompatClient:
             }
             if img_data_uri:
                 payload['image'] = img_data_uri
-            raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False, ssl_context=ssl_ctx)
-            return _decode_image_items(raw, ep.timeout_sec, ssl_context=ssl_ctx)
+            return generate(payload)
 
         payload = {
             'model': ep.model,
@@ -523,8 +528,7 @@ class OpenAICompatClient:
             'n': count,
             'response_format': 'b64_json',
         }
-        raw = _http_post_json(url, ep.api_key, payload, ep.timeout_sec, stream=False, ssl_context=ssl_ctx)
-        return _decode_image_items(raw, ep.timeout_sec, ssl_context=ssl_ctx)
+        return generate(payload)
 
     def edit_image(
         self,
@@ -565,6 +569,8 @@ class OpenAICompatClient:
             headers['Authorization'] = f'Bearer {ep.api_key}'
         req = urllib.request.Request(url, data=body, headers=headers, method='POST')
         ssl_ctx = self._ssl_context()
+        if _cancelled(current_control()):
+            raise InterruptedError('已停止图像编辑请求。')
         try:
             with urllib.request.urlopen(req, timeout=ep.timeout_sec, context=ssl_ctx) as resp:
                 raw = json.loads(resp.read().decode('utf-8'))
@@ -592,6 +598,8 @@ def _decode_image_items(
         if b64_val:
             out.append(base64.b64decode(b64_val))
         elif item.get('url'):
+            if _cancelled(current_control()):
+                raise InterruptedError('已停止获取生成素材。')
             dl_req = urllib.request.Request(
                 str(item['url']),
                 headers={'User-Agent': 'Pyixia-Agent/0.1'},

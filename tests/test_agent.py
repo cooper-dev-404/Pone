@@ -2287,6 +2287,80 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertTrue(layers['海报标题']['visible'])
         self.assertEqual(layers['第二行标题']['bounds'][1], 180)
 
+    def test_cancel_during_real_cli_export_leaves_no_delivery(self):
+        from unittest.mock import patch
+        from agent.turn_control import TurnControl, WriteScope, write_scope
+        from agent.engine_backend import staged_runner
+
+        doc = self.tmp / '取消.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', doc)
+        original = doc.read_bytes()
+        folder = self.tmp / '取消的导出'
+        children = []
+        popen = subprocess.Popen
+
+        def launch(cmd, *args, **kwargs):
+            child = popen(cmd, *args, **kwargs)
+            if cmd[1] == 'convert':
+                children.append(child)
+                control.request('pause')
+            return child
+
+        def emit(_, data):
+            if data['state'] == 'paused':
+                control.request('cancel')
+
+        control = TurnControl('test', emit)
+        token = write_scope.set(WriteScope('test', lambda: None, {}, control=control))
+        try:
+            with patch('subprocess.Popen', launch):
+                with self.assertRaises(InterruptedError):
+                    self.runtime.registry.call('batch_export', {'sources': [str(doc)], 'output_dir': str(folder)})
+            self.assertEqual(len(children), 1)
+            self.assertIsNotNone(children[0].poll())
+            self.assertFalse(list(folder.iterdir()))
+            self.assertIsNone(staged_runner.get())
+            self.assertEqual(doc.read_bytes(), original)
+        finally:
+            write_scope.reset(token)
+
+    def test_auto_replan_on_real_title_overflow_and_deferred_export(self):
+        from unittest.mock import Mock
+        from agent.model_client import ChatTurnResult
+        from agent.orchestrator import AgentOrchestrator
+
+        doc = self.tmp / '补做.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', doc)
+        folder = self.tmp / '出图'
+        layer = self.backend.inspect(str(doc))['layers'][0]['id']
+        planner = Mock()
+
+        def call(name, **args):
+            return {'function': {'name': name, 'arguments': json.dumps(args)}}
+
+        export = call('batch_export', output_dir=str(folder))
+        planner.chat.side_effect = [
+            ChatTurnResult(tool_calls=[call('edit_text_layer', layer=layer, text='盛夏上新', dx=865), export]),
+            ChatTurnResult(content='已完成'),
+            ChatTurnResult(tool_calls=[call('edit_text_layer', layer=layer, align='center')]),
+            ChatTurnResult(content='已修复'),
+            ChatTurnResult(tool_calls=[call('batch_export', output_dir=str(self.tmp/'其他目录'))]),
+            ChatTurnResult(content='已完成'),
+        ]
+        orch = AgentOrchestrator(self.cfg, self.runtime.registry, planner, self.tmp / 'sessions')
+        out = orch.run_turn(f'把#{layer}改为「盛夏上新」并导出', context={'document_path': str(doc)})
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+        self.assertEqual([p['strategy'] for p in out['task_progress']['replans']], ['repair_text', 'deliver'])
+        self.assertEqual(out['task_progress']['verified_files'], 3)
+        self.assertTrue(out['tool_trace'][1]['deferred'])
+        self.assertFalse((self.tmp/'其他目录').exists())
+        self.assertEqual(len(list(folder.iterdir())), 1)
+        title = self.backend.inspect(str(doc))['layers'][0]
+        self.assertEqual(title['id'], layer)
+        self.assertEqual(title['text']['content'], '盛夏上新')
+        x, _, w, _ = title['bounds']
+        self.assertAlmostEqual(x + w / 2, 480, delta=1)
+
     def test_recover_clipped_title_before_delivery(self):
         from unittest.mock import Mock
         from agent.model_client import ChatTurnResult

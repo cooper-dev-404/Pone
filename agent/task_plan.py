@@ -130,6 +130,10 @@ class TaskPlan:
         return [self.goals[i-1].label() for i in goal.depends_on if not self.goals[i-1].verified]
 
     def blocker(self, tool: str, args: dict[str, Any]) -> str | None:
+        if tool == 'create_text_layer':
+            matching = [g for g in self.goals if g.tool == tool and g.expected and g.expected == args.get('text')]
+            if matching and all(g.layer_id is not None for g in matching):
+                return '相同文案的目标层已创建，请按原图层 ID 修正，勿重复新建。'
         for goal in self.goals:
             if tool != goal.tool or goal.verified:
                 continue

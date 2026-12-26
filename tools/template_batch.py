@@ -176,7 +176,7 @@ def populate(editor, template, output, values, slots, image_bindings, artboards,
     return warnings
 
 
-def deliver(editor, template, csv_path, destination, formats, fit):
+def deliver(editor, template, csv_path, destination, formats, fit, *, before_publish=None):
     revisions = {path: source_revision(path) for path in (template, csv_path)}
     slots = template_slots(template)
     rows = read_rows(csv_path, slots, revisions)
@@ -205,12 +205,16 @@ def deliver(editor, template, csv_path, destination, formats, fit):
                     editor, template, source, values, slots, image_bindings, artboards, fit, scratch, normalized,
                 )
                 outputs = run_artboards(editor, source, boards, formats, stage, images, scratch)
+            except InterruptedError:
+                raise
             except (OSError, RuntimeError, ValueError) as error:
                 raise RuntimeError(f'CSV 第 {line} 行（{name}）处理失败　{error}') from error
             variants.append({
                 'name': name, 'csv_line': line, 'source': source.relative_to(stage).as_posix(),
                 'outputs': outputs, 'warnings': warnings,
             })
+        if before_publish:
+            before_publish()
         for path, before in revisions.items():
             if source_revision(path) != before:
                 raise RuntimeError(f'{path.name} 在套版期间发生变动。请保存后重试。')

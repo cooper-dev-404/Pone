@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 import csv
-from contextvars import ContextVar
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -18,7 +18,7 @@ import time
 from typing import Any, Callable
 import zipfile
 
-from .turn_control import TurnControl
+from .turn_control import WriteScope, write_scope
 from .bridge import BridgeClient, BridgeError, discover_live_bridge
 from .config import REPO_ROOT, TOOLS_DIR, agent_home, find_photocraft_cli, resolve_user_path
 
@@ -26,7 +26,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from batch_export import SRGB, component, resized, source_revision  # noqa: E402
-from editor import Editor  # noqa: E402
+from editor import Editor, staged_runner  # noqa: E402
 
 
 COVERAGE_CSV = REPO_ROOT / 'docs' / 'photoshop-coverage.csv'
@@ -38,25 +38,32 @@ class CanvasChanged(RuntimeError):
     """目标画布或版本不再匹配，不能重试当前批次。"""
 
 
-@dataclass
-class WriteScope:
-    session_id: str
-    check: Callable[[], None]
-    generated_assets: dict[tuple[str, str], bytes]
-    protect_text: bool = False
-    auto_layout: bool = False
-    cost_limit: Callable[[], bool] | None = None
-    control: TurnControl | None = None
-
-
-# 工具可嵌套调用引擎。不同会话的取消信号和画布检查不能共用可变字段。
-write_scope: ContextVar[WriteScope | None] = ContextVar('write_scope', default=None)
-
-
 def check_write() -> None:
     scope = write_scope.get()
     if scope:
         scope.check()
+
+
+def checkpoint_write() -> None:
+    """在提交锁外等待暂停，唤醒后重新核对停止信号和目标。"""
+    scope = write_scope.get()
+    if scope and scope.control and not scope.control.checkpoint():
+        raise InterruptedError('已停止，未发布本次结果。')
+    check_write()
+
+
+@contextmanager
+def staged_cli():
+    """仅用于可丢弃的临时文件，禁止在实时画布命令或持有提交锁时等待。"""
+    scope = write_scope.get()
+    if not scope or not scope.control:
+        yield
+        return
+    token = staged_runner.set(scope.control.run_cli)
+    try:
+        yield
+    finally:
+        staged_runner.reset(token)
 
 
 def canvas_identity(info: dict[str, Any]) -> tuple[str, int | None, Any]:
@@ -625,7 +632,9 @@ class EngineBackend:
         initial = version()
         with tempfile.TemporaryDirectory(prefix='.pyixia-edit-', dir=dest.parent) as tmp:
             staged = Path(tmp) / f'staged{dest.suffix or ".pcraft"}'
-            result = write(staged)
+            with staged_cli():
+                result = write(staged)
+            checkpoint_write()
             with self._commit_lock:
                 if version() != initial:
                     raise RuntimeError(f'编辑期间目标文件已改变，未覆盖。请重新读取：{dest}')

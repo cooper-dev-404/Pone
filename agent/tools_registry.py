@@ -16,7 +16,10 @@ from typing import Any, Callable
 from . import brand_kit, matte
 from .config import AgentConfig, TOOLS_DIR, agent_home, resolve_user_path
 from .context_opt import layer_page
-from .engine_backend import BATCH_RECIPE_JSON, EngineBackend, CanvasChanged, canvas_identity, check_write, write_scope
+from .engine_backend import (
+    BATCH_RECIPE_JSON, EngineBackend, CanvasChanged, canvas_identity, check_write,
+    checkpoint_write, staged_cli, write_scope,
+)
 from .turn_harness import validate_arguments
 from .visual_layout import Preview, assess
 from .layer_context import find_layer, walk_layers
@@ -631,6 +634,9 @@ class DesignToolRegistry:
             result = self.backend.edit_disk_file(
                 dest, label, lambda staged: spec.handler({**args, 'output_path': str(staged)}),
             )
+        elif name in ('batch_export', 'template_batch', 'render_preview', 'canvas_observe'):
+            with staged_cli():
+                result = spec.handler(args)
         else:
             result = spec.handler(args)
         if usage_sink is not None and isinstance(result, dict):
@@ -2079,21 +2085,30 @@ class DesignToolRegistry:
         raw_sources = args.get('sources') or []
         temp_files: list[Path] = []
         resolved_inputs: list[Path] = []
-        if not raw_sources:
-            src, is_temp = self.backend.materialize_document_path(None)
-            resolved_inputs.append(src)
-            if is_temp:
-                temp_files.append(src)
-        else:
-            for item in raw_sources:
-                if self.backend._should_use_bridge(str(item)):
-                    src, is_temp = self.backend.materialize_document_path(str(item))
+        live_stamp = None
+
+        def before_publish():
+            checkpoint_write()
+            if live_stamp is not None:
+                current = self.backend.inspect(None)
+                if (canvas_identity(current), current.get('revision')) != live_stamp:
+                    raise CanvasChanged('导出期间实时画布已改变，已丢弃暂存成品。')
+
+        try:
+            for item in raw_sources or [None]:
+                path = str(item) if item is not None else None
+                if path is None or self.backend._should_use_bridge(path):
+                    current = self.backend.inspect(None)
+                    stamp = canvas_identity(current), current.get('revision')
+                    if live_stamp is not None and live_stamp != stamp:
+                        raise CanvasChanged('导出来源发生变化。')
+                    live_stamp = stamp
+                    src, is_temp = self.backend.materialize_document_path(path)
                     resolved_inputs.append(src)
                     if is_temp:
                         temp_files.append(src)
                 else:
                     resolved_inputs.append(resolve_user_path(item, must_exist=True))
-        try:
             sources = batch_export.sources_from(resolved_inputs)
             recipe = resolve_user_path(args.get('recipe_path') or BATCH_RECIPE_JSON, must_exist=True)
             variants, formats = batch_export.load_recipe(recipe)
@@ -2107,7 +2122,7 @@ class DesignToolRegistry:
             final = batch_export.deliver(
                 self.backend.editor, sources, variants, formats, out_dir,
                 mode=mode, scales=scales, prefix=prefix, protect_text=protect_text,
-                preflight=_check_export_text if protect_text else None, before_publish=check_write,
+                preflight=_check_export_text if protect_text else None, before_publish=before_publish,
             )
             manifest = json.loads((final / '交付清单.json').read_text(encoding='utf-8'))
             return {
@@ -2132,7 +2147,8 @@ class DesignToolRegistry:
 
         if args.get('csv_path'):
             csv_path = resolve_user_path(args['csv_path'], must_exist=True)
-            final, warnings = template_batch.deliver(self.backend.editor, template, csv_path, out_dir, formats, fit)
+            final, warnings = template_batch.deliver(self.backend.editor, template, csv_path, out_dir, formats, fit,
+                                                      before_publish=checkpoint_write)
         elif args.get('rows'):
             rows = args['rows']
             if not isinstance(rows, list) or not rows:
@@ -2145,7 +2161,8 @@ class DesignToolRegistry:
                     writer.writeheader()
                     for row in rows:
                         writer.writerow({k: '' if row.get(k) is None else str(row.get(k)) for k in headers})
-                final, warnings = template_batch.deliver(self.backend.editor, template, csv_path, out_dir, formats, fit)
+                final, warnings = template_batch.deliver(self.backend.editor, template, csv_path, out_dir, formats, fit,
+                                                          before_publish=checkpoint_write)
         else:
             raise ValueError('请提供 csv_path 或 rows 之一。')
 
@@ -2170,7 +2187,7 @@ class DesignToolRegistry:
         revision = batch_export.source_revision(source) if source else info.get('revision')
 
         def verify() -> None:
-            check_write()
+            checkpoint_write()
             if source:
                 same = source.is_file() and batch_export.source_revision(source) == revision
             else:
@@ -2227,7 +2244,7 @@ class DesignToolRegistry:
         if key not in cache:
             cache[key] = self.model_client.generate_image(t2i_prompt, size=size)
         img_bytes = cache[key]
-        check_write()
+        checkpoint_write()
         gw, gh = _probe_image_size(img_bytes)
         if 'scale' in args and args['scale'] is not None:
             sc_val = float(args['scale'])
@@ -2422,11 +2439,12 @@ class DesignToolRegistry:
                     t2i_prompt = prompt
                     if want_cutout and not any(k in t2i_prompt.lower() for k in ('background', '背景', '纯白', '白底', 'isolated')):
                         t2i_prompt = f'{t2i_prompt}, isolated centered subject on clean solid white studio background, full object visible'
+                    verify_target()
                     images = self.model_client.generate_images(t2i_prompt, size='1024x1024', n=variants)
                 else:
                     raise
 
-        check_write()
+        checkpoint_write()
         use_subject_cutout = (api_mode == 'generations') and want_cutout
         gen_dir = self.backend.bridge_workspace_dir() or (agent_home() / 'generated')
         gen_dir.mkdir(parents=True, exist_ok=True)

@@ -8,20 +8,13 @@ import subprocess
 import tempfile
 
 from .config import agent_home, resolve_user_path
-from .engine_backend import CanvasChanged, SRGB, canvas_identity, check_write, source_revision, write_scope
+from .engine_backend import CanvasChanged, SRGB, canvas_identity, check_write, checkpoint_write, source_revision, staged_cli, write_scope
 from .layer_context import find_layer, walk_layers
-from .matte_review import Candidate, choose, evaluate, inspect_mask
+from .matte_review import Candidate, MatteRejected, choose, evaluate, inspect_mask, locally_acceptable
 from .milestone4_ops import _decode_png_to_rgba
 
 
 NAME = '语义主体 · 可编辑蒙版'
-
-
-def _checkpoint():
-    scope = write_scope.get()
-    if scope and scope.control and not scope.control.checkpoint():
-        raise InterruptedError('已停止抠图。')
-    check_write()
 
 
 def original_layer(layers, ref):
@@ -68,8 +61,17 @@ def candidates_for(backend, root, original, args):
     methods = ['subject', 'background']
     if weights.is_file() and runtime.is_file():
         methods.insert(0, 'isnet')
-    for method in methods:
-        _checkpoint()
+    # 默认细化破坏结构时，回到同一原始像素试算未细化的选区。显式指定的半径保持不变。
+    def trials():
+        yield from methods
+        if ('refine_radius' not in args and candidates
+                and not any(locally_acceptable(c.metrics) for c in candidates)):
+            yield 'subject_raw'
+            yield 'background_raw'
+
+    for method in trials():
+        checkpoint_write()
+        radius = 0 if method.endswith('_raw') else args.get('refine_radius', 4)
         path = root / (method + '.png')
         try:
             if method == 'isnet':
@@ -80,8 +82,7 @@ def candidates_for(backend, root, original, args):
                     scope.control.infer(cmd)
                 else:
                     subprocess.run(cmd, timeout=90, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            elif method == 'subject':
-                radius = args.get('refine_radius', 4)
+            elif method in ('subject', 'subject_raw'):
                 steps = [('select.subject', {'mode': 'replace', 'sampleAllLayers': False})]
                 if radius:
                     steps.append(('select.refineEdge', {'radius': radius, 'smartRadius': True,
@@ -90,8 +91,8 @@ def candidates_for(backend, root, original, args):
                 backend.editor.edit(original, steps, path)
             else:
                 backend.editor.edit(original, [('layer.removeBackground', {'sampleAllLayers': False,
-                                    'refine': args.get('refine_radius', 4) > 0})], path)
-            _checkpoint()
+                                    'refine': radius > 0})], path)
+            checkpoint_write()
             preview = base64.b64decode(backend.render_preview_png(str(path), max_side=384)['png_base64'])
             metrics = inspect_mask(*_decode_png_to_rgba(preview))
             candidates.append(Candidate(method, path, preview, metrics))
@@ -164,37 +165,42 @@ def run(backend, args, client, endpoint, usage):
     layer, previous = original_layer(before['layers'], args.get('layer'))
     with tempfile.TemporaryDirectory(prefix='pyixia-matte-') as folder:
         root = Path(folder)
-        _checkpoint()
+        checkpoint_write()
         source = backend.export_live_canvas_copy() if live else resolve_user_path(doc, must_exist=True)
         if not source:
             raise ValueError('当前画布无法导出分层副本，未改动原稿。请先保存为 .pcraft。')
         try:
             version = source_revision(source)
             original = root / 'original.png'
-            isolate(backend, source, before, layer, original)
+            with staged_cli():
+                isolate(backend, source, before, layer, original)
         finally:
             if live:
                 source.unlink(missing_ok=True)
-        candidates, failures = candidates_for(backend, root, original, args)
-        _checkpoint()
+        with staged_cli():
+            candidates, failures = candidates_for(backend, root, original, args)
+        checkpoint_write()
         votes = None
         if endpoint is not None:
             src = base64.b64decode(backend.render_preview_png(str(original), max_side=384)['png_base64'])
-            _checkpoint()
+            checkpoint_write()
             scope = write_scope.get()
-            votes = evaluate(client, endpoint, usage, src, candidates,
-                             cancel_event=scope.control if scope else None)
-            _checkpoint()
+            try:
+                votes = evaluate(client, endpoint, usage, src, candidates,
+                                 cancel_event=scope.control if scope else None)
+            except ValueError as exc:
+                raise MatteRejected(f'无法核实视觉评审，未提交蒙版。{exc}') from exc
+            checkpoint_write()
             if scope and scope.cost_limit and scope.cost_limit():
                 raise ValueError('视觉评审后已达费用上限，未写入稿件。')
         try:
             best = choose(candidates, votes)
-        except ValueError as exc:
+        except MatteRejected as exc:
             if not any(c.method == 'isnet' for c in candidates):
-                raise ValueError(f'{exc} 可运行 app/安装本地抠图.command 启用独立分割模型。') from exc
+                raise MatteRejected(f'{exc} 可运行 app/安装本地抠图.command 启用独立分割模型。') from exc
             raise
         steps = apply_steps(layer, previous, best.path, args)
-        _checkpoint()
+        checkpoint_write()
         if live:
             now = backend.inspect(None)
             if canvas_identity(now) != canvas_identity(before) or now.get('revision') != before.get('revision'):
@@ -222,7 +228,6 @@ def run(backend, args, client, endpoint, usage):
                 info = backend.inspect(str(staged))
                 new = read_result(before, info, layer['id'])
                 overlap = verify_render(backend, str(staged), info, new, best)
-                _checkpoint()
                 return {'new': new, 'overlap': overlap}
 
             result = backend.edit_disk_file(dest, '主体抠图', write)
@@ -236,6 +241,7 @@ def run(backend, args, client, endpoint, usage):
         if args.get('decontaminate') and layer['kind'].lower() != 'pixel':
             notes.append('保留智能对象，未修改边缘像素颜色。')
         review = {'verified': True, 'render_iou': overlap, 'selected': best.method, 'semantic': votes is not None,
+                  'retried_unrefined': any(c.method.endswith('_raw') for c in candidates),
                   'candidates': {c.method: c.metrics for c in candidates}, 'votes': votes, 'failed': failures}
         return {'mode': result['mode'], 'snapshot_id': result.get('snapshot_id'), 'output': result.get('output'),
                 'target': args['target'], 'source_layer_id': layer['id'], 'layer_id': new['id'],

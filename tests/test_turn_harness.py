@@ -71,6 +71,72 @@ class MatteQuality(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '分离'):
             choose([candidate()], None)
 
+    def test_local_risk_crops_veto_high_score_and_preserve_real_gaps(self):
+        import base64
+        from agent.matte_review import Candidate, choose, evaluate, inspect_mask, MatteRejected
+        from agent.milestone4_ops import build_rect_mask_png, _decode_png_to_rgba, _rgba_to_png_bytes
+
+        source = build_rect_mask_png(91, 71, (8, 5, 74, 61), invert=True)
+        w, h, rgba = _decode_png_to_rgba(source)
+        for x in (23, 58):
+            for y in range(20, 27):
+                a = (y*w+x)*4+3
+                rgba[a:a+24:4] = bytes(6)
+        broken = Candidate('subject', Path('a'), _rgba_to_png_bytes(w, h, rgba), inspect_mask(w, h, rgba))
+        safe = Candidate('isnet', Path('b'), source, inspect_mask(*_decode_png_to_rgba(source)))
+        self.assertEqual(len(broken.metrics['focus']), 2)
+        client = Mock()
+        good = {'id': 'isnet', 'complete': True, 'clean': True, 'score': 81,
+                'reason': '保留两眼', 'regions': ['intact', 'intact']}
+        bad = {**good, 'id': 'subject', 'score': 99, 'reason': '误判高分'}
+        for checks in [None, [], ['gap'], ['intact', 'damage'], ['residue', 'intact'], ['uncertain', 'gap']]:
+            client.chat.return_value = ChatTurnResult(content=json.dumps([{**bad, 'regions': checks}, good]))
+            votes = evaluate(client, None, None, source, [broken, safe])
+            self.assertIs(choose([broken, safe], votes), safe)
+            with self.assertRaises(MatteRejected):
+                choose([broken], {'subject': votes['subject']})
+        parts = client.chat.call_args.kwargs['messages'][0]['content']
+        self.assertIn('2 排局部放大', parts[0]['text'])
+        image = base64.b64decode(parts[1]['image_url']['url'].split(',')[1])
+        width, height, pixels = _decode_png_to_rgba(image)
+        self.assertEqual((width, height), (w*3, h+2*(h//2)))
+        # 取每行风险点，核对奇数宽度缩放后原片、破损候选、完整候选仍对齐。
+        for i, (_, x, y) in enumerate(broken.metrics['focus']):
+            left = min(max(0, x-w//4), w//2)
+            row = h + i*(h//2) + 2*((h//2)//4)
+            a = 4*(width*row + 2*(x-left))
+            self.assertEqual(pixels[a:a+4], pixels[a+8*w:a+8*w+4])
+            self.assertNotEqual(pixels[a:a+4], pixels[a+4*w:a+4*w+4])
+        client.chat.return_value = ChatTurnResult(content=json.dumps([{**bad, 'regions': ['gap', 'gap']}]))
+        self.assertIs(choose([broken], evaluate(client, None, None, source, [broken])), broken)
+
+    def test_structural_rejection_trials_unrefined_only_when_radius_unspecified(self):
+        import base64
+        from agent.matte import candidates_for
+        from agent.matte_review import choose
+        from agent.milestone4_ops import build_rect_mask_png
+
+        backend = Mock()
+        valid = build_rect_mask_png(72, 72, (10, 10, 44, 44), invert=True)
+        empty = build_rect_mask_png(72, 72, (0, 0, 72, 72))
+
+        def render(path, **kw):
+            png = valid if 'subject_raw' in path else empty
+            return {'png_base64': base64.b64encode(png).decode()}
+
+        backend.render_preview_png.side_effect = render
+        with TemporaryDirectory() as folder, patch('agent.matte.agent_home', return_value=Path(folder)):
+            root = Path(folder)
+            candidates, _ = candidates_for(backend, root, root/'original.png', {})
+            self.assertEqual(choose(candidates, None).method, 'subject_raw')
+            self.assertEqual(len(candidates), 4)
+            commands = backend.editor.edit.call_args_list[2].args[1]
+            self.assertNotIn('select.refineEdge', [name for name, _ in commands])
+            explicit, _ = candidates_for(backend, root, root/'original.png', {'refine_radius': 3})
+            self.assertEqual(len(explicit), 2)
+            with self.assertRaises(ValueError):
+                choose(explicit, None)
+
     def test_visual_votes_must_correspond_to_real_candidates(self):
         from agent.matte_review import Candidate, choose, evaluate
         from agent.milestone4_ops import build_rect_mask_png
@@ -105,6 +171,85 @@ class MatteQuality(unittest.TestCase):
 
 
 class RunControl(unittest.TestCase):
+    def test_cancel_suppresses_later_image_variants_and_download(self):
+        from agent.model_client import OpenAICompatClient
+        from agent.turn_control import TurnControl, WriteScope, write_scope
+
+        cfg = AgentConfig()
+        cfg.image_gen.api_key = 'mock'
+        cfg.image_gen.base_url = 'https://siliconflow.invalid'
+        cfg.image_gen.model = 'flux'
+        client = OpenAICompatClient(cfg)
+        for item in [{'b64_json': 'YWJj'}, {'url': 'https://example.invalid/image'}]:
+            control = TurnControl('test', Mock())
+
+            def reply(*args, **kwargs):
+                control.request('cancel')
+                response = Mock()
+                response.read.return_value = json.dumps({'images': [item]}).encode()
+                return response
+
+            token = write_scope.set(WriteScope('test', Mock(), {}, control=control))
+            try:
+                with patch('urllib.request.urlopen', side_effect=reply) as send:
+                    with self.assertRaises(InterruptedError):
+                        client.generate_images('测试', n=3)
+                    send.assert_called_once()
+            finally:
+                write_scope.reset(token)
+
+    def test_pause_before_commit_rechecks_disk_and_releases_runner(self):
+        from agent.engine_backend import EngineBackend, staged_runner
+        from agent.turn_control import TurnControl, WriteScope, write_scope
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            doc = root / '工作稿.psd'
+            doc.write_bytes(b'original')
+            backend = EngineBackend(snapshot_dir=root/'snapshots')
+
+            def emit(_, event):
+                if event['state'] == 'paused':
+                    doc.write_bytes(b'changed while paused')
+                    control.request('resume')
+
+            def stage(path):
+                self.assertIsNotNone(staged_runner.get())
+                path.write_bytes(b'old result')
+                control.request('pause')
+                return {}
+
+            control = TurnControl('test', emit)
+            token = write_scope.set(WriteScope('test', Mock(), {}, control=control))
+            try:
+                with self.assertRaisesRegex(RuntimeError, '已改变'):
+                    backend.edit_disk_file(doc, '修改', stage)
+                self.assertIsNone(staged_runner.get())
+                self.assertEqual(doc.read_bytes(), b'changed while paused')
+                self.assertFalse(backend.list_snapshots())
+            finally:
+                write_scope.reset(token)
+
+    def test_live_export_rechecks_revision_and_cleans_copy_before_publication(self):
+        from agent.engine_backend import CanvasChanged
+        with TemporaryDirectory() as folder:
+            copy = Path(folder)/'当前稿.psd'
+            copy.write_bytes(b'copy')
+            backend = Mock()
+            info = {'document': '未保存', 'tab_index': 0, 'document_id': 5, 'revision': 6}
+            backend.inspect.side_effect = [info, {**info, 'revision': 7}]
+            backend.materialize_document_path.return_value = copy, True
+            registry = DesignToolRegistry(backend, Mock(), AgentConfig())
+
+            def publish(*args, **kwargs):
+                kwargs['before_publish']()
+                self.fail('旧版本不应发布')
+
+            with patch('agent.tools_registry.batch_export.deliver', side_effect=publish):
+                with self.assertRaises(CanvasChanged):
+                    registry.call('batch_export', {'output_dir': folder})
+            self.assertFalse(copy.exists())
+
     def test_cancel_before_model_retry_stops_backoff(self):
         import urllib.error
         from agent.model_client import _http_post_json
@@ -366,6 +511,127 @@ class DeliveryRecovery(unittest.TestCase):
                 self.assertEqual(result['stop_reason'], 'resume_conflict' if key else 'completed', result)
                 self.assertEqual(self.registry.call.call_count, 0 if key else 1)
 
+    def test_direct_repair_blocks_duplicate_before_planner_finishes(self):
+        self.registry.call.side_effect = [
+            {'layer_id': 6, 'text': '折扣', 'verification_warnings': ['超出画布']},
+            {'layer_id': 6, 'text': '折扣', 'verification_warnings': []},
+        ]
+        out = self.turn(batch(call('create_text_layer', {'text': '折扣'})),
+                        batch(call('create_text_layer', {'text': '折扣', 'y': 10}),
+                              call('edit_text_layer', {'layer': 6, 'y': 10})),
+                        text='新增文字「折扣」', context={'document_path': str(self.doc)})
+        self.assertTrue(out['tool_trace'][1]['blocked'])
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+        self.assertEqual(self.registry.call.call_count, 2)
+
+    def test_stop_from_replan_event_preserves_verified_layer_for_resume(self):
+        first = call('edit_text_layer', {'layer': 5, 'text': '春季'})
+        sub = call('create_text_layer', {'text': '新品'})
+        self.registry.call.side_effect = [
+            {'layer_id': 5, 'text': '春季', 'verification_warnings': []},
+            {'layer_id': 6, 'text': '新品', 'verification_warnings': []}, self.result,
+        ]
+        self.planner.chat.side_effect = [batch(first), ChatTurnResult(content='已完成')]
+        orch = self.restart()
+
+        def stop(event, payload):
+            if event == 'replan':
+                orch.cancel_session('draft')
+
+        result = orch.run_turn('把#5改为「春季」，新增副标题「新品」，导出一个尺寸', session_id='draft',
+                               context={'document_path': str(self.doc)}, emit=stop)
+        self.assertEqual(result['stop_reason'], 'cancelled')
+        self.assertEqual(self.planner.chat.call_count, 2)
+        self.assertTrue(result['task_progress']['can_resume'])
+        out = self.turn(batch(first, sub, self.export), text='继续任务')
+        self.assertTrue(out['tool_trace'][0]['reused'])
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+        self.assertEqual(self.registry.call.call_count, 3)
+
+    def test_replan_restricts_writes_and_recovers_three_distinct_stages(self):
+        self.registry.call.side_effect = [
+            {'layer_id': 5, 'text': '新款', 'verification_warnings': []},
+            {'layer_id': 6, 'text': '折扣', 'verification_warnings': ['超出画布']},
+            {'layer_id': 6, 'text': '折扣', 'verification_warnings': []},
+            self.result,
+        ]
+        title = call('edit_text_layer', {'layer': 5, 'text': '新款'})
+        sub = call('create_text_layer', {'text': '折扣'})
+        done = ChatTurnResult(content='已完成。')
+        fix = call('edit_text_layer', {'layer': 6, 'align': 'center'})
+        fake = call('edit_text_layer', {'layer': 5, 'text': '误改'})
+        elsewhere = call('create_text_layer', {'text': '折扣', 'output_path': str(self.root / '别处.psd')})
+        out = self.turn(batch(title, self.export), done, batch(fake, elsewhere, sub), done,
+                        batch(sub, fix), done, batch(fake, self.export, self.export),
+                        text='把#5改为「新款」，新增副标题「折扣」，导出一个尺寸',
+                        context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+        self.assertEqual([p['strategy'] for p in out['task_progress']['replans']],
+                         ['finish_goals', 'repair_text', 'deliver'])
+        self.assertEqual([i for i, t in enumerate(out['tool_trace']) if t['ok']], [0, 4, 6, 8])
+        self.assertEqual(out['task_progress']['replans'][1]['remaining'][0]['layer_id'], 6)
+        self.assertEqual(self.registry.call.call_count, 4)
+        self.assertEqual(out['task_progress']['verified_files'], 1)
+
+    def test_replan_stops_when_warning_changes_but_goal_does_not_progress(self):
+        self.registry.call.side_effect = [
+            {'layer_id': 6, 'text': '折扣', 'verification_warnings': ['超出画布 30']},
+            {'layer_id': 6, 'text': '折扣', 'verification_warnings': ['超出画布 20']},
+        ]
+        out = self.turn(batch(call('create_text_layer', {'text': '折扣'})), ChatTurnResult(content='文字超出画布'),
+                        batch(call('edit_text_layer', {'layer': 6, 'y': 20})),
+                        text='新增文字「折扣」', context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.assertEqual(len(out['task_progress']['replans']), 1)
+        self.assertEqual(self.registry.call.call_count, 2)
+
+    def test_replan_resolves_layer_only_when_unique_and_binds_retry(self):
+        title = call('edit_text_layer', {'layer': '错误别名', 'text': '新款'}, 'missing')
+        self.registry.backend = Mock(is_bridge=False)
+        node = {'kind': 'Type', 'name': '海报标题', 'id': 7}
+        self.registry.backend.inspect.return_value = {'layers': [node, {**node, 'id': 8}]}
+        self.registry.call.side_effect = ValueError('找不到图层')
+        request = {'text': '把主标题改为「新款」', 'context': {'document_path': str(self.doc)}}
+        out = self.turn(batch(title), **request)
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.assertFalse(out['task_progress']['replans'])
+        self.registry.backend.inspect.return_value = {'layers': [node]}
+        self.registry.call.side_effect = [ValueError('找不到图层'), {
+            'layer_id': 7, 'layer_name': '海报标题', 'text': '新款', 'verification_warnings': [],
+        }]
+        retry = {'layer': 7, 'text': '新款', 'retry_of': 'missing'}
+        out = self.turn(batch(title), ChatTurnResult(content='找不到图层。'),
+                        batch(call('edit_text_layer', {**retry, 'layer': 8}),
+                              call('edit_text_layer', {**retry, 'retry_of': 'other'}),
+                              call('edit_text_layer', retry)), **request)
+        self.assertEqual(out['stop_reason'], 'completed', out)
+        self.assertEqual([t['ok'] for t in out['tool_trace']], [False, False, False, True])
+        self.assertEqual(self.registry.call.call_count, 3)
+        self.assertEqual(out['task_progress']['replans'][0]['strategy'], 'resolve_layer')
+
+    def test_replan_does_not_retry_unknown_export_failure(self):
+        self.registry.call.side_effect = [
+            {'layer_id': 5, 'text': '新款', 'verification_warnings': []}, OSError('交付目录状态未知')]
+        out = self.turn(batch(call('edit_text_layer', {'layer': 5, 'text': '新款'}), self.export),
+                        text='把#5改为「新款」并导出一个尺寸', context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.assertFalse(out['task_progress']['replans'])
+
+    def test_local_only_blocks_independent_observation_when_replanning(self):
+        self.registry.call.side_effect = [
+            {'layer_id': 5, 'text': '新款', 'verification_warnings': []},
+            {'target': 'subject', 'layer_id': 9, 'editable_mask_preserved': True,
+             'matte_review': {'verified': True, 'semantic': False}},
+        ]
+        out = self.turn(batch(call('edit_text_layer', {'layer': 5, 'text': '新款'})), ChatTurnResult(content='已完成'),
+                        batch(call('canvas_observe', {'question': '比较猫眼'}),
+                              call('semantic_matte', {'target': 'subject', 'visual_review': True})),
+                        text='把#5改为「新款」，仅本地抠图，不要上传', context={'document_path': str(self.doc)})
+        self.assertTrue(out['tool_trace'][1]['blocked'])
+        self.assertEqual(self.registry.call.call_count, 2)
+        self.assertFalse(self.registry.call.call_args.args[1]['visual_review'])
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+
     def test_premature_completion_replans_only_remaining_goals_once(self):
         self.registry.call.side_effect = [
             {'layer_id': 5, 'text': '新款', 'verification_warnings': []},
@@ -390,6 +656,21 @@ class DeliveryRecovery(unittest.TestCase):
                         text='把#5改为「新款」，新增副标题', context={'document_path': str(self.doc)})
         self.assertEqual(out['stop_reason'], 'needs_review')
         self.assertFalse(out['task_progress']['replans'])
+
+    def test_rejected_matte_cannot_retry_by_switching_modes_or_export(self):
+        from agent.matte_review import MatteRejected
+        self.registry.call.side_effect = MatteRejected('关键部位缺损')
+        self.planner.chat.side_effect = [
+            batch(call('semantic_matte', {'target': 'subject', 'visual_review': True})),
+            batch(call('semantic_matte', {'target': 'remove_background', 'visual_review': False}), self.export),
+            ChatTurnResult(content='已完成'),
+        ]
+        out = self.restart().run_turn('把猫抠出来并导出一个尺寸', session_id='draft',
+                                      context={'document_path': str(self.doc)}, auto_approve=True)
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.assertTrue(out['tool_trace'][1]['blocked'])
+        self.assertTrue(out['tool_trace'][2]['deferred'])
+        self.registry.call.assert_called_once()
 
     def test_matte_requires_verified_result_and_blocks_repeat(self):
         matte = call('semantic_matte', {'target': 'subject'})

@@ -25,8 +25,10 @@ from .context_opt import (
 )
 from .delivery_task import DeliveryTask, action_key, revision, wants_resume
 from .engine_backend import CanvasChanged, WriteScope, canvas_identity, write_scope
+from .matte_review import MatteRejected
 from .model_client import ModelAPIError, OpenAICompatClient, UsageStats
 from .tools_registry import DesignToolRegistry
+from .replanning import Replanner, recovery_action
 from .task_plan import TaskPlan, instructions, local_matte_only
 from .turn_control import TurnControl
 from .turn_harness import (
@@ -591,8 +593,11 @@ class AgentOrchestrator:
         cancelled = False
         stop_reason = 'completed'
         stalled_batches = 0
-        replans = []
+        replanner = Replanner()
+        rejected_mattes = set()
         failed_output = task.failed_output if task and resumed else None
+        task_intent = instructions(task.goal) if resumed and task else intent
+        local_only = local_matte_only(intent) or local_matte_only(task_intent)
         replay_keys = set(task.actions) if task and resumed else set()
         guard = TurnGuard(generated=bool(resumed and task and task.generated))
         generated_assets: dict[tuple[str, str], bytes] = {}
@@ -694,19 +699,13 @@ class AgentOrchestrator:
             if not calls:
                 if task and task.delivery_dir:
                     task.refresh_receipt(review)
-                # 首次过早收尾时给规划器一次补做机会。拒绝、取消、错误及预算上限不触发追问。
-                remaining = review.plan.next_actions()
-                if (review.plan.goals and not remaining and review.export_requested
-                        and not review.delivered and not review.exports):
-                    remaining = [review.progress()[-1]]
-                if (remaining and not replans and step + 1 < max_steps and not review.failures and not cost_limit_reached()
-                        and not review.warnings and not review.observation_error and not guard.declined
-                        and dispatched < self.config.max_tool_calls_per_turn and writes < self.config.max_writes_per_turn
-                        and any(g.verified for g in review.plan.goals)
-                        and re.search(r'已(?:经)?(?:完成|处理|修改|导出|做好)|全部完成', turn.content)
-                        and not re.search(r'[?？]|请确认|需要你|无法', turn.content)):
-                    update = {'remaining': remaining, 'export_afterwards': review.export_requested}
-                    replans.append(update)
+                update = None
+                if (step + 1 < max_steps and not cost_limit_reached() and not guard.declined
+                        and not failed_output and not cancel_ev.is_set()
+                        and dispatched < self.config.max_tool_calls_per_turn and writes < self.config.max_writes_per_turn):
+                    update = replanner.propose(review, turn.content, lambda: self.registry.backend.inspect(
+                        None if live else session.active_document))
+                if update:
                     _emit('replan', update)
                     session.messages.append({'role': 'user', 'content': '[系统验收反馈] 尚有未完成目标。'
                                              '仅补齐以下项目，按需重新导出。不得重复已通过的修改。'
@@ -748,7 +747,8 @@ class AgentOrchestrator:
                 def record(payload: dict[str, Any], *, ok: bool = False, model_result: Any = None,
                            reused: bool = False) -> None:
                     nonlocal failed_output, conflict
-                    if not payload.get('cancelled') and not live and parsed_args.get('output_path') and tool_name in DOC_PATH_AUTO_FILL_TOOLS:
+                    if (not payload.get('cancelled') and not payload.get('unrequested') and not live
+                            and parsed_args.get('output_path') and tool_name in DOC_PATH_AUTO_FILL_TOOLS):
                         failed_output = None if ok else parsed_args['output_path']
                     entry = {'tool': tool_name, 'args': parsed_args, 'ok': ok, 'tool_call_id': tc['id'], 'step': step}
                     if reused:
@@ -779,6 +779,9 @@ class AgentOrchestrator:
                     if review.plan.goals and (doc_write or tool_name == 'batch_export') and isinstance(feedback, dict):
                         feedback = {**feedback, '_goals': review.progress(for_planner=True),
                                     '_ready': review.plan.next_actions()}
+                        recovery = recovery_action(review)
+                        if recovery and recovery['strategy'] in ('resolve_layer', 'repair_text'):
+                            feedback['_repair'] = recovery
                     if budget_notice and isinstance(feedback, dict):
                         feedback = {**feedback, '_budget_notice': budget_notice}
                     content = compact_json(feedback)
@@ -829,6 +832,14 @@ class AgentOrchestrator:
                         validate_arguments(spec.input_schema, parsed_args, tool_name)
                     is_undo = tool_name == 'snapshot_undo' and parsed_args.get('action') == 'undo'
                     is_write = is_undo or (spec is not None and spec.risk != 'safe')
+                    if local_only and tool_name == 'canvas_observe':
+                        record({'blocked': True, 'unrequested': True, 'error': '用户要求本地处理，不能发送画布预览。'})
+                        continue
+                    if is_write and replanner.history:
+                        reason = replanner.blocker(review, tool_name, parsed_args)
+                        if reason:
+                            record({'blocked': True, 'unrequested': True, 'error': reason})
+                            continue
                     if task and resumed and is_write and not task.allows_resume(tool_name, parsed_args):
                         conflict = '恢复期间请求写入其他稿件，已暂停。请明确指定新的工作稿。'
                         record({'blocked': True, 'error': conflict})
@@ -838,7 +849,9 @@ class AgentOrchestrator:
                             record({'blocked': True, 'unrequested': True, 'error': '原任务没有要求导出，请只完成剩余修改。'})
                             continue
                         if task and task.matches(tool_name, parsed_args):
-                            if resumed:
+                            if replanner.history:
+                                parsed_args = {**parsed_args, **task.export_options}
+                            elif resumed:
                                 parsed_args = {**task.export_options, **parsed_args}
                             task.export_options = {k: v for k, v in parsed_args.items()
                                                    if k in spec.input_schema['properties'] and k != 'sources'}
@@ -847,10 +860,13 @@ class AgentOrchestrator:
                             record({'blocked': True, 'deferred': True, 'error': blocker})
                             continue
                     if tool_name == 'semantic_matte' and parsed_args.get('target') != 'sky':
+                        if review._document(parsed_args.get('document_path')) in rejected_mattes:
+                            record({'blocked': True, 'error': '本稿的抠图候选已被否决，禁止重复发送或降级验收。请报告缺损并保留原稿。'})
+                            continue
                         if any(g.tool == tool_name and g.verified for g in review.plan.goals):
                             record({'blocked': True, 'error': '原图已完成候选择优，请勿在结果上重复叠加蒙版。'})
                             continue
-                        if local_matte_only(intent) or (resumed and task and local_matte_only(instructions(task.goal))):
+                        if local_only:
                             parsed_args['visual_review'] = False
                         elif any(g.tool == tool_name and g.expected for g in review.plan.goals):
                             parsed_args['visual_review'] = True
@@ -967,6 +983,8 @@ class AgentOrchestrator:
                     if isinstance(err, InterruptedError) and cancel_ev.is_set():
                         record({'cancelled': True, 'message': '已停止，未提交本次操作。'})
                         continue
+                    if isinstance(err, MatteRejected):
+                        rejected_mattes.add(review._document(parsed_args.get('document_path')))
                     guard.failures[tool_name] += 1
                     failure = enrich_tool_error(
                         tool_name, str(err), args=parsed_args, layer_names=session.last_layer_names,
@@ -1094,7 +1112,7 @@ class AgentOrchestrator:
                 'reused_calls': sum(bool(t.get('reused')) for t in tool_trace),
                 'successful_actions': sorted(review.performed),
                 'goals': review.progress(),
-                'replans': replans,
+                'replans': replanner.history,
                 'export_requested': review.export_requested,
                 'verified_files': review.output_count,
                 'delivery_dir': task.delivery_dir if task and review.output_count else None,

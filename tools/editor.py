@@ -1,10 +1,13 @@
 """Run the workbench’s pinned PhotoCraft CLI without a shell."""
+from contextvars import ContextVar
 import json
 from pathlib import Path
 import subprocess
 
 
 VERSION = '0.23.1'
+# A caller may opt into a per-task subprocess runner when working on disposable files.
+staged_runner = ContextVar('staged_runner', default=None)
 
 
 class Editor:
@@ -15,10 +18,9 @@ class Editor:
             raise ValueError(f'Expected PhotoCraft {VERSION}, got {self.version}')
 
     def call(self, *arguments):
-        proc = subprocess.run(
-            [str(self.binary), *map(str, arguments)],
-            capture_output=True, text=True,
-        )
+        command = [str(self.binary), *map(str, arguments)]
+        runner = staged_runner.get()
+        proc = runner(command) if runner else subprocess.run(command, capture_output=True, text=True)
         if proc.returncode:
             message = proc.stderr.strip() or proc.stdout.strip()
             raise RuntimeError(message or f"PhotoCraft exited with status {proc.returncode}")

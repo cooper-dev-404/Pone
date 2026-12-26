@@ -1,10 +1,13 @@
 """一次运行的控制信号。暂停只在可安全等待的位置确认，不持有引擎提交锁。"""
 from __future__ import annotations
 
+from contextvars import ContextVar
+from dataclasses import dataclass
 import os
 import secrets
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Callable
@@ -77,14 +80,27 @@ class TurnControl:
 
     def infer(self, command: list[str], timeout: float = 90) -> None:
         """只管理本次推理的子进程，等待暂停的时间不占用推理超时。"""
+        code = self._run(command, timeout, subprocess.DEVNULL, subprocess.DEVNULL)
+        if code:
+            raise subprocess.CalledProcessError(code, command)
+
+    def run_cli(self, command: list[str]) -> subprocess.CompletedProcess:
+        """只接管临时稿和只读渲染。使用临时文件避免等待时填满 stdout/stderr 管道。"""
+        with tempfile.TemporaryFile('w+t') as out, tempfile.TemporaryFile('w+t') as err:
+            code = self._run(command, float('inf'), out, err)
+            out.seek(0)
+            err.seek(0)
+            return subprocess.CompletedProcess(command, code, out.read(), err.read())
+
+    def _run(self, command: list[str], timeout: float, stdout, stderr) -> int:
         if not self.checkpoint():
-            raise InterruptedError('已停止抠图。')
-        child = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            raise InterruptedError('已停止本次计算。')
+        child = subprocess.Popen(command, stdout=stdout, stderr=stderr)
         remaining = timeout
         try:
             while child.poll() is None:
                 if not self.checkpoint(child):
-                    raise InterruptedError('已停止抠图。')
+                    raise InterruptedError('已停止本次计算。')
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(command, timeout)
                 start = time.monotonic()
@@ -92,8 +108,9 @@ class TurnControl:
                     child.wait(timeout=min(remaining, 0.08))
                 except subprocess.TimeoutExpired:
                     remaining -= time.monotonic() - start
-            if child.returncode:
-                raise subprocess.CalledProcessError(child.returncode, command)
+            if not self.checkpoint():
+                raise InterruptedError('已停止本次计算。')
+            return child.returncode
         finally:
             if child.poll() is None:
                 child.terminate()
@@ -102,3 +119,23 @@ class TurnControl:
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait()
+
+
+@dataclass
+class WriteScope:
+    session_id: str
+    check: Callable[[], None]
+    generated_assets: dict[tuple[str, str], bytes]
+    protect_text: bool = False
+    auto_layout: bool = False
+    cost_limit: Callable[[], bool] | None = None
+    control: TurnControl | None = None
+
+
+# 工具可嵌套调用引擎。不同会话的取消信号和画布检查不能共用可变字段。
+write_scope: ContextVar[WriteScope | None] = ContextVar('write_scope', default=None)
+
+
+def current_control() -> TurnControl | None:
+    scope = write_scope.get()
+    return scope.control if scope else None

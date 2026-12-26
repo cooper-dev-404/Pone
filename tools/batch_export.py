@@ -372,9 +372,6 @@ def deliver(editor, sources, variants, formats, destination, *, mode='document',
                 composite.unlink()
             documents.append({'source': source.name, 'source_pixels': size, 'outputs': outputs})
 
-        for source, expected in revisions.items():
-            if source_revision(source) != expected:
-                raise RuntimeError(f'{source.name} 在出图时发生变化，请保存稿件后重新出图。')
         manifest = {'version': 1, 'engine': editor.version, 'color_space': 'sRGB', 'documents': documents}
         if mode != 'document':
             manifest['mode'] = mode
@@ -383,6 +380,9 @@ def deliver(editor, sources, variants, formats, destination, *, mode='document',
             raise FileExistsError(f'交付目录已存在：{final}')
         if before_publish:
             before_publish()
+        for source, expected in revisions.items():
+            if source_revision(source) != expected:
+                raise RuntimeError(f'{source.name} 在出图时发生变化，请保存稿件后重新出图。')
         stage.rename(final)
     return final
 

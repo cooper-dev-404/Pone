@@ -224,6 +224,7 @@ class TurnReview:
     failures: dict[tuple[str, str, str], str] = field(default_factory=dict)
     warnings: dict[tuple[str, int], str] = field(default_factory=dict)
     exports: dict[tuple[str, ...], str] = field(default_factory=dict)
+    deferred_exports: set[tuple[str, ...]] = field(default_factory=set)
     before: dict[str, tuple[str, dict[int, str]]] = field(default_factory=dict)
 
     def _document(self, path: Any) -> str:
@@ -271,6 +272,9 @@ class TurnReview:
             return
         if tool == 'batch_export':
             sources = self._sources(args)
+            self.deferred_exports.discard(sources)
+            if result.get('deferred'):
+                self.deferred_exports.add(sources)
             if ok:
                 self.exports.pop(sources, None)
                 self.delivered[sources] = result
@@ -305,6 +309,7 @@ class TurnReview:
         for sources in list(self.delivered):
             if doc in sources:
                 del self.delivered[sources]
+                self.deferred_exports.add(sources)
                 self.exports[sources] = '导出后又修改了源稿，请重新导出。'
 
         # 同一稿件内按 ID 跟踪排版状态。另存继承源图层告警，撤销恢复快照前的告警。
