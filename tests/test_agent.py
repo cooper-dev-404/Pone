@@ -2039,6 +2039,56 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(len(list(folder.iterdir())), 1)
         self.assertEqual(len(fixed['tool_trace'][0]['result']['manifest']['documents'][0]['outputs']), 3)
 
+    def test_resume_after_edit_and_after_export_without_repeating_effects(self):
+        from unittest.mock import Mock
+        from agent.model_client import ChatTurnResult, ModelAPIError
+        from agent.orchestrator import AgentOrchestrator
+
+        doc = self.tmp / '续稿.psd'
+        shutil.copyfile(PRACTICE / '产品合成.psd', doc)
+        folder = self.tmp / '交付'
+
+        def call(name, **args):
+            return {'function': {'name': name, 'arguments': json.dumps(args)}}
+
+        move = call('edit_text_layer', layer=5, dx=20)
+        export = call('batch_export', output_dir=str(folder))
+
+        def turn(*calls, first=False, interrupt=True):
+            planner = Mock()
+            planner.chat.side_effect = [
+                ChatTurnResult(tool_calls=list(calls)),
+                ModelAPIError('模拟中断') if interrupt else ChatTurnResult(content='已完成并导出三个尺寸'),
+            ]
+            backend = EngineBackend(cli_binary=self.cli, snapshot_dir=self.tmp / 'snapshots')
+            runtime = AgentRuntime(self.cfg, backend=backend)
+            orch = AgentOrchestrator(self.cfg, runtime.registry, planner, self.tmp / 'sessions')
+            return orch.run_turn('标题右移20像素并导出三个尺寸' if first else '继续',
+                                 session_id='draft', context={'document_path': str(doc)} if first else None)
+
+        def title_x():
+            return next(l for l in self.backend.inspect(str(doc))['layers'] if l['id'] == 5)['bounds'][0]
+
+        x = title_x()
+        first = turn(move, first=True)
+        self.assertEqual(first['stop_reason'], 'planner_error')
+        self.assertEqual(title_x(), x + 20)
+        edited = doc.read_bytes()
+        second = turn(move, export)
+        self.assertEqual(second['stop_reason'], 'planner_error')
+        self.assertEqual(second['task_progress']['verified_files'], 3)
+        self.assertTrue(second['tool_trace'][0]['reused'])
+        self.assertEqual(second['write_calls_dispatched'], 1)
+        folder_before = list(folder.iterdir())
+        self.assertEqual(len(folder_before), 1)
+        final = turn(call('batch_export'), interrupt=False)
+        self.assertEqual(final['stop_reason'], 'completed', final['reply'])
+        self.assertEqual(final['task_progress']['task_id'], first['task_progress']['task_id'])
+        self.assertEqual(final['task_progress']['verified_files'], 3)
+        self.assertEqual(final['tool_calls_dispatched'], 0)
+        self.assertEqual(doc.read_bytes(), edited)
+        self.assertEqual(list(folder.iterdir()), folder_before)
+
     def test_hidden_and_overlapping_title_can_be_repaired_before_export(self):
         from unittest.mock import Mock
         from agent.model_client import ChatTurnResult

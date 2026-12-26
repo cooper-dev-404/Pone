@@ -41,6 +41,230 @@ def check_history(test, messages):
     test.assertFalse(pending)
 
 
+class DeliveryRecovery(unittest.TestCase):
+    """真实会话文件与受控工具。每次 run_turn 都重建编排器。"""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.doc = self.root / '海报.psd'
+        self.doc.write_bytes(b'original')
+        self.folder = self.root / '交付'
+        self.folder.mkdir()
+        self.file = self.folder / 'cover.png'
+        self.file.write_bytes(b'cover')
+        self.manifest = {'documents': [{'source': self.doc.name, 'outputs': [
+            {'file': self.file.name, 'bytes': 5, 'pixels': [800, 600]},
+        ]}]}
+        self.manifest_file = self.folder / '交付清单.json'
+        self.manifest_file.write_text(json.dumps(self.manifest))
+        self.result = {'delivery_dir': str(self.folder), 'manifest': self.manifest}
+        self.cfg = AgentConfig()
+        self.planner = Mock()
+        self.registry = DesignToolRegistry(SimpleNamespace(is_bridge=False), self.planner, self.cfg)
+        self.registry.call = Mock(return_value={'mode': 'headless', 'output': str(self.doc), 'layer_id': 5})
+        self.edit = call('edit_text_layer', {'layer': 5, 'dx': 20})
+        self.export = call('batch_export', {'output_dir': str(self.root)})
+
+    def restart(self):
+        return AgentOrchestrator(self.cfg, self.registry, self.planner, self.root / 'sessions')
+
+    def turn(self, *steps, text='继续', context=None, sid='draft'):
+        self.planner.chat.side_effect = [*steps, ChatTurnResult(content='已完成')]
+        orch = self.restart()
+        out = orch.run_turn(text, session_id=sid, context=context)
+        check_history(self, orch.get_or_create_session(sid).messages)
+        return out
+
+    def interrupt(self, *calls, text='改标题并导出一个尺寸'):
+        from agent.model_client import ModelAPIError
+        return self.turn(batch(*calls), ModelAPIError('模拟规划中断'), text=text,
+                         context={'document_path': str(self.doc)})
+
+    def test_restart_keeps_goal_after_history_truncation_and_reuses_commits(self):
+        stopped = self.interrupt(self.edit)
+        self.assertEqual(stopped['stop_reason'], 'planner_error')
+        orch = self.restart()
+        session = orch.get_or_create_session('draft')
+        session.messages = session.messages[:1]
+        orch._save_session(session)
+        self.assertEqual(self.turn()['stop_reason'], 'needs_review')
+        self.registry.call.return_value = self.result
+        out = self.turn(batch(self.edit, self.export))
+        self.assertEqual(stopped['task_progress']['task_id'], out['task_progress']['task_id'])
+        self.assertEqual(out['stop_reason'], 'completed')
+        self.assertEqual(out['write_calls_dispatched'], 1)
+        self.assertEqual(out['task_progress']['reused_calls'], 1)
+        self.assertTrue(out['tool_trace'][0]['reused'])
+        self.assertEqual(self.registry.call.call_count, 2)
+        self.assertEqual(self.restart().latest_session()['pending_deliveries'], [])
+
+    def test_version_or_document_conflict_never_dispatches(self):
+        self.interrupt(self.edit)
+        other = self.root / 'other.psd'
+        other.write_bytes(b'B')
+        self.planner.chat.reset_mock()
+        for path in (other, self.doc):
+            if path == self.doc:
+                path.write_bytes(b'manual')
+            out = self.turn(batch(self.edit), context={'document_path': str(path)})
+            self.assertEqual(out['stop_reason'], 'resume_conflict')
+            self.assertEqual(out['tool_trace'], [])
+        self.planner.chat.assert_not_called()
+        self.registry.call.assert_called_once()
+        self.assertEqual(self.doc.read_bytes(), b'manual')
+
+    def test_model_cannot_redirect_resumed_export(self):
+        self.interrupt(self.edit)
+        out = self.turn(batch(call('batch_export', {'sources': ['另一个.psd']})))
+        self.assertEqual(out['stop_reason'], 'resume_conflict')
+        self.registry.call.assert_called_once()
+
+    def test_save_as_followed_by_interruption_uses_copy(self):
+        copy = self.root / 'copy.psd'
+        copy.write_bytes(b'copy')
+        self.registry.call.return_value = {'mode': 'headless', 'output': str(copy)}
+        self.interrupt(call('resize_canvas', {'height': 800, 'output_path': str(copy)}), text='另存并导出')
+        self.manifest['documents'][0]['source'] = copy.name
+        self.manifest_file.write_text(json.dumps(self.manifest))
+        self.registry.call.return_value = self.result
+        out = self.turn(batch(self.export))
+        self.assertEqual(out['stop_reason'], 'completed')
+        self.assertEqual(out['tool_trace'][0]['args']['sources'], [str(copy)])
+
+    def test_receipt_rechecked_on_resume(self):
+        self.registry.call.return_value = self.result
+        self.interrupt(self.export, text='导出一个尺寸')
+        self.assertEqual(len(self.restart().latest_session()['pending_deliveries']), 1)
+        out = self.turn(batch(self.export))
+        self.assertEqual(out['stop_reason'], 'completed')
+        self.assertEqual(out['task_progress']['verified_files'], 1)
+        self.assertEqual(out['tool_calls_dispatched'], 0)
+        self.registry.call.assert_called_once()
+
+    def test_mutated_and_deleted_output_require_new_export(self):
+        self.registry.call.return_value = self.result
+        self.interrupt(self.export, text='导出一个尺寸')
+        self.file.write_bytes(b'other')
+        self.assertEqual(self.turn()['stop_reason'], 'needs_review')
+        self.file.unlink()
+        self.assertEqual(self.turn()['stop_reason'], 'needs_review')
+        self.registry.call.assert_called_once()
+
+    def test_retry_of_failed_target_survives_restart(self):
+        self.registry.call.side_effect = [ValueError('找不到图层 A'), {'layer_id': 5}, self.result]
+        self.interrupt(call('edit_text_layer', {'layer': 'A', 'text': '上新'}, 'failed'))
+        blocked = self.turn(batch(self.export))
+        self.assertTrue(blocked['tool_trace'][0]['deferred'])
+        fixed = self.turn(batch(call('edit_text_layer', {'layer': 5, 'text': '上新', 'retry_of': 'failed'}),
+                                self.export))
+        self.assertEqual(fixed['stop_reason'], 'completed', fixed['reply'])
+
+    def test_crash_after_dispatch_before_receipt_is_not_replayed(self):
+        self.registry.call.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.interrupt(self.edit)
+        pending = self.restart().latest_session()['pending_deliveries'][0]
+        self.assertEqual(pending['in_flight'], 'edit_text_layer')
+        out = self.turn(batch(self.edit))
+        self.assertEqual(out['stop_reason'], 'resume_conflict')
+        self.assertIn('结果未确认', out['reply'])
+        self.registry.call.assert_called_once()
+
+    def test_new_instruction_and_other_session_do_not_inherit_checkpoint(self):
+        self.interrupt(self.edit)
+        for sid in ('other', 'draft'):
+            out = self.turn(batch(self.edit), text='再往右移20像素', context={'document_path': str(self.doc)}, sid=sid)
+            self.assertFalse(out['task_progress']['resumed'])
+            self.assertEqual(out['write_calls_dispatched'], 1)
+        self.assertEqual(self.registry.call.call_count, 3)
+
+    def test_resume_recognizes_resolved_layer_id_and_retains_original_destination(self):
+        self.registry.call.side_effect = [
+            {'mode': 'headless', 'output': str(self.doc), 'layer_id': 5}, OSError('磁盘已满'), self.result,
+        ]
+        self.interrupt(call('edit_text_layer', {'layer': '标题', 'dx': 20}), self.export)
+        out = self.turn(batch(self.edit, call('batch_export')))
+        self.assertEqual(out['stop_reason'], 'completed', out['reply'])
+        self.assertTrue(out['tool_trace'][0]['reused'])
+        self.assertEqual(self.registry.call.call_args.args[1]['output_dir'], str(self.root))
+        self.assertIn(str(self.folder), out['reply'])
+
+    def test_resume_keeps_layout_warning_until_original_layer_is_repaired(self):
+        self.registry.call.side_effect = [
+            {'layer_id': 5, 'verification_warnings': ['标题与副标题重叠']},
+            {'layer_id': 5, 'verification_warnings': []}, self.result,
+        ]
+        self.interrupt(self.edit, self.export)
+        blocked = self.turn(batch(self.export))
+        self.assertTrue(blocked['tool_trace'][0]['deferred'])
+        self.assertIn('重叠', blocked['reply'])
+        fixed = self.turn(batch(call('edit_text_layer', {'layer': 5, 'y': 120}), self.export))
+        self.assertEqual(fixed['stop_reason'], 'completed', fixed['reply'])
+
+    def test_resume_rechecks_source_and_output_after_planning(self):
+        self.registry.call.return_value = self.result
+        self.interrupt(self.export, text='导出一个尺寸')
+
+        def replace_output(**kwargs):
+            self.file.write_bytes(b'other')
+            return ChatTurnResult(content='已导出一个尺寸')
+
+        self.planner.chat.side_effect = replace_output
+        out = self.restart().run_turn('继续', session_id='draft')
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.assertNotIn('已导出一个尺寸', out['reply'])
+
+        def replace_source(**kwargs):
+            self.doc.write_bytes(b'new version')
+            return batch(self.export)
+
+        self.planner.chat.side_effect = replace_source
+        out = self.restart().run_turn('继续', session_id='draft')
+        self.assertEqual(out['stop_reason'], 'resume_conflict')
+        self.registry.call.assert_called_once()
+
+    def test_failed_save_as_never_falls_back_to_original_even_on_explicit_replay(self):
+        copy = str(self.root / '副本.psd')
+        self.registry.call.side_effect = OSError('写入失败')
+        self.interrupt(call('resize_canvas', {'height': 800, 'output_path': copy}), text='另存并导出')
+        out = self.turn(batch(call('edit_text_layer', {'document_path': str(self.doc), 'layer': 5, 'dx': 20})))
+        self.assertEqual(out['stop_reason'], 'resume_conflict')
+        self.registry.call.assert_called_once()
+
+    def test_refuses_redirect_to_a_new_output_folder(self):
+        self.registry.call.return_value = self.result
+        self.interrupt(self.export, text='导出一个尺寸')
+        out = self.turn(batch(call('batch_export', {'output_dir': str(self.root / 'other')})))
+        self.assertEqual(out['stop_reason'], 'resume_conflict')
+        self.registry.call.assert_called_once()
+
+    def test_manifest_must_match_source_and_refer_to_distinct_local_files(self):
+        for change in ('source', 'file', 'duplicate'):
+            with self.subTest(change=change):
+                doc = {'source': self.doc.name, 'outputs': [{'file': self.file.name, 'bytes': 5}]}
+                if change == 'source':
+                    doc['source'] = '另一稿.psd'
+                elif change == 'file':
+                    (self.root / 'outside').write_bytes(b'cover')
+                    doc['outputs'][0]['file'] = '../outside'
+                else:
+                    doc['outputs'] *= 2
+                self.manifest['documents'] = [doc]
+                self.manifest_file.write_text(json.dumps(self.manifest))
+                self.registry.call.return_value = self.result
+                out = self.turn(batch(self.export), text='导出', context={'document_path': str(self.doc)})
+                self.assertEqual(out['stop_reason'], 'needs_review')
+                self.assertEqual(out['task_progress']['verified_files'], 0)
+
+    def test_failed_checkpoint_prevents_dispatch(self):
+        with patch('agent.orchestrator._atomic_write_json', side_effect=OSError('无写入空间')):
+            out = self.interrupt(self.edit)
+        self.assertEqual(out['stop_reason'], 'resume_conflict')
+        self.registry.call.assert_not_called()
+
+
 class TurnReplay(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()

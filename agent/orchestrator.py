@@ -23,12 +23,13 @@ from .context_opt import (
     maybe_compact_intra_turn,
     offload_large_tool_result,
 )
+from .delivery_task import DeliveryTask, action_key, revision, wants_resume
 from .engine_backend import CanvasChanged, WriteScope, canvas_identity, write_scope
 from .model_client import ModelAPIError, OpenAICompatClient, UsageStats
 from .tools_registry import DesignToolRegistry
 from .turn_harness import (
     InvalidToolArguments, TurnGuard, TurnReview, normalize_calls, parse_call, review_message,
-    action_signature, export_count, requests_export, validate_arguments,
+    _document_key, action_signature, export_count, requests_export, validate_arguments,
 )
 
 
@@ -100,6 +101,7 @@ class AgentSession:
     ui_items: list[dict[str, Any]] = field(default_factory=list)
     usage: UsageStats = field(default_factory=UsageStats)
     active_document: str | None = None
+    deliveries: dict[str, DeliveryTask] = field(default_factory=dict)
     last_doc_fingerprint: str = ''
     last_layer_names: list[str] = field(default_factory=list)
     frozen_tools_schema: list[dict[str, Any]] | None = None
@@ -155,12 +157,13 @@ class AgentOrchestrator:
     def _latest_pointer(self) -> Path:
         return self._persist_dir / 'latest.json'
 
-    def _save_session(self, session: AgentSession) -> None:
+    def _save_session(self, session: AgentSession) -> bool:
         try:
             self._persist_dir.mkdir(parents=True, exist_ok=True)
             payload = {
                 'session_id': session.session_id,
                 'active_document': session.active_document,
+                'deliveries': [t.serialize() for t in session.deliveries.values()],
                 'last_doc_fingerprint': session.last_doc_fingerprint,
                 'prefix_hash': session.prefix_hash,
                 'epoch_compactions': session.epoch_compactions,
@@ -181,8 +184,9 @@ class AgentOrchestrator:
             target = self._session_file(session.session_id)
             _atomic_write_json(target, payload)
             _atomic_write_json(self._latest_pointer(), {'session_id': session.session_id, 'updated_at': session.updated_at})
-        except Exception:
-            pass
+            return True
+        except (OSError, TypeError, ValueError):
+            return False
 
     def _load_session_from_disk(self, session_id: str) -> AgentSession | None:
         path = self._session_file(session_id)
@@ -190,7 +194,7 @@ class AgentOrchestrator:
             return None
         try:
             raw = json.loads(path.read_text(encoding='utf-8'))
-            if not isinstance(raw, dict):
+            if not isinstance(raw, dict) or raw.get('session_id', session_id) != session_id:
                 return None
             msgs = raw.get('messages')
             if not isinstance(msgs, list) or not msgs:
@@ -211,7 +215,15 @@ class AgentOrchestrator:
                 calls=int(u.get('calls') or 0),
                 missing_usage_calls=int(u.get('missing_usage_calls') or 0),
             )
+            deliveries = {}
+            for entry in raw.get('deliveries') or []:
+                try:
+                    task = DeliveryTask(**entry)
+                    deliveries[task.document] = task
+                except (TypeError, ValueError):
+                    continue
             return AgentSession(
+                deliveries=deliveries,
                 session_id=str(raw.get('session_id') or session_id),
                 system_prompt=self._system_prompt,
                 messages=msgs,
@@ -263,6 +275,7 @@ class AgentOrchestrator:
         return {
             'session_id': session.session_id,
             'active_document': session.active_document,
+            'pending_deliveries': [t.summary() for t in session.deliveries.values()],
             'ui_items': session.ui_items[-MAX_PERSISTED_UI_ITEMS:],
             'usage': session.usage.to_dict(),
             'prefix_hash': session.prefix_hash,
@@ -461,6 +474,44 @@ class AgentOrchestrator:
             ctx_lines.append('视觉模型未配（无需调 canvas_observe）')
         if not self.config.image_gen.is_configured():
             ctx_lines.append('生图模型未配（无法凭空生成或替换新主体，遇到生成新物体需求直接引导用户配置开源生图 Key 或提供本地素材图，切勿用内容识别填充冒充生图）')
+        protect_text = bool(re.search(r'(?:不(?:要|能|可|许)?|避免|别|禁止|勿).{0,6}(?:遮|挡|重叠|叠字|盖住)', raw_user_text))
+        review = TurnReview(
+            live_document=canvas_id[0] if canvas_id else None,
+            export_requested=requests_export(raw_user_text),
+            requested_count=export_count(raw_user_text),
+            require_text_edit=bool(re.search(
+                r'(?:^|[，、。]|请|帮我|先)(?:修改|改|更换)(?:主|海报)?(?:标题|文案|字)(?:并|再|后|为|成|[，、])',
+                raw_user_text,
+            )),
+        )
+        active = _document_key(session.active_document)
+        resume = wants_resume(raw_user_text, ctx)
+        resumed = False
+        conflict = None
+        task = None
+        if resume and (session.deliveries or ctx.get('resume_task') is True):
+            task = session.deliveries.get(active) if not live else None
+            if not task:
+                conflict = '当前稿件没有匹配的待交付任务。请切回原稿，或明确说明新的操作。'
+            else:
+                conflict = task.conflict()
+                if not conflict:
+                    resumed = True
+                    protect_text = protect_text or task.protect_text
+                    ctx_lines.append(task.restore(review))
+        elif not live:
+            task = DeliveryTask.start(session.active_document, raw_user_text, review, protect_text)
+
+        # 写前记录未决状态，写后再记录结果。进程异常退出时不会把未知结果当成未执行。
+        def checkpoint() -> bool:
+            if task is None:
+                return True
+            for path, previous in list(session.deliveries.items()):
+                if previous is task:
+                    del session.deliveries[path]
+            session.deliveries[task.document] = task
+            return self._save_session(session)
+
         if ctx_lines:
             user_content = f'[画布上下文：{"；".join(ctx_lines)}]\n{user_content}'
 
@@ -476,20 +527,11 @@ class AgentOrchestrator:
         cancelled = False
         stop_reason = 'completed'
         stalled_batches = 0
-        failed_output = None
-        guard = TurnGuard()
+        failed_output = task.failed_output if task and resumed else None
+        replay_keys = set(task.actions) if task and resumed else set()
+        guard = TurnGuard(generated=bool(resumed and task and task.generated))
         generated_assets: dict[tuple[str, str], bytes] = {}
         cached_request = None
-        protect_text = bool(re.search(r'(?:不(?:要|能|可|许)?|避免|别|禁止|勿).{0,6}(?:遮|挡|重叠|叠字|盖住)', raw_user_text))
-        review = TurnReview(
-            live_document=canvas_id[0] if canvas_id else None,
-            export_requested=requests_export(raw_user_text),
-            requested_count=export_count(raw_user_text),
-            require_text_edit=bool(re.search(
-                r'(?:^|[，、。]|请|帮我|先)(?:修改|改|更换)(?:主|海报)?(?:标题|文案|字)(?:并|再|后|为|成|[，、])',
-                raw_user_text,
-            )),
-        )
         turn_start_cost = session.usage.estimated_cost_cny
         missing_usage_before = session.usage.missing_usage_calls
         dispatched = writes = 0
@@ -500,6 +542,8 @@ class AgentOrchestrator:
             return round(session.usage.estimated_cost_cny - turn_start_cost, 6) >= max_turn_cost
 
         def check_target() -> None:
+            if task and revision(task.document) != task.version:
+                raise CanvasChanged('交付任务的源稿已改变，已停止提交。')
             if cancel_ev.is_set():
                 raise InterruptedError('已停止，取消后续写入。')
             backend = self.registry.backend
@@ -517,6 +561,9 @@ class AgentOrchestrator:
 
         scope = WriteScope(session.session_id, check_target, generated_assets, protect_text)
         for step in range(1, max_steps + 1):
+            if conflict:
+                stop_reason = 'resume_conflict'
+                break
             if cancel_ev.is_set():
                 cancelled = True
                 break
@@ -569,14 +616,23 @@ class AgentOrchestrator:
             ):
                 stop_reason = 'incomplete'
                 break
+            if task:
+                conflict = task.conflict()
+                if conflict:
+                    stop_reason = 'resume_conflict'
+                    break
             calls = normalize_calls(turn.tool_calls)
             if not calls:
+                if task and task.delivery_dir:
+                    task.refresh_receipt(review)
                 review.finalize(None if live else session.active_document, turn.content)
                 if review.has_issues():
                     stop_reason = 'needs_review'
                     break
+                if resumed and task and review.output_count and task.delivery_dir not in turn.content:
+                    turn.content = (turn.content + f'\n已核实 {review.output_count} 份文件，交付目录为 `{task.delivery_dir}`。').strip()
                 if buffered:
-                    _emit('delta', {'kind': 'content', 'text': ''.join(buffered)})
+                    _emit('delta', {'kind': 'content', 'text': turn.content})
             assistant_msg: dict[str, Any] = {'role': 'assistant', 'content': turn.content or ''}
             if calls:
                 assistant_msg['tool_calls'] = calls
@@ -600,12 +656,16 @@ class AgentOrchestrator:
                 tool_name = tc['function']['name']
                 parsed_args: dict[str, Any] = {}
                 spec = None
+                tracked = False
 
-                def record(payload: dict[str, Any], *, ok: bool = False, model_result: Any = None) -> None:
-                    nonlocal failed_output
+                def record(payload: dict[str, Any], *, ok: bool = False, model_result: Any = None,
+                           reused: bool = False) -> None:
+                    nonlocal failed_output, conflict
                     if not live and parsed_args.get('output_path') and tool_name in DOC_PATH_AUTO_FILL_TOOLS:
                         failed_output = None if ok else parsed_args['output_path']
                     entry = {'tool': tool_name, 'args': parsed_args, 'ok': ok, 'tool_call_id': tc['id'], 'step': step}
+                    if reused:
+                        entry['reused'] = True
                     if ok:
                         entry['result'] = payload
                     else:
@@ -615,8 +675,16 @@ class AgentOrchestrator:
                         (spec is not None and spec.risk != 'safe')
                         or (tool_name == 'snapshot_undo' and parsed_args.get('action') == 'undo')
                     )
-                    if tool_name in ('batch_export', 'canvas_observe') or (doc_write and not payload.get('blocked')):
+                    if not reused and (tool_name in ('batch_export', 'canvas_observe')
+                                       or (doc_write and not payload.get('blocked'))):
                         review.record(tool_name, parsed_args, payload, ok, tc['id'])
+                    if task and tracked:
+                        if ok:
+                            task.committed(tool_name, parsed_args, payload)
+                            if tool_name == 'snapshot_undo':
+                                replay_keys.clear()
+                        task.in_flight = ''
+                        task.save_review(review, failed_output)
                     feedback = payload if model_result is None else model_result
                     if budget_notice and isinstance(feedback, dict):
                         feedback = {**feedback, '_budget_notice': budget_notice}
@@ -626,8 +694,13 @@ class AgentOrchestrator:
                         'kind': 'tool', 'tool': tool_name, 'ok': ok, 'detail': content[:400],
                         'variants': payload.get('variants_created'),
                     })
+                    if tracked and not checkpoint():
+                        conflict = '无法保存工具执行记录，已停止后续操作，请检查稿件。'
                     _emit('tool_result', {'tool': tool_name, 'ok': ok, 'result': payload, 'tool_call_id': tc['id']})
 
+                if conflict:
+                    record({'blocked': True, 'error': conflict})
+                    continue
                 if cancel_ev.is_set():
                     record({'cancelled': True, 'message': '用户已停止本次生成。'})
                     continue
@@ -656,15 +729,35 @@ class AgentOrchestrator:
                     if not live:
                         _use_active_document(tool_name, parsed_args, session.active_document)
                     spec = self.registry.get(tool_name)
-                    if tool_name == 'batch_export':
-                        blocker = review.export_blocker(parsed_args)
-                        if blocker:
-                            record({'blocked': True, 'deferred': True, 'error': blocker})
-                            continue
                     if spec is None and tool_name != 'describe_tool':
                         raise ValueError(f'未知工具：{tool_name}')
                     if spec:
                         validate_arguments(spec.input_schema, parsed_args, tool_name)
+                    is_undo = tool_name == 'snapshot_undo' and parsed_args.get('action') == 'undo'
+                    is_write = is_undo or (spec is not None and spec.risk != 'safe')
+                    if task and resumed and is_write and not task.allows_resume(tool_name, parsed_args):
+                        conflict = '恢复期间请求写入其他稿件，已暂停。请明确指定新的工作稿。'
+                        record({'blocked': True, 'error': conflict})
+                        continue
+                    if tool_name == 'batch_export':
+                        if task and task.matches(tool_name, parsed_args):
+                            if resumed:
+                                parsed_args = {**task.export_options, **parsed_args}
+                            task.export_options = {k: v for k, v in parsed_args.items()
+                                                   if k in spec.input_schema['properties'] and k != 'sources'}
+                        blocker = review.export_blocker(parsed_args)
+                        if blocker:
+                            record({'blocked': True, 'deferred': True, 'error': blocker})
+                            continue
+                    if task and is_write and task.matches(tool_name, parsed_args):
+                        key = action_key(tool_name, parsed_args)
+                        if key in replay_keys:
+                            record({'reused': True, 'message': '此前已提交相同操作，未再次执行。'},
+                                   ok=True, reused=True)
+                            continue
+                        if tool_name == 'batch_export' and task.delivery_key == key and task.refresh_receipt(review):
+                            record({'reused': True, 'delivery_dir': task.delivery_dir}, ok=True, reused=True)
+                            continue
                     external = self.registry.uses_image_api(tool_name, parsed_args)
                     signature = action_signature(tool_name, parsed_args, external)
                     blocked = guard.check(tool_name, signature, external)
@@ -689,8 +782,6 @@ class AgentOrchestrator:
                     record({'blocked': True, 'error': blocked})
                     continue
 
-                is_undo = tool_name == 'snapshot_undo' and parsed_args.get('action') == 'undo'
-                is_write = is_undo or (spec is not None and spec.risk != 'safe')
                 if is_write and writes >= self.config.max_writes_per_turn:
                     stop_reason = 'tool_limit'
                     record({'blocked': True, 'error': '本轮写入已达上限，未执行后续请求。'})
@@ -728,6 +819,18 @@ class AgentOrchestrator:
                 if cancel_ev.is_set():
                     record({'cancelled': True, 'message': '用户已停止本次生成。'})
                     continue
+                if task and is_write and task.matches(tool_name, parsed_args):
+                    conflict = task.conflict()
+                    if conflict:
+                        record({'blocked': True, 'error': conflict})
+                        continue
+                    task.in_flight = tool_name
+                    if not checkpoint():
+                        task.in_flight = ''
+                        conflict = '无法保存任务进度，本次写入未执行。请检查会话目录。'
+                        record({'blocked': True, 'error': conflict})
+                        continue
+                    tracked = True
                 dispatched += 1
                 writes += int(is_write)
                 guard.started(tool_name, signature)
@@ -791,11 +894,15 @@ class AgentOrchestrator:
             if cost_limit_reached():
                 stop_reason = 'cost_limit'
                 break
+            if conflict:
+                stop_reason = 'resume_conflict'
+                break
             if stop_reason in ('canvas_changed', 'tool_limit'):
                 break
             # 允许模型根据错误自纠一次，连续两批都未进入执行则收尾。
             batch = tool_trace[trace_start:]
-            if all(t.get('blocked') or t.get('invalid_arguments') or t.get('cancelled') for t in batch):
+            if all(t.get('blocked') or t.get('invalid_arguments') or t.get('cancelled')
+                   or t.get('reused') for t in batch):
                 stalled_batches += 1
                 if stalled_batches >= 2:
                     stop_reason = 'no_progress'
@@ -805,6 +912,9 @@ class AgentOrchestrator:
         else:
             stop_reason = 'step_limit'
 
+        if task and task.delivery_dir and stop_reason != 'completed' and not conflict:
+            if task.refresh_receipt(review):
+                review.finalize(task.document, '')
         issues = review.issues()
         if cancelled:
             stop_reason = 'cancelled'
@@ -813,6 +923,7 @@ class AgentOrchestrator:
                 final_text += f'停止前已有修改，最近快照为 {review.latest_snapshot}。'
         elif stop_reason != 'completed':
             reason = {
+                'resume_conflict': conflict or '无法安全恢复交付任务',
                 'step_limit': '已达到本轮步数上限',
                 'cost_limit': '已达到本轮估算费用上限',
                 'tool_limit': '已达到本轮工具调用或写入上限',
@@ -824,9 +935,11 @@ class AgentOrchestrator:
             }[stop_reason]
             successes = [t for t in tool_trace if t['ok']]
             deliveries = [t['result']['delivery_dir'] for t in successes if t['result'].get('delivery_dir')]
-            final_text = f'{reason}。本轮 {len(tool_trace)} 个工具请求中有 {len(successes)} 个成功。'
+            final_text = f'{reason.rstrip("。")}。本轮 {len(tool_trace)} 个工具请求中有 {len(successes)} 个成功。'
             if stop_reason == 'needs_review':
                 final_text = reason + '。'
+            if stop_reason == 'resume_conflict' and not tool_trace:
+                final_text = reason
             if issues:
                 final_text += '\n' + review_message(issues)
             elif stop_reason == 'no_progress':
@@ -841,6 +954,13 @@ class AgentOrchestrator:
         if final_text:
             session.ui_items.append({'kind': 'assistant', 'text': final_text})
 
+        if task and not conflict:
+            if stop_reason == 'completed':
+                session.deliveries.pop(task.document, None)
+            else:
+                task.save_review(review, failed_output)
+                session.deliveries[task.document] = task
+
         summary = {
             'session_id': session.session_id,
             'active_document': session.active_document if not live else None,
@@ -849,9 +969,13 @@ class AgentOrchestrator:
             'stop_reason': stop_reason,
             'pending_issues': issues,
             'task_progress': {
+                'task_id': task.task_id if task else None,
+                'resumed': resumed,
+                'reused_calls': sum(bool(t.get('reused')) for t in tool_trace),
                 'successful_actions': sorted(review.performed),
                 'export_requested': review.export_requested,
                 'verified_files': review.output_count,
+                'delivery_dir': task.delivery_dir if task and review.output_count else None,
             },
             'tool_calls_dispatched': dispatched,
             'write_calls_dispatched': writes,
