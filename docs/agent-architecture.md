@@ -94,7 +94,7 @@
 | `edit_text_layer` | 修改文字内容、字体、DPI 精确像素字号（`size_px`）、一键加粗（`bold`）、颜色、水平居中与自动防爆框缩字号（`auto_fit`），并自动 `type.info` 硬核验 |
 | `create_text_layer` | 一步新建顶部可编辑文字层（副标题/祝福语/角标）：自动继承中文字体与配色、按文档 DPI 精确换算像素字号、自动居中与防超出画布 |
 | `resize_canvas` | 一步调整画布尺寸（加高/加宽/相对增量）并可选自动无缝延展底层背景图层铺满新画布 |
-| `adjust_layer_color` | 修改或新建曲线/色阶/色相饱和度等调整图层（支持剪贴到主体层，保留可回改参数） |
+| `adjust_layer_color` | 修改或新建曲线/色阶/色相饱和度等调整图层，或一键新建纯色（`solidColor`）/渐变（`gradient`）背景填充层（支持剪贴到主体层，保留可回改参数） |
 | `replace_smart_object` | 替换智能对象内容并保持原有位置/缩放/旋转变换 |
 | `set_layer_props` | 修改图层名称、显隐、不透明度、混合模式或执行位移/缩放/旋转变换（自动兼容倍率与百分比） |
 | `apply_preset_action` | 执行 [`actions.json`](../app/profile/actions.json) 预设动作（如「当前选区 · 填充到新层」「细化并去边色 · 蒙版副本」） |

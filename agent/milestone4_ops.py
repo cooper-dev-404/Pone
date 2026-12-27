@@ -371,6 +371,37 @@ def _apply_elliptical_vignette(w: int, h: int, rgba: bytearray, feather_frac: fl
             rgba[row_off + x * 4 + 3] = a
 
 
+def cover_crop_rgba_png(
+    img_bytes: bytes,
+    target_w: int,
+    target_h: int,
+    src_w: int,
+    src_h: int,
+    *,
+    cli_editor: Any = None,
+) -> bytes:
+    """等比缩放并居中裁剪（CSS object-fit: cover）输出精确 target_w × target_h 的满幅 PNG，不拉伸不变形、不抠白底。"""
+    tw = max(16, int(target_w))
+    th = max(16, int(target_h))
+    sw = max(1, int(src_w))
+    sh = max(1, int(src_h))
+    scale = max(tw / sw, th / sh)
+    cw = max(tw, int(round(sw * scale)))
+    ch = max(th, int(round(sh * scale)))
+    rw, rh, rgba = _decode_and_resize_rgba(img_bytes, cw, ch, cli_editor=cli_editor)
+    if rw == tw and rh == th:
+        return _rgba_to_png_bytes(rw, rh, rgba)
+    ox = max(0, (rw - tw) // 2)
+    oy = max(0, (rh - th) // 2)
+    cropped = bytearray(tw * th * 4)
+    row_bytes = tw * 4
+    for y in range(th):
+        src_off = ((oy + y) * rw + ox) * 4
+        dst_off = y * row_bytes
+        cropped[dst_off:dst_off + row_bytes] = rgba[src_off:src_off + row_bytes]
+    return _rgba_to_png_bytes(tw, th, cropped)
+
+
 def prepare_subject_rgba_png(
     img_bytes: bytes,
     target_w: int,

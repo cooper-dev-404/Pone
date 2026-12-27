@@ -2930,6 +2930,115 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         blocked_searches = [t for t in turn['tool_trace'] if t.get('tool') == 'command_search' and t.get('blocked')]
         self.assertEqual(len(blocked_searches), 1)
 
+    def test_live_sync_alias_full_bleed_poster_fill_layer_and_command_heal(self):
+        """回归验证：1) Desktop app.save 改名 live-sync-* 不触发误报画布已切换且干净稿直读磁盘；2) 竖版整幅海报满幅铺满不抠洞且选 720x1280；3) adjust_layer_color 支持 solidColor/gradient 填充层；4) unknown command 自动联想真实命令。"""
+        from agent.context_opt import enrich_tool_error
+        from agent.engine_backend import canvas_identity
+        from agent.milestone4_ops import _rgba_to_png_bytes
+
+        # 1. Desktop app.save 路径改写别名保护 + 干净稿直读磁盘
+        ws = self.tmp / 'ws_live_alias'
+        ws.mkdir(exist_ok=True)
+        cat_png = self.tmp / 'cat.png'
+        cat_png.write_bytes(_rgba_to_png_bytes(120, 90, bytearray([180, 140, 100, 255] * (120 * 90))))
+
+        state = {'path': str(cat_png), 'name': 'cat.png', 'dirty': False, 'app_save_calls': 0}
+
+        class MutatingDesktopBridge:
+            kind = 'desktop'
+
+            def ping(self) -> bool:
+                return True
+
+            def call(self, method: str, params: dict[str, Any] | None = None):
+                p = params or {}
+                if method == 'ui.inspect':
+                    return {
+                        'document': {'name': state['name'], 'path': state['path'], 'width': 120, 'height': 90, 'dirty': state['dirty'], 'revision': 1},
+                        'session': {'active': 0, 'documents': [{'index': 0, 'name': state['name'], 'path': state['path'], 'dirty': state['dirty']}]},
+                        'layers': [{'id': 1, 'name': 'Background', 'kind': 'Pixel', 'visible': True}],
+                    }
+                if method == 'engine.execute' and p.get('command') == 'file.saveACopy':
+                    raise BridgeError('command file.saveACopy disabled by policy')
+                if method == 'app.save':
+                    state['app_save_calls'] += 1
+                    out = Path(p['path'])
+                    shutil.copy2(cat_png, out)
+                    # 模拟真实 PhotoCraft 桌面版 app.save 把打开标签页路径改写为 live-sync-*
+                    state['path'] = str(out)
+                    state['name'] = out.name
+                    state['dirty'] = False
+                    return {'ok': True}
+                return {'ok': True}
+
+        be = EngineBackend(cli_binary=find_photocraft_cli(), bridge=MutatingDesktopBridge(), bridge_meta={'workspace_dir': str(ws)})  # type: ignore[arg-type]
+        id_before = canvas_identity(be.inspect(None))
+        # A) 干净稿 render_preview_png 直接读磁盘，不触发 app.save
+        prev_clean = be.render_preview_png(None, max_side=256)
+        self.assertEqual(prev_clean['mode'], 'bridge_disk_clean')
+        self.assertEqual(state['app_save_calls'], 0)
+        # B) 脏稿触发 app.save 改写标签名，但 canvas_identity 必须保持完全一致且不删除已绑定的文件
+        state['dirty'] = True
+        prev_dirty = be.render_preview_png(None, max_side=256)
+        self.assertEqual(prev_dirty['mode'], 'bridge_canvas')
+        self.assertEqual(state['app_save_calls'], 1)
+        self.assertTrue(Path(state['path']).is_file())
+        self.assertEqual(canvas_identity(be.inspect(None)), id_before)
+
+        # 2. 竖版整幅海报生成：自动选 720x1280、关闭抠底(full_bleed_cover)、铺满 450×900 零白边零抠洞
+        poster_blank = self.tmp / 'vertical_blank.psd'
+        poster_src = self.tmp / 'vertical_blank.png'
+        poster_src.write_bytes(_rgba_to_png_bytes(450, 900, bytearray([255, 255, 255, 255] * (450 * 900))))
+        self.backend.editor.edit(poster_src, [], poster_blank)
+
+        seen_sizes: list[str] = []
+        poster_art = _rgba_to_png_bytes(180, 320, bytearray([180, 35, 35, 255] * (180 * 320)))
+
+        class CapturingGenClient:
+            def generate_images(self, prompt: str, *, size: str = '1024x1024', n: int = 1, source_image_png=None):
+                seen_sizes.append(size)
+                return [poster_art] * n
+
+        sf_cfg = AgentConfig(image_gen=ModelEndpoint(base_url='https://api.siliconflow.cn/v1', api_key='sk-test', model='Kwai-Kolors/Kolors'))
+        rt_poster = AgentRuntime(sf_cfg, backend=EngineBackend(cli_binary=find_photocraft_cli()))
+        rt_poster.model_client = CapturingGenClient()  # type: ignore[assignment]
+        rt_poster.registry.model_client = rt_poster.model_client
+
+        gf = rt_poster.registry.call('generative_fill', {
+            'document_path': str(poster_blank),
+            'rect': [0, 0, 450, 900],
+            'prompt': '温暖精致的圣诞节海报背景，雪花与金色灯串',
+            'engine': 'api',
+        })
+        self.assertFalse(gf['auto_cutout'])
+        self.assertEqual(gf['cutout_mode'], 'full_bleed_cover')
+        self.assertEqual(seen_sizes, ['720x1280'])
+        self.assertEqual(gf['layer_bounds'], [0, 0, 450, 900])
+
+        # 3. adjust_layer_color 一键新建 solidColor 与 gradient 填充层（真实 PhotoCraft 引擎）
+        r_solid = rt_poster.registry.call('adjust_layer_color', {
+            'document_path': str(poster_blank),
+            'create_kind': 'solidColor',
+            'params': {'color': '#183024'},
+        })
+        self.assertGreaterEqual(r_solid['steps_executed'], 1)
+        r_grad = rt_poster.registry.call('adjust_layer_color', {
+            'document_path': str(poster_blank),
+            'create_kind': 'gradient',
+            'params': {'from': '#0f2027', 'to': '#2c5364', 'angle': 90},
+        })
+        self.assertGreaterEqual(r_grad['steps_executed'], 1)
+
+        # 4. unknown command 自愈提示（自动从真实命令目录联想 layer.newFillLayer.solidColor）
+        err_payload = enrich_tool_error(
+            'command_batch',
+            "unknown command `createSolidFillLayer`",
+            command_suggester=rt_poster.backend.search_commands,
+        )
+        sug_ids = [s['id'] for s in err_payload.get('suggested_commands', [])]
+        self.assertIn('layer.newFillLayer.solidColor', sug_ids)
+        self.assertIn('adjust_layer_color', err_payload.get('hint', ''))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

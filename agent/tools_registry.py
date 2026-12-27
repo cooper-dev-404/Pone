@@ -27,6 +27,7 @@ from .milestone4_ops import (
     GRADING_RECIPES,
     build_rect_mask_png,
     compute_anchor_origin,
+    cover_crop_rgba_png,
     prepare_subject_rgba_png,
 )
 from .model_client import OpenAICompatClient, UsageStats
@@ -863,20 +864,20 @@ class DesignToolRegistry:
 
         self._add(ToolSpec(
             name='adjust_layer_color',
-            description='非破坏调色：修改已有调整层参数，或新建曲线/色阶/色相饱和度/色彩平衡调整层（可剪贴到目标商品图层）。',
+            description='非破坏调色与纯色/渐变填充：修改已有调整层，或新建曲线/色阶/色相饱和度/色彩平衡调整层，或新建纯色(solidColor)/渐变(gradient)背景填充层。',
             input_schema={
                 'type': 'object',
                 'properties': {
                     'document_path': {'type': 'string', 'description': '稿件路径；实时画布模式可省略。'},
                     'output_path': {'type': 'string', 'description': '可选另存路径。'},
-                    'layer': {'description': '已有调整层的 ID 或名称；若新建调整层可省略。'},
+                    'layer': {'description': '已有调整层的 ID 或名称；若新建调整/填充层可省略。'},
                     'create_kind': {
                         'type': 'string',
-                        'enum': ['curves', 'levels', 'hueSaturation', 'colorBalance', 'exposure', 'brightnessContrast'],
-                        'description': '需要新建调整层时指定类型。',
+                        'enum': ['curves', 'levels', 'hueSaturation', 'colorBalance', 'exposure', 'brightnessContrast', 'solidColor', 'gradient'],
+                        'description': '新建类型：调色层或纯色(solidColor)/渐变(gradient)填充层。',
                     },
                     'clip_to_layer': {'description': '可选，新建调整层时选中该目标图层并剪贴到其上方。'},
-                    'params': {'type': 'object', 'description': '调整参数，例如曲线 {"points": [[0,0],[128,155],[255,255]]} 或色相 {"hue": 10, "saturation": 15}。'},
+                    'params': {'type': 'object', 'description': '参数，例如纯色 {"color": "#1a2f23"}、渐变 {"from": "#0f2027", "to": "#2c5364", "angle": 90} 或曲线 {"points": [[0,0],[128,155],[255,255]]}。'},
                 },
                 'required': ['params'],
                 'additionalProperties': False,
@@ -1126,6 +1127,7 @@ class DesignToolRegistry:
                     'variants': {'type': 'integer', 'description': '生成候选版本数量（1~3，默认 1），多版本以可切换独立图层保存。'},
                     'reference_image_path': {'type': 'string', 'description': '可选参考图路径，用于风格或材质约束。'},
                     'feather': {'type': 'number', 'description': '选区蒙版羽化像素（默认 2）。'},
+                    'remove_background': {'type': 'boolean', 'description': '是否自动去白底抠主体（满幅海报/整图背景请传 false；省略时按区域占比与提示词智能判定）。'},
                     'engine': {'type': 'string', 'enum': ['auto', 'api', 'content_aware'], 'description': 'auto 优先外部生图编辑 API，未配置则用内置内容识别填充。'},
                 },
                 'additionalProperties': False,
@@ -1876,10 +1878,16 @@ class DesignToolRegistry:
             if args.get('clip_to_layer') is not None:
                 target = self._resolve_layer_id(args.get('document_path'), args['clip_to_layer'])
                 commands.append(('layer.select', {'layer': target}))
-            commands.append((f'layer.newAdjustmentLayer.{create_kind}', params))
+            if create_kind in ('solidColor', 'gradient'):
+                if create_kind == 'solidColor' and 'color' not in params:
+                    params['color'] = '#1a2f23'
+                commands.append((f'layer.newFillLayer.{create_kind}', params))
+                label = f'新建 {create_kind} 填充层'
+            else:
+                commands.append((f'layer.newAdjustmentLayer.{create_kind}', params))
+                label = f'新建 {create_kind} 调整层'
             if args.get('clip_to_layer') is not None:
                 commands.append(('layer.createClippingMask', {}))
-            label = f'新建 {create_kind} 调整层'
         else:
             layer = args.get('layer')
             if layer is None:
@@ -2196,13 +2204,57 @@ class DesignToolRegistry:
 
         return verify
 
+    @staticmethod
+    def _pick_generation_size(w: int, h: int) -> str:
+        """按目标区域纵横比选择开源生图模型原生支持的分辨率，避免竖版海报强行生 1:1 方图。"""
+        ratio = max(1, int(w)) / float(max(1, int(h)))
+        if ratio <= 0.68:
+            return '720x1280'
+        if ratio <= 0.85:
+            return '768x1024'
+        if ratio <= 1.18:
+            return '1024x1024'
+        if ratio <= 1.48:
+            return '1024x768'
+        return '1280x720'
+
+    @staticmethod
+    def _should_cutout_generation(
+        explicit_flag: Any,
+        prompt: str,
+        rw: int,
+        rh: int,
+        doc_w: int,
+        doc_h: int,
+        layers: list[dict[str, Any]],
+    ) -> bool:
+        """判定生图结果是否需要去白底抠主体：整幅海报/满幅背景绝不抠底，避免咬穿雪花/高光。"""
+        if explicit_flag is not None:
+            return bool(explicit_flag)
+        if max(rw, rh) < 120:
+            return False
+        cover_ratio = (rw * rh) / float(max(1, doc_w * doc_h))
+        if cover_ratio >= 0.72:
+            return False
+        low = prompt.lower()
+        wants_isolated = any(k in low for k in ('纯白', '白底', '抠图', '去背景', '透明底', 'isolated', 'cutout', 'png sticker'))
+        if not wants_isolated:
+            is_scene = any(k in low for k in ('海报', '背景', '场景', '壁纸', '封面', '满幅', '底图', '氛围', 'poster', 'background', 'wallpaper', 'banner', 'full bleed', 'scene'))
+            if is_scene:
+                return False
+            only_bg = len(layers) <= 1 and all(
+                str(l.get('name') or '').lower() in ('background', '背景', '图层 0', 'layer 0')
+                for l in layers if isinstance(l, dict)
+            )
+            if only_bg and cover_ratio >= 0.55:
+                return False
+        return True
+
     def _place_generated_layer(self, args: dict[str, Any]) -> dict[str, Any]:
         doc_path = args.get('document_path')
         prompt = str(args['prompt']).strip()
-        size = str(args.get('size') or '1024x1024')
         default_name = re.split(r'[，,。.;；\n]', prompt)[0].strip()[:12] or 'AI生成素材'
         raw_name = str(args.get('layer_name') or default_name).strip()
-        want_cutout = bool(args.get('remove_background', True))
 
         info = self.backend.inspect(doc_path)
         verify_target = self._generation_guard(doc_path, info)
@@ -2211,6 +2263,7 @@ class DesignToolRegistry:
         existing_names = _collect_all_layer_names(layers)
         layer_name = _unique_layer_name(raw_name, existing_names)
 
+        explicit_cutout = args.get('remove_background') if 'remove_background' in args else None
         raw_rect = args.get('rect')
         hide_entry = _find_layer_entry(layers, args['hide_layer']) if args.get('hide_layer') is not None else None
         if isinstance(raw_rect, list) and len(raw_rect) == 4:
@@ -2227,10 +2280,20 @@ class DesignToolRegistry:
         ):
             rx, ry, rw, rh = [int(v) for v in hide_entry['bounds']]
         else:
-            target_side = max(120, round(min(doc_w, doc_h) * 0.68))
-            rw, rh = target_side, target_side
-            rx = max(0, round((doc_w - rw) / 2.0))
-            ry = max(0, round((doc_h - rh) / 2.0))
+            full_bleed = not self._should_cutout_generation(explicit_cutout, prompt, doc_w, doc_h, doc_w, doc_h, layers) and (
+                explicit_cutout is False
+                or any(k in prompt.lower() for k in ('海报', '背景', '场景', '壁纸', '封面', '满幅', '底图', 'poster', 'background', 'wallpaper', 'banner'))
+            )
+            if full_bleed:
+                rx, ry, rw, rh = 0, 0, doc_w, doc_h
+            else:
+                target_side = max(120, round(min(doc_w, doc_h) * 0.68))
+                rw, rh = target_side, target_side
+                rx = max(0, round((doc_w - rw) / 2.0))
+                ry = max(0, round((doc_h - rh) / 2.0))
+
+        want_cutout = self._should_cutout_generation(explicit_cutout, prompt, rw, rh, doc_w, doc_h, layers)
+        size = str(args.get('size') or self._pick_generation_size(rw, rh))
 
         t2i_prompt = prompt
         if want_cutout and not any(k in t2i_prompt.lower() for k in ('background', '背景', '纯白', '白底', 'isolated')):
@@ -2244,25 +2307,36 @@ class DesignToolRegistry:
         img_bytes = cache[key]
         checkpoint_write()
         gw, gh = _probe_image_size(img_bytes)
-        if 'scale' in args and args['scale'] is not None:
-            sc_val = float(args['scale'])
-            if 0.0 < sc_val <= 5.0:
-                sc_val *= 100.0
-            ratio = max(0.05, min(2.5, sc_val / 100.0))
-        else:
-            ratio = min(rw / gw, rh / gh) if want_cutout else max(rw / gw, rh / gh)
-        pw = max(32, min(doc_w, round(gw * ratio)))
-        ph = max(32, min(doc_h, round(gh * ratio)))
         cx, cy = rx + rw / 2.0, ry + rh / 2.0
 
-        # 在 Python 端直接完成精确缩放与确定性四角连通透明抠底，彻底绕开桌面端脆弱的魔棒/选区回滚
-        rgba_png, matte_meta = prepare_subject_rgba_png(
-            img_bytes,
-            pw,
-            ph,
-            remove_bg=want_cutout,
-            cli_editor=self.backend.editor,
-        )
+        if want_cutout:
+            if 'scale' in args and args['scale'] is not None:
+                sc_val = float(args['scale'])
+                if 0.0 < sc_val <= 5.0:
+                    sc_val *= 100.0
+                ratio = max(0.05, min(2.5, sc_val / 100.0))
+            else:
+                ratio = min(rw / gw, rh / gh)
+            pw = max(32, min(doc_w, round(gw * ratio)))
+            ph = max(32, min(doc_h, round(gh * ratio)))
+            rgba_png, matte_meta = prepare_subject_rgba_png(
+                img_bytes,
+                pw,
+                ph,
+                remove_bg=True,
+                cli_editor=self.backend.editor,
+            )
+        else:
+            pw, ph = max(32, min(doc_w, rw)), max(32, min(doc_h, rh))
+            rgba_png = cover_crop_rgba_png(
+                img_bytes,
+                pw,
+                ph,
+                gw,
+                gh,
+                cli_editor=self.backend.editor,
+            )
+            matte_meta = {'width': pw, 'height': ph, 'cutout_mode': 'full_bleed_cover', 'fg_ratio': 1.0}
 
         gen_dir = self.backend.bridge_workspace_dir() or (agent_home() / 'generated')
         gen_dir.mkdir(parents=True, exist_ok=True)
@@ -2313,6 +2387,7 @@ class DesignToolRegistry:
             'estimated_bounds': [round(cx - pw / 2.0), round(cy - ph / 2.0), pw, ph],
             'placement_verified': layer_bounds is not None,
             'canvas_size': [doc_w, doc_h],
+            'generation_size': size,
             'auto_cutout': want_cutout,
             'cutout_mode': matte_meta['cutout_mode'],
             'fg_ratio': matte_meta['fg_ratio'],
@@ -2388,7 +2463,9 @@ class DesignToolRegistry:
         layers = info.get('layers') or []
         existing_names = _collect_all_layer_names(layers)
         is_siliconflow = 'siliconflow' in self.config.image_gen.base_url.lower()
-        want_cutout = bool(args.get('remove_background', True)) and max(w, h) >= 120
+        explicit_cutout = args.get('remove_background') if 'remove_background' in args else None
+        want_cutout = self._should_cutout_generation(explicit_cutout, prompt, w, h, doc_w, doc_h, layers)
+        gen_size = self._pick_generation_size(w, h)
 
         if is_siliconflow:
             is_sf_edit = 'edit' in self.config.image_gen.model.lower()
@@ -2406,10 +2483,10 @@ class DesignToolRegistry:
                 api_mode = 'generations'
                 t2i_prompt = prompt or 'clean natural background texture matching studio lighting'
                 if want_cutout and not any(k in t2i_prompt.lower() for k in ('background', '背景', '纯白', '白底', 'isolated')):
-                    t2i_prompt = f'{t2i_prompt}，独立主体居中，干净纯白棚拍背景，主体完整无裁切，柔和自然光影'
+                    t2i_prompt = f'{t2i_prompt}，单个独立主体居中，纯白无缝棚拍背景(#FFFFFF)，无漂浮花瓣粒子彩屑，无多余装饰杂物与投影，边缘清晰完整'
                 images = self.model_client.generate_images(
                     t2i_prompt,
-                    size='1024x1024',
+                    size=gen_size,
                     n=variants,
                 )
         else:
@@ -2438,7 +2515,7 @@ class DesignToolRegistry:
                     if want_cutout and not any(k in t2i_prompt.lower() for k in ('background', '背景', '纯白', '白底', 'isolated')):
                         t2i_prompt = f'{t2i_prompt}, isolated centered subject on clean solid white studio background, full object visible'
                     verify_target()
-                    images = self.model_client.generate_images(t2i_prompt, size='1024x1024', n=variants)
+                    images = self.model_client.generate_images(t2i_prompt, size=gen_size, n=variants)
                 else:
                     raise
 
@@ -2474,6 +2551,30 @@ class DesignToolRegistry:
                     cutout_meta = meta
                 asset = gen_dir / f'genfill-{run_tag}-v{idx}.png'
                 asset.write_bytes(rgba_png)
+                created_assets.append(asset)
+                commands.append(('file.placeEmbedded', {
+                    'path': str(asset),
+                    'center': [x + w / 2.0, y + h / 2.0],
+                    'scale': 100.0,
+                    'smartObject': False,
+                }))
+                commands.append(('layer.setProps', {'name': layer_name, 'visible': idx == 1}))
+            elif api_mode == 'generations' and w >= doc_w * 0.90 and h >= doc_h * 0.90:
+                # 满幅海报/整图背景填充：等比居中裁剪到精确 w × h 直接平铺置入，零白边、零抠洞、零选区回滚
+                gw, gh = _probe_image_size(img_bytes)
+                pw, ph = max(32, min(doc_w, w)), max(32, min(doc_h, h))
+                cover_png = cover_crop_rgba_png(
+                    img_bytes,
+                    pw,
+                    ph,
+                    gw,
+                    gh,
+                    cli_editor=self.backend.editor,
+                )
+                if idx == 1:
+                    cutout_meta = {'width': pw, 'height': ph, 'cutout_mode': 'full_bleed_cover', 'fg_ratio': 1.0}
+                asset = gen_dir / f'genfill-{run_tag}-v{idx}.png'
+                asset.write_bytes(cover_png)
                 created_assets.append(asset)
                 commands.append(('file.placeEmbedded', {
                     'path': str(asset),

@@ -442,11 +442,42 @@ def enrich_tool_error(
     args: dict[str, Any] | None = None,
     layer_names: list[str] | None = None,
     required_params: list[str] | None = None,
+    command_suggester: Any = None,
 ) -> dict[str, Any]:
-    """为工具报错补充自愈线索（精确区分图层缺失、智能对象类型冲突与必填参数），避免误导性重试。"""
+    """为工具报错补充自愈线索（精确区分未知命令、图层缺失、智能对象类型冲突与必填参数），避免误导性重试。"""
     payload: dict[str, Any] = {'error': err_text}
     low = err_text.lower()
     if 'did you mean' in low:
+        return payload
+    if 'unknown command' in low:
+        m = re.search(r"unknown command\s+[`'\"]([^`'\"]+)[`'\"]", err_text, re.IGNORECASE)
+        bad_cmd = m.group(1) if m else ''
+        suggestions: list[dict[str, str]] = []
+        if callable(command_suggester) and bad_cmd:
+            try:
+                # 拆分驼峰与点号关键词检索真实 PhotoCraft 命令（如 createSolidFillLayer -> solid, fill）
+                tokens = [t.lower() for t in re.findall(r'[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+', bad_cmd) if len(t) >= 3]
+                tokens = [t for t in tokens if t not in ('create', 'make', 'add', 'set', 'get', 'the', 'layer')] or [bad_cmd.lower()]
+                seen_ids: set[str] = set()
+                for tok in tokens[:3]:
+                    res = command_suggester(tok, limit=5) or {}
+                    for item in (res.get('engine_commands') or []):
+                        cid = str(item.get('id') or '')
+                        if cid and cid not in seen_ids:
+                            seen_ids.add(cid)
+                            suggestions.append({'id': cid, 'params': str(item.get('params') or '')[:160]})
+                            if len(suggestions) >= 6:
+                                break
+                    if len(suggestions) >= 6:
+                        break
+            except Exception:
+                pass
+        if suggestions:
+            payload['suggested_commands'] = suggestions
+        if any(k in bad_cmd.lower() for k in ('fill', 'solid', 'color', 'gradient', 'bg', 'background')):
+            payload['hint'] = '请直接用常驻工具 adjust_layer_color(create_kind="solidColor"|"gradient", params=...) 新建纯色/渐变填充层，或从 suggested_commands 中选择精确命令 ID，切勿盲猜命令名。'
+        else:
+            payload['hint'] = '请从 suggested_commands 中选择精确命令 ID，或先调一次 command_search 查询，切勿继续盲猜不存在的命令名。'
         return payload
     if 'smart object' in low and 'pixel layer' in low:
         payload['hint'] = '目标图层是智能对象而非像素层；可先通过 layer.rasterize.layer 栅格化，或使用支持自动栅格化的 semantic_matte。'

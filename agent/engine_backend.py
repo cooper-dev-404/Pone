@@ -215,6 +215,9 @@ class EngineBackend:
         self._commit_lock = threading.RLock()
         self._command_cache: list[dict[str, Any]] | None = None
         self._coverage_cache: list[dict[str, str]] | None = None
+        self._live_doc_aliases: dict[str, str] = {}
+        self._live_bound_paths: set[str] = set()
+        self._last_app_save_revision: Any = None
 
     def refresh_bridge(self) -> bool:
         with self._lock:
@@ -343,7 +346,9 @@ class EngineBackend:
                     raw['layers'] = ui_state['layers']
             else:
                 raw = self._bridge.call('doc.inspect', {})
-            summary = summarize_document_info(raw, raw.get('path') or raw.get('name') or document_path)
+            raw_doc_label = raw.get('path') or raw.get('name') or document_path
+            doc_label = self._canonical_live_document(raw_doc_label)
+            summary = summarize_document_info(raw, doc_label)
             doc_id = raw.get('documentId', raw.get('id'))
             if doc_id is not None:
                 summary['document_id'] = doc_id
@@ -358,6 +363,28 @@ class EngineBackend:
         raw = self.editor.info(path)
         return summarize_document_info(raw, str(path))
 
+    def _canonical_live_document(self, raw_doc: str | None) -> str | None:
+        if not raw_doc:
+            return raw_doc
+        key = str(raw_doc)
+        if key in self._live_doc_aliases:
+            return self._live_doc_aliases[key]
+        base = Path(key).name
+        if base in self._live_doc_aliases:
+            return self._live_doc_aliases[base]
+        return key
+
+    def cleanup_live_copy(self, path: Path | None) -> None:
+        """仅在临时同步文件未被 Desktop app.save 绑定为当前打开文档路径时清理它。"""
+        if path is None:
+            return
+        if str(path) in self._live_bound_paths:
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def bridge_workspace_dir(self) -> Path | None:
         raw = self._bridge_meta.get('workspace_dir') if isinstance(self._bridge_meta, dict) else None
         if isinstance(raw, str) and raw.strip():
@@ -369,6 +396,8 @@ class EngineBackend:
                 self._last_ws_cleanup = now
                 for pattern in ('live-sync-*', 'genfill-*', '_place-*'):
                     for stale in p.glob(pattern):
+                        if str(stale) in self._live_bound_paths:
+                            continue
                         try:
                             if stale.is_file() and (now - stale.stat().st_mtime) > 600.0:
                                 stale.unlink(missing_ok=True)
@@ -386,13 +415,8 @@ class EngineBackend:
             return None
         stamp = f'{int(time.time() * 1000)}-{threading.get_ident()}'
         out = ws / f'live-sync-{stamp}{suffix}'
-        # 桌面版优先走 capability-scoped `app.save`（不改写文档当前保存路径），兼容回退 `file.saveACopy`
-        try:
-            self._bridge.call('app.save', {'path': str(out), 'wait': True})
-            if out.is_file() and out.stat().st_size > 0:
-                return out
-        except Exception:
-            out.unlink(missing_ok=True)
+        # 1. 优先尝试不改写当前文档路径/标题的 `file.saveACopy`
+        self._last_app_save_revision = None
         try:
             self._bridge.call('engine.execute', {
                 'command': 'file.saveACopy',
@@ -403,6 +427,33 @@ class EngineBackend:
                 },
             })
             if out.is_file() and out.stat().st_size > 0:
+                return out
+        except Exception:
+            out.unlink(missing_ok=True)
+        # 2. 若桌面沙盒策略禁用 `file.saveACopy`，回退 `app.save`，并记录可能被改写的文档路径别名，
+        #    防止 canvas_identity 误判为「画布已切换」阻断后续写入。
+        before_doc_label: str | None = None
+        try:
+            before_info = self.inspect(None)
+            before_doc_label = str(before_info.get('document') or '') or None
+        except Exception:
+            before_doc_label = None
+        try:
+            self._bridge.call('app.save', {'path': str(out), 'wait': True})
+            if out.is_file() and out.stat().st_size > 0:
+                try:
+                    after_raw = self._bridge_active_doc() or {}
+                    if after_raw.get('revision') is not None:
+                        self._last_app_save_revision = after_raw.get('revision')
+                    if before_doc_label:
+                        after_path = str(after_raw.get('path') or '').strip()
+                        after_name = str(after_raw.get('name') or '').strip()
+                        if after_path == str(out) or after_name == out.name:
+                            self._live_doc_aliases[str(out)] = before_doc_label
+                            self._live_doc_aliases[out.name] = before_doc_label
+                            self._live_bound_paths.add(str(out))
+                except Exception:
+                    pass
                 return out
         except Exception:
             out.unlink(missing_ok=True)
@@ -424,6 +475,8 @@ class EngineBackend:
                 live_meta = {}
             is_dirty = bool(live_meta.get('dirty'))
             live_path = str(live_meta.get('path') or '').strip()
+            if not is_dirty and live_path and Path(live_path).expanduser().is_file():
+                return Path(live_path).expanduser().resolve(), False
             if is_dirty or not live_path:
                 exported = self.export_live_canvas_copy('.pcraft')
                 if exported is not None:
@@ -453,15 +506,34 @@ class EngineBackend:
         """渲染纯净画布有界尺寸 PNG（无菜单/面板干扰，确保 VLM 像素坐标精准）。"""
         max_side = max(128, min(2048, int(max_side)))
         if self._should_use_bridge(document_path) and self._bridge is not None:
-            # 桌面版优先通过受限沙盒 file.saveACopy 导出纯净画布 PNG（避免 ui.screenshot 含工具栏导致坐标偏移）
             if self._bridge.kind == 'desktop':
+                # 优先检查当前文档是否干净且已落盘：干净文档直接从磁盘渲染，完全避免调用 app.save 改写文档名或触发版本变更
+                try:
+                    ui_state = self._bridge.call('ui.inspect', {})
+                    if isinstance(ui_state, dict):
+                        sess = ui_state.get('session') or {}
+                        docs = sess.get('documents') or []
+                        active_idx = sess.get('active')
+                        tab_meta = docs[active_idx] if (isinstance(active_idx, int) and 0 <= active_idx < len(docs)) else {}
+                        doc_meta = ui_state.get('document') if isinstance(ui_state.get('document'), dict) else {}
+                        is_dirty = bool(tab_meta.get('dirty', doc_meta.get('dirty', True)))
+                        saved_path = str(tab_meta.get('path') or doc_meta.get('path') or '').strip()
+                        if not is_dirty and saved_path and Path(saved_path).expanduser().is_file():
+                            return self._render_from_disk_file(
+                                Path(saved_path).expanduser(),
+                                max_side=max_side,
+                                region=region,
+                                mode_name='bridge_disk_clean',
+                            )
+                except Exception:
+                    pass
+                # 脏文档或未保存画布走受限沙盒副本导出（先 file.saveACopy，再带别名保护的 app.save）
                 live_png = self.export_live_canvas_copy('.png')
                 if live_png is not None:
                     try:
                         return self._render_from_disk_file(live_png, max_side=max_side, region=region, mode_name='bridge_canvas')
                     finally:
-                        live_png.unlink(missing_ok=True)
-                # 若尚未重建带 workspace 授权的 App，且画布已保存到磁盘且干净，优先用本地 CLI 渲染纯净画布
+                        self.cleanup_live_copy(live_png)
                 if region is None:
                     active_doc = self._bridge_active_doc() or {}
                     saved_path = str(active_doc.get('path') or '').strip()

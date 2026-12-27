@@ -288,7 +288,11 @@ def verify_render(backend, doc, info, layer, best):
                 actual = backend.render_preview_png(str(isolated), max_side=384)
         finally:
             if not doc:
-                source.unlink(missing_ok=True)
+                from .engine_backend import EngineBackend
+                if isinstance(backend, EngineBackend):
+                    backend.cleanup_live_copy(source)
+                else:
+                    source.unlink(missing_ok=True)
     else:
         actual = backend.render_preview_png(doc, max_side=384)
     w, h, rendered = _decode_png_to_rgba(base64.b64decode(actual['png_base64']))
@@ -306,24 +310,44 @@ def verify_render(backend, doc, info, layer, best):
 
 
 def run(backend, args, client, endpoint, usage):
+    from .engine_backend import EngineBackend
     doc, out = args.get('document_path'), args.get('output_path')
     live = backend._should_use_bridge(doc, out)
     before = backend.inspect(doc)
+    expected_rev = before.get('revision')
     layer, previous = original_layer(before['layers'], args.get('layer'))
+    is_real_backend = isinstance(backend, EngineBackend)
     with tempfile.TemporaryDirectory(prefix='pyixia-matte-') as folder:
         root = Path(folder)
         checkpoint_write()
-        source = backend.export_live_canvas_copy() if live else resolve_user_path(doc, must_exist=True)
+        temp_live_copy = False
+        if live:
+            source = None
+            if is_real_backend:
+                try:
+                    source, temp_live_copy = backend.materialize_document_path(doc)
+                except Exception:
+                    source = None
+            if source is None:
+                source = backend.export_live_canvas_copy()
+                temp_live_copy = source is not None
+        else:
+            source = resolve_user_path(doc, must_exist=True)
         if not source:
             raise ValueError('当前画布无法导出分层副本，未改动原稿。请先保存为 .pcraft。')
+        if live and is_real_backend and getattr(backend, '_last_app_save_revision', None) is not None:
+            expected_rev = backend._last_app_save_revision
         try:
             version = source_revision(source)
             original = root / 'original.png'
             with staged_cli():
                 isolate(backend, source, before, layer, original)
         finally:
-            if live:
-                source.unlink(missing_ok=True)
+            if live and temp_live_copy:
+                if is_real_backend:
+                    backend.cleanup_live_copy(source)
+                else:
+                    source.unlink(missing_ok=True)
         with staged_cli():
             candidates, failures = candidates_for(backend, root, original, args)
         checkpoint_write()
@@ -379,7 +403,7 @@ def run(backend, args, client, endpoint, usage):
         checkpoint_write()
         if live:
             now = backend.inspect(None)
-            if canvas_identity(now) != canvas_identity(before) or now.get('revision') != before.get('revision'):
+            if canvas_identity(now) != canvas_identity(before) or now.get('revision') != expected_rev:
                 raise CanvasChanged('分析期间画布发生变化，已放弃候选。')
             result = backend.execute_commands(steps, snapshot_label='主体抠图')
             try:
