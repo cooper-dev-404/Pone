@@ -26,13 +26,14 @@ from .context_opt import (
 from .delivery_task import DeliveryTask, action_key, revision, wants_resume
 from .engine_backend import CanvasChanged, WriteScope, canvas_identity, write_scope
 from .matte_review import MatteRejected
-from .model_client import ModelAPIError, OpenAICompatClient, UsageStats
+from .visual_layout import LayoutRejected
+from .model_client import ChatTurnResult, ModelAPIError, OpenAICompatClient, UsageStats
 from .tools_registry import DesignToolRegistry
 from .replanning import Replanner, recovery_action
 from .task_plan import TaskPlan, instructions, local_matte_only
 from .turn_control import TurnControl
 from .turn_harness import (
-    InvalidToolArguments, TurnGuard, TurnReview, normalize_calls, parse_call, review_message,
+    InvalidToolArguments, TurnGuard, TurnReview, diagnostic_summary, normalize_calls, parse_call, review_message,
     _document_key, action_signature, export_count, requests_export, validate_arguments,
 )
 
@@ -556,7 +557,7 @@ class AgentOrchestrator:
                     ctx_lines.append(task.restore(review))
         elif not live:
             task = DeliveryTask.start(session.active_document, raw_user_text, review, protect_text)
-        elif any(g.tool == 'semantic_matte' for g in review.plan.goals):
+        elif len(review.plan.goals) > 1 or any(g.tool == 'semantic_matte' for g in review.plan.goals):
             stamp = self._live_version(canvas_id) if canvas_id else None
             if stamp:
                 task = DeliveryTask(target, stamp, raw_user_text[:800], live=True,
@@ -594,6 +595,8 @@ class AgentOrchestrator:
         stop_reason = 'completed'
         stalled_batches = 0
         replanner = Replanner()
+        local_execution = False
+        local_trigger = 'early_finish'
         rejected_mattes = set()
         failed_output = task.failed_output if task and resumed else None
         task_intent = instructions(task.goal) if resumed and task else intent
@@ -630,7 +633,7 @@ class AgentOrchestrator:
                 raise InterruptedError('已停止，取消后续写入。')
 
         scope = WriteScope(session.session_id, check_target, generated_assets, protect_text,
-                           review.plan.auto_layout, cost_limit_reached, cancel_ev)
+                           review.plan.auto_layout, cost_limit_reached, cancel_ev, review.requested_count)
         for step in range(1, max_steps + 1):
             if conflict:
                 stop_reason = 'resume_conflict'
@@ -662,7 +665,7 @@ class AgentOrchestrator:
                     _emit('delta', {'kind': kind, 'text': piece})
 
             try:
-                turn = self.model_client.chat(
+                turn = ChatTurnResult() if local_execution else self.model_client.chat(
                     messages=session.messages,
                     tools=tools_schema,
                     on_delta=_on_delta if streaming_enabled else None,
@@ -671,14 +674,21 @@ class AgentOrchestrator:
             except (ModelAPIError, OSError, HTTPException, json.JSONDecodeError):
                 if cancel_ev.is_set():
                     cancelled = True
+                    break
+                if (task and not live and not guard.declined and not failed_output
+                        and review.plan.auto_layout and review.plan.explicit_plan(task.goal)):
+                    # 无法取得下一步时，仅允许从明确的本地目标和当前稿件回读继续。
+                    local_execution = True
+                    local_trigger = 'planner_error'
+                    turn = ChatTurnResult()
                 elif tool_trace:
-                    # 引擎可能已经提交修改。保留可核对的结果，不重放已执行的工具。
                     stop_reason = 'planner_error'
+                    break
                 else:
                     raise
-                break
-            session.usage.add(turn.model, turn.usage)
-            _emit('usage', session.usage.to_dict())
+            if not local_execution:
+                session.usage.add(turn.model, turn.usage)
+                _emit('usage', session.usage.to_dict())
 
             if not cancel_ev.checkpoint() or turn.finish_reason == 'cancelled':
                 cancelled = True
@@ -699,26 +709,44 @@ class AgentOrchestrator:
             if not calls:
                 if task and task.delivery_dir:
                     task.refresh_receipt(review)
-                update = None
-                if (step + 1 < max_steps and not cost_limit_reached() and not guard.declined
-                        and not failed_output and not cancel_ev.is_set()
-                        and dispatched < self.config.max_tool_calls_per_turn and writes < self.config.max_writes_per_turn):
-                    update = replanner.propose(review, turn.content, lambda: self.registry.backend.inspect(
-                        None if live else session.active_document))
-                if update:
+                can_continue = (step < max_steps and not cost_limit_reached() and not guard.declined
+                                and not failed_output and not cancel_ev.is_set()
+                                and dispatched < self.config.max_tool_calls_per_turn
+                                and writes < self.config.max_writes_per_turn)
+
+                def inspect_active():
+                    return self.registry.backend.inspect(None if live else session.active_document)
+
+                local = replanner.local_action(review, task, turn.content, inspect_active) if can_continue else None
+                if local:
+                    update, request = local
+                    local_execution = True
+                    update['trigger'] = local_trigger
+                    local_trigger = 'verified_progress'
                     _emit('replan', update)
-                    session.messages.append({'role': 'user', 'content': '[系统验收反馈] 尚有未完成目标。'
-                                             '仅补齐以下项目，按需重新导出。不得重复已通过的修改。'
-                                             + compact_json(update)})
-                    continue
-                review.finalize(None if live else session.active_document, turn.content)
-                if review.has_issues():
-                    stop_reason = 'needs_review'
-                    break
-                if resumed and task and review.output_count and task.delivery_dir not in turn.content:
-                    turn.content = (turn.content + f'\n已核实 {review.output_count} 份文件，交付目录为 `{task.delivery_dir}`。').strip()
-                if buffered:
-                    _emit('delta', {'kind': 'content', 'text': turn.content})
+                    calls = normalize_calls([request])
+                    turn.content = ''
+                else:
+                    update = None
+                    if not local_execution and can_continue and step + 1 < max_steps:
+                        update = replanner.propose(review, turn.content, inspect_active)
+                    if update:
+                        _emit('replan', update)
+                        session.messages.append({'role': 'user', 'content': '[系统验收反馈] 尚有未完成目标。'
+                                                 '仅补齐以下项目，按需重新导出。不得重复已通过的修改。'
+                                                 + compact_json(update)})
+                        continue
+                    review.finalize(None if live else session.active_document, turn.content)
+                    if review.has_issues():
+                        stop_reason = 'needs_review'
+                        break
+                    if local_execution:
+                        turn.content = '已逐项核实。' + '、'.join(g.label() for g in review.plan.goals) + '。'
+                    if ((resumed or local_execution) and task and review.output_count
+                            and task.delivery_dir not in turn.content):
+                        turn.content = (turn.content + f'\n已核实 {review.output_count} 份文件，交付目录为 `{task.delivery_dir}`。').strip()
+                    if buffered or local_execution:
+                        _emit('delta', {'kind': 'content', 'text': turn.content})
             assistant_msg: dict[str, Any] = {'role': 'assistant', 'content': turn.content or ''}
             if calls:
                 assistant_msg['tool_calls'] = calls
@@ -751,6 +779,8 @@ class AgentOrchestrator:
                             and parsed_args.get('output_path') and tool_name in DOC_PATH_AUTO_FILL_TOOLS):
                         failed_output = None if ok else parsed_args['output_path']
                     entry = {'tool': tool_name, 'args': parsed_args, 'ok': ok, 'tool_call_id': tc['id'], 'step': step}
+                    if local_execution:
+                        entry['executor'] = 'harness'
                     if reused:
                         entry['reused'] = True
                     if ok:
@@ -766,6 +796,10 @@ class AgentOrchestrator:
                         tool_name in ('batch_export', 'canvas_observe') or (doc_write and not payload.get('blocked'))
                     ):
                         review.record(tool_name, parsed_args, payload, ok, tc['id'])
+                        if ok and local_execution and tool_name == 'create_text_layer':
+                            retry = replanner.history[-1].get('retry_of')
+                            if retry in review.refused_layout:
+                                review.failures.pop(review.refused_layout[retry][0], None)
                     if task and tracked:
                         if ok:
                             task.committed(tool_name, parsed_args, payload)
@@ -835,7 +869,7 @@ class AgentOrchestrator:
                     if local_only and tool_name == 'canvas_observe':
                         record({'blocked': True, 'unrequested': True, 'error': '用户要求本地处理，不能发送画布预览。'})
                         continue
-                    if is_write and replanner.history:
+                    if is_write and replanner.history and not local_execution:
                         reason = replanner.blocker(review, tool_name, parsed_args)
                         if reason:
                             record({'blocked': True, 'unrequested': True, 'error': reason})
@@ -849,8 +883,10 @@ class AgentOrchestrator:
                             record({'blocked': True, 'unrequested': True, 'error': '原任务没有要求导出，请只完成剩余修改。'})
                             continue
                         if task and task.matches(tool_name, parsed_args):
-                            if replanner.history:
-                                parsed_args = {**parsed_args, **task.export_options}
+                            if replanner.history and task.export_options:
+                                parsed_args = {'sources': parsed_args.get('sources'), **task.export_options}
+                                if not parsed_args['sources']:
+                                    parsed_args.pop('sources')
                             elif resumed:
                                 parsed_args = {**task.export_options, **parsed_args}
                             task.export_options = {k: v for k, v in parsed_args.items()
@@ -879,6 +915,9 @@ class AgentOrchestrator:
                         if tool_name == 'batch_export' and task.delivery_key == key and task.refresh_receipt(review):
                             record({'reused': True, 'delivery_dir': task.delivery_dir}, ok=True, reused=True)
                             continue
+                    if ((resumed or review.plan.auto_layout) and review.plan.protects_verified(tool_name, parsed_args)):
+                        record({'blocked': True, 'unrequested': True, 'error': '该文字目标已经验收，保留原结果。'})
+                        continue
                     prerequisite = review.plan.blocker(tool_name, parsed_args)
                     if prerequisite:
                         record({'blocked': True, 'deferred': True, 'error': prerequisite})
@@ -990,6 +1029,8 @@ class AgentOrchestrator:
                         tool_name, str(err), args=parsed_args, layer_names=session.last_layer_names,
                         required_params=list(spec.input_schema.get('required') or []) if spec else None,
                     )
+                    if isinstance(err, LayoutRejected):
+                        failure.update(layout_rejected=True, visual_review=err.report)
                     if isinstance(err, MatteRejected) and err.report:
                         failure['matte_review'] = err.report
                     if tool_name == 'edit_text_layer':
@@ -1040,8 +1081,13 @@ class AgentOrchestrator:
                    or t.get('reused') for t in batch):
                 stalled_batches += 1
                 if stalled_batches >= 2:
-                    stop_reason = 'no_progress'
-                    break
+                    if (not local_execution and task and not live and not guard.declined and not failed_output
+                            and review.plan.auto_layout and review.plan.explicit_plan(task.goal)):
+                        local_execution = True
+                        local_trigger = 'stalled'
+                    else:
+                        stop_reason = 'no_progress'
+                        break
             else:
                 stalled_batches = 0
         else:
@@ -1115,6 +1161,7 @@ class AgentOrchestrator:
                 'successful_actions': sorted(review.performed),
                 'goals': review.progress(),
                 'replans': replanner.history,
+                'diagnostics': diagnostic_summary(tool_trace),
                 'export_requested': review.export_requested,
                 'verified_files': review.output_count,
                 'delivery_dir': task.delivery_dir if task and review.output_count else None,

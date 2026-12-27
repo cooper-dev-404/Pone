@@ -220,10 +220,12 @@ class TurnReview:
     missing: list[str] = field(default_factory=list)
     delivered: dict[tuple[str, ...], dict[str, Any]] = field(default_factory=dict)
     observation_error: str | None = None
+    refused_layout: dict[str, tuple[tuple[str, str, str], str]] = field(default_factory=dict)
     failed_targets: dict[str, tuple[tuple[str, str, str], str | None]] = field(default_factory=dict)
     failures: dict[tuple[str, str, str], str] = field(default_factory=dict)
     warnings: dict[tuple[str, int], str] = field(default_factory=dict)
     exports: dict[tuple[str, ...], str] = field(default_factory=dict)
+    failed_exports: set[tuple[str, ...]] = field(default_factory=set)
     deferred_exports: set[tuple[str, ...]] = field(default_factory=set)
     before: dict[str, tuple[str, dict[int, str]]] = field(default_factory=dict)
 
@@ -274,8 +276,12 @@ class TurnReview:
             sources = self._sources(args)
             self.deferred_exports.discard(sources)
             if result.get('deferred'):
-                self.deferred_exports.add(sources)
+                if sources not in self.failed_exports:
+                    self.deferred_exports.add(sources)
+            elif not ok:
+                self.failed_exports.add(sources)
             if ok:
+                self.failed_exports.discard(sources)
                 self.exports.pop(sources, None)
                 self.delivered[sources] = result
             else:
@@ -290,12 +296,28 @@ class TurnReview:
             ref = args.get('layer_name') or args.get('text')
         key = (doc, tool, compact_json(ref))
         if not ok:
+            # 新失败替代同一目标的旧证据，防止把状态未知的写入当成上一次安全拒绝。
+            for records in (self.failed_targets, self.refused_layout):
+                for cid, (old_key, _) in list(records.items()):
+                    if old_key == key:
+                        del records[cid]
             self.failures[key] = error
+            if call_id and result.get('layout_rejected') and args.get('text'):
+                self.refused_layout[call_id] = (key, args['text'])
             if tool == 'edit_text_layer' and call_id and ('找不到图层' in error or '同名项' in error):
                 self.failed_targets[call_id] = (key, args.get('text'))
             return
 
+        previous = self.plan.document
         self.plan.record(src, doc, tool, result)
+        # 单稿抠图或另存切换工作文件时，尚未执行的导出随目标迁移。真实失败与多稿请求不能移除。
+        if src != doc and previous == src and self.plan.document == doc and (src,) in self.deferred_exports:
+            self.deferred_exports.remove((src,))
+            error = self.exports.pop((src,), None)
+            if (doc,) not in self.exports:
+                self.deferred_exports.add((doc,))
+                if error:
+                    self.exports[(doc,)] = error
         self.performed.add(tool)
         self.failures.pop(key, None)
         self.failures.pop((doc, tool, 'null'), None)
@@ -303,7 +325,7 @@ class TurnReview:
             self.failures[key] = '置入命令已提交，未能回读新图层边界。请先查看画布，避免重复置入。'
         # 文案相同不能证明是同一目标。换引用重试必须指明失败的调用。
         retry_id = args.get('retry_of')
-        retry = self.failed_targets.get(retry_id) if isinstance(retry_id, str) else None
+        retry = (self.failed_targets.get(retry_id) or self.refused_layout.get(retry_id)) if isinstance(retry_id, str) else None
         if retry and retry[0][:2] == (doc, tool) and retry[1] == args.get('text'):
             self.failures.pop(retry[0], None)
         for sources in list(self.delivered):
@@ -390,6 +412,29 @@ class TurnReview:
             *({'kind': 'export_failed', 'sources': list(sources), 'message': error}
               for sources, error in self.exports.items()),
         ]
+
+
+def diagnostic_summary(trace: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """从实际测量生成简短诊断。中途被舍弃的试排结果与最终提交结果分开。"""
+    diagnostics = []
+    for entry in trace:
+        payload = entry.get('result') if entry.get('ok') else entry
+        if not isinstance(payload, dict):
+            continue
+        common = {'tool': entry['tool'], 'call_id': entry['tool_call_id'], 'committed': entry['ok']}
+        layout = payload.get('visual_review')
+        if isinstance(layout, dict) and layout.get('initial'):
+            diagnostics.append({**common, 'kind': 'layout', 'layer_id': payload.get('layer_id'),
+                                'problems': layout['initial'].get('problems', []),
+                                'trials': len(layout.get('trials', [])),
+                                'before': layout['initial'].get('bounds'), 'after': (layout.get('final') or {}).get('bounds'),
+                                'verified': layout.get('verified') is True})
+        matte = payload.get('matte_review')
+        if isinstance(matte, dict):
+            diagnostics.append({**common, 'kind': 'matte', 'selected': matte.get('selected'),
+                                'verified': matte.get('verified') is True, 'regions': matte.get('regions', []),
+                                'failed': matte.get('failed', [])})
+    return diagnostics
 
 
 def review_message(issues: list[dict[str, Any]]) -> str:

@@ -39,6 +39,7 @@ class Goal:
     verified: bool = False
     depends_on: list[int] = field(default_factory=list)
     board: str = ''
+    resolved_name: str = ''
 
     def label(self) -> str:
         ref = f'#{self.target}' if isinstance(self.target, int) else f'「{self.target}」'
@@ -119,12 +120,53 @@ class TaskPlan:
         if not ordered:
             sizes = [i for i, goal in enumerate(plan.goals, 1) if goal.tool == 'resize_canvas']
             edits = [i for i, goal in enumerate(plan.goals, 1) if goal.tool == 'edit_text_layer']
+            mattes = [i for i, goal in enumerate(plan.goals, 1) if goal.tool == 'semantic_matte']
             for goal in plan.goals:
                 if goal.tool in ('edit_text_layer', 'create_text_layer'):
                     goal.depends_on = sizes.copy()
                 if plan.auto_layout and goal.tool == 'create_text_layer':
-                    goal.depends_on.extend(edits)
+                    goal.depends_on.extend(mattes + edits)
         return plan
+
+    def explicit_plan(self, text: str) -> bool:
+        """只从完整的指令合成写入。未解析的风格、否定和路径约束留给规划器。"""
+        if not self.goals or len(text) > 800:
+            return False
+        placeholder = '\x00' + '0' + '\x00'
+        request = _QUOTE.sub(lambda _: placeholder, text.replace('\x00', ''))
+        if _NEGATIVE.search(request):
+            return False
+        matches = list(_ACTION.finditer(request))
+        if len(matches) != len(self.goals):
+            return False
+        for match, goal in zip(matches, self.goals):
+            if goal.tool == 'semantic_matte':
+                if goal.expected or not local_matte_only(request):
+                    return False
+            elif (goal.tool not in ('edit_text_layer', 'create_text_layer') or not goal.expected
+                  or (match['text'] or match['create'] or '').strip() != placeholder):
+                return False
+        rest = _AUTO.sub('', _ACTION.sub('', request))
+        rest = re.sub(r'导出(?:为)?\s*(?:\d+|[一二两三四五六七八九十])?\s*(?:个|种)?(?:尺寸)?', '', rest)
+        return not re.sub(r'仅本地|只在本地|离线|请|帮我|把|将|先|再|然后|并且|并|和|同时|[，,。；;、！!\s]', '', rest)
+
+    def protects_verified(self, tool: str, args: dict[str, Any]) -> bool:
+        if tool not in ('edit_text_layer', 'set_layer_props', 'create_text_layer'):
+            return False
+        for goal in self.goals:
+            if not goal.verified or goal.tool not in ('edit_text_layer', 'create_text_layer'):
+                continue
+            if tool == 'create_text_layer':
+                if goal.tool == tool and goal.expected == args.get('text') and not any(
+                        g.tool == tool and not g.verified and g.expected == goal.expected for g in self.goals):
+                    return True
+            elif args.get('layer') in (goal.layer_id, goal.target, goal.resolved_name, f'#{goal.layer_id}'):
+                if tool == 'set_layer_props' and any(
+                        not g.verified and g.tool == tool and g.target == args.get('layer')
+                        and g.expected is args.get('visible') for g in self.goals):
+                    continue
+                return True
+        return False
 
     def prerequisites(self, goal: Goal) -> list[str]:
         return [self.goals[i-1].label() for i in goal.depends_on if not self.goals[i-1].verified]
@@ -240,8 +282,8 @@ class TaskPlan:
             elif tool == goal.tool or (tool == 'edit_text_layer' and goal.layer_id == layer):
                 goal.layer_id = layer
                 text = result.get('text')
-                visual_ok = (not self.auto_layout or tool != 'create_text_layer'
-                             or (result.get('visual_review') or {}).get('verified') is True)
+                goal.resolved_name = name or ''
+                visual_ok = not self.auto_layout or (result.get('visual_review') or {}).get('verified') is True
                 goal.verified = (visual_ok and isinstance(text, str) and bool(text.strip())
                                  and (not goal.expected or text == goal.expected)
                                  and result.get('verification_warnings') == [] and not self.prerequisites(goal))

@@ -34,12 +34,32 @@ def color_probability(image: Image.Image, alpha: np.ndarray) -> np.ndarray | Non
     return ((fg + 1e-5) / (fg + bg + 2e-5)).astype(np.float32).ravel()[keys]
 
 
-def refine_alpha(image: Image.Image, mask: Image.Image) -> Image.Image | None:
-    """颜色只校正不确定的内部像素，不扩张已有透明背景，不覆盖实心主体。"""
+def exterior_pixels(passable: np.ndarray) -> np.ndarray:
+    """只从图外连通的背景向内延伸。先沿行列扫描，再允许绕过短的弯曲边缘。"""
+    reached = np.zeros_like(passable)
+    for mask, out in ((passable, reached), (passable.T, reached.T)):
+        out |= np.logical_and.accumulate(mask, axis=1)
+        out[:, ::-1] |= np.logical_and.accumulate(mask[:, ::-1], axis=1)
+    # 只走四邻域，不跨越对角相接的轮廓。无法确定的狭长通道保守地留在原方案。
+    for _ in range(32):
+        expanded = reached.copy()
+        expanded[1:] |= reached[:-1]
+        expanded[:-1] |= reached[1:]
+        expanded[:, 1:] |= reached[:, :-1]
+        expanded[:, :-1] |= reached[:, 1:]
+        expanded &= passable
+        if np.array_equal(expanded, reached):
+            break
+        reached = expanded
+    return reached
+
+
+def color_trials(image: Image.Image, mask: Image.Image):
+    """先返回保留原透明边界的方案，证据充分时再试算外部背景残留。"""
     alpha = np.asarray(mask)
     probability = color_probability(image, alpha)
     if probability is None:
-        return None
+        return
 
     def smooth(x, radius=2):
         return np.asarray(Image.fromarray(np.rint(x * 255).astype(np.uint8)).filter(
@@ -61,20 +81,33 @@ def refine_alpha(image: Image.Image, mask: Image.Image) -> Image.Image | None:
     weight *= np.clip((a - 32) / 48, 0, 1) * np.clip((224 - a) / 48, 0, 1)
     corrected = np.rint(a + weight * (target*255 - a)).astype(np.uint8)
     # 与结构检查共用阈值，禁止校正产生新的透明孔洞或断开细小连接。
-    return Image.fromarray(np.maximum(corrected, np.minimum(alpha, 32)))
+    safe = np.maximum(corrected, np.minimum(alpha, 32))
+    yield Image.fromarray(safe)
+    # 第二方案只处理成片、低置信度且颜色和邻域均支持背景的像素。
+    weak = ((alpha < 120) & (local < 0.08) & (probability < 0.12) & (bg > 0.72))
+    weak &= interior > 0.4
+    clean = exterior_pixels((alpha < 32) | weak) & weak & (alpha >= 32)
+    if clean.sum() >= max(16, alpha.size * 0.0005):
+        result = safe.copy()
+        result[clean] = np.rint(safe[clean] * 0.2).astype(np.uint8)
+        yield Image.fromarray(result)
 
 
-def generate(source: Path, candidate: Path, output: Path) -> None:
+def refine_alpha(image: Image.Image, mask: Image.Image) -> Image.Image | None:
+    return next(color_trials(image, mask), None)
+
+
+def generate(source: Path, candidate: Path, output: Path, exterior: Path | None = None) -> None:
     with Image.open(source) as original, Image.open(candidate) as base:
         if original.size != base.size or original.width * original.height > 2_000_000:
             return
         if original.convert('RGBA').getchannel('A').getextrema() != (255, 255):
             return
         image = original.convert('RGB')
-        refined = refine_alpha(image, base.getchannel('A'))
-        if refined is not None:
+        paths = [output, exterior] if exterior else [output]
+        for path, refined in zip(paths, color_trials(image, base.getchannel('A'))):
             image.putalpha(refined)
-            image.save(output)
+            image.save(path)
 
 
 if __name__ == '__main__':

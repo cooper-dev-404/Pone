@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
+from pathlib import Path
 from typing import Any, Callable
 
+from .delivery_task import DeliveryTask
 from .layer_context import walk_layers
 from .turn_harness import TurnReview, _document_key
 
@@ -59,7 +61,7 @@ class Replanner:
         goal = review.plan.goals[proposal['remaining'][0]['id'] - 1]
         try:
             layers = inspect().get('layers', [])
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, RuntimeError, AttributeError):
             return None
         ids = []
         for node, parents in walk_layers(layers):
@@ -95,6 +97,116 @@ class Replanner:
         self.seen.add(key)
         self.history.append(proposal)
         return proposal
+
+    def local_action(self, review: TurnReview, task: DeliveryTask | None, reply: str,
+                     inspect: Callable) -> tuple[dict, dict] | None:
+        """每次只合成一个确定的工具请求。下一次必须基于最新回读重新选择。"""
+        plan = review.plan
+        if (not task or task.live or task.document != plan.document or (not plan.auto_layout and not self.history)
+                or not plan.explicit_plan(task.goal) or review.observation_error
+                or review.warnings or review.delivered or review.exports.keys() - review.deferred_exports
+                or re.search(r'[?？]|请确认|需要你|请提供|请指定|等待|暂停|停止|取消|拒绝|不允许', reply)):
+            return None
+        try:
+            info = inspect()
+        except (OSError, ValueError, RuntimeError, AttributeError):
+            return None
+        if not isinstance(info, dict) or not info.get('width') or not info.get('height'):
+            return None
+        layers = info.get('layers') or []
+        if any(n.get('artboard') for n in layers):
+            return None
+        verified = [i for i, g in enumerate(plan.goals, 1) if g.verified]
+        rows = list(walk_layers(layers))
+        locked = set()
+        for i in verified:
+            g = plan.goals[i-1]
+            matches = [(node, parents) for node, parents in rows if node.get('id') == g.layer_id]
+            if len(matches) != 1:
+                return None
+            node, parents = matches[0]
+            if any(not p.get('visible', True) or p.get('opacity') == 0 for p in (*parents, node)):
+                return None
+            if g.tool == 'semantic_matte':
+                if not node.get('hasMask'):
+                    return None
+            elif (node.get('text') or {}).get('content') != g.expected:
+                return None
+            locked.add(g.layer_id)
+
+        remaining = plan.next_actions()
+        retry = None
+        strategy = 'finish_goals'
+        if review.failures:
+            # 仅重试明确未写入的两类错误。相同文案对应多层时不推断失败目标。
+            known = {**review.failed_targets, **review.refused_layout}
+            retries = {}
+            for key in review.failures:
+                found = [(cid, text) for cid, (k, text) in known.items() if k == key]
+                if key[0] != plan.document or len(found) != 1:
+                    return None
+                cid, text = found[0]
+                targets = [item for item in remaining if item['tool'] == key[1]
+                           and plan.goals[item['id']-1].expected == text]
+                if len(targets) != 1 or targets[0]['id'] in retries:
+                    return None
+                retries[targets[0]['id']] = cid
+            remaining = [item for item in remaining if item['id'] in retries]
+            retry = retries[remaining[0]['id']]
+            strategy = 'retry_layout' if retry in review.refused_layout else 'resolve_layer'
+
+        if remaining:
+            item = remaining[0].copy()
+            goal = plan.goals[item['id']-1]
+            tool = goal.tool
+            args = {'text': goal.expected}
+            if tool == 'semantic_matte':
+                if (len(layers) != 1 or layers[0].get('kind', '').lower() != 'pixel'
+                        or not layers[0].get('visible') or layers[0].get('hasMask')
+                        or type(layers[0].get('id')) is not int):
+                    return None
+                args = {'target': 'subject', 'layer': layers[0]['id'], 'visual_review': False}
+            elif Path(task.document).suffix.lower() not in ('.pcraft', '.psd'):
+                return None
+            elif tool == 'edit_text_layer':
+                layer = self._resolve(review, {'remaining': [item]}, lambda: info)
+                if layer is None or layer in locked:
+                    return None
+                node, parents = next((n, p) for n, p in rows if n.get('id') == layer)
+                if any(not p.get('visible', True) or p.get('opacity') == 0 for p in (*parents, node)):
+                    return None
+                item['layer_id'] = args['layer'] = layer
+                if retry:
+                    args['retry_of'] = retry
+            elif tool == 'create_text_layer':
+                if not plan.auto_layout or goal.layer_id is not None or any(
+                        (n.get('text') or {}).get('content') == goal.expected for n, _ in rows):
+                    return None
+            else:
+                return None
+        elif (review.export_requested and verified and len(verified) == len(plan.goals)
+              and not review.export_blocker({'sources': [task.document]})):
+            # 仅补原定默认整稿导出，不能猜测其他倍率、预设、已有交付或写入状态。
+            args = dict(task.export_options)
+            if (task.delivery_dir or args.get('mode', 'document') != 'document' or args.get('recipe_path')
+                    or args.get('protect_text') is False or (not plan.auto_layout and not review.deferred_exports)):
+                return None
+            strategy, tool = 'deliver', 'batch_export'
+            item = review.progress()[-1]
+        else:
+            return None
+
+        # 参数变化不能让同一目标在同一阶段无限重试。
+        key = ('local', item['id'])
+        if key in self.seen:
+            return None
+        self.seen.add(key)
+        update = {'strategy': strategy, 'executor': 'harness', 'remaining': [item], 'verified_ids': verified,
+                  'export_afterwards': review.export_requested}
+        if retry:
+            update['retry_of'] = retry
+        self.history.append(update)
+        return update, {'function': {'name': tool, 'arguments': args}}
 
     def blocker(self, review: TurnReview, tool: str, args: dict[str, Any]) -> str | None:
         """补做阶段逐次重算许可，防止同一批里覆盖已验收的图层或绕过目标。"""

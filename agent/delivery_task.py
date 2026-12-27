@@ -65,18 +65,22 @@ class DeliveryTask:
     delivery_dir: str = ''
     delivery_key: str = ''
     export_options: dict[str, Any] = field(default_factory=dict)
+    export_deferred: bool = False
+    export_failed: bool = False
+    refused_layout: dict[str, list] = field(default_factory=dict)
     receipt_version: list[int] | None = None
     output_versions: dict[str, list[int]] = field(default_factory=dict)
 
     @classmethod
     def start(cls, path: str | None, goal: str, review: TurnReview, protect: bool) -> DeliveryTask | None:
-        if not path or not (review.export_requested or any(g.tool == 'semantic_matte' for g in review.plan.goals)):
+        if not path or not (review.export_requested or review.plan.auto_layout or len(review.plan.goals) > 1
+                            or any(g.tool == 'semantic_matte' for g in review.plan.goals)):
             return None
         doc = _document_key(path)
         version = revision(doc)
         if not version or not Path(doc).is_file():
             return None
-        return cls(doc, version, goal[:800], export_requested=review.export_requested, require_text_edit=review.require_text_edit,
+        return cls(doc, version, goal[:801], export_requested=review.export_requested, require_text_edit=review.require_text_edit,
                    requested_count=review.requested_count, protect_text=protect,
                    goals=[asdict(g) for g in review.plan.goals], auto_layout=review.plan.auto_layout)
 
@@ -134,6 +138,10 @@ class DeliveryTask:
         self.edited = self.document in review.edited_text
         self.observation_error = review.observation_error
         self.failed_output = failed_output
+        self.export_deferred = (self.document,) in review.deferred_exports
+        self.export_failed = (self.document,) in review.failed_exports
+        self.refused_layout = {cid: [list(key), text] for cid, (key, text) in review.refused_layout.items()
+                               if key in review.failures}
         self.warnings = [[layer, warning] for (doc, layer), warning in review.warnings.items()
                          if doc == self.document]
         self.failures = [[*key, error] for key, error in review.failures.items()]
@@ -213,6 +221,12 @@ class DeliveryTask:
         review.warnings.update({(self.document, layer): message for layer, message in self.warnings})
         review.failures.update({(doc, tool, ref): error for doc, tool, ref, error in self.failures})
         review.failed_targets.update({cid: (tuple(key), text) for cid, (key, text) in self.failed_targets.items()})
+        if self.export_failed:
+            review.failed_exports.add((self.document,))
+            review.exports[(self.document,)] = '上次导出结果未核实，请检查交付目录。'
+        if self.export_deferred:
+            review.deferred_exports.add((self.document,))
+        review.refused_layout.update({cid: (tuple(key), text) for cid, (key, text) in self.refused_layout.items()})
         verified = self.refresh_receipt(review)
         data = self.summary()
         data['delivery_dir'] = self.delivery_dir if verified else None

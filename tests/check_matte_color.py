@@ -31,6 +31,25 @@ class ColorRefinement(unittest.TestCase):
         fixed = (self.mask < 32) | (self.mask >= 224)
         self.assertTrue(np.array_equal(result[fixed], self.mask[fixed]))
 
+    def test_exterior_requires_continuous_path_and_preserves_an_internal_soft_patch(self):
+        from agent.matte_color import exterior_pixels, color_trials
+        route = np.zeros((25, 25), dtype=bool)
+        route[0:10, 6] = True
+        route[9, 6:12] = True
+        route[10:14, 12] = True  # 与上方通道只在对角线相接
+        reachable = exterior_pixels(route)
+        self.assertTrue(reachable[9, 11])
+        self.assertFalse(reachable[10, 12])
+        mask = self.mask.copy()
+        mask[30:56, 20:46] = 80
+        self.rgb[30:56, 20:46] = self.rgb[0, -1]
+        safe, cleaned = color_trials(Image.fromarray(self.rgb), Image.fromarray(mask))
+        self.assertLess(cleaned.getpixel((130, 80)), 32)
+        self.assertGreaterEqual(safe.getpixel((130, 80)), 32)
+        self.assertEqual(safe.getpixel((33, 42)), cleaned.getpixel((33, 42)))
+        self.assertGreaterEqual(cleaned.getpixel((33, 42)), 32)
+        self.assertTrue(np.array_equal(np.asarray(cleaned)[mask >= 128], np.asarray(safe)[mask >= 128]))
+
     def test_no_color_evidence_or_missing_seeds(self):
         mask = Image.fromarray(self.mask)
         self.assertIsNone(refine_alpha(Image.new('RGB', mask.size, 'black'), mask))

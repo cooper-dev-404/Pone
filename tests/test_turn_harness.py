@@ -143,7 +143,7 @@ class MatteQuality(unittest.TestCase):
             try_color_candidate(*args, regions, {})
             self.assertEqual(failures[0]['method'], 'isnet_color')
             self.assertIs(choose(candidates, None), base)
-            worker.side_effect = lambda *cmd: cmd[-1].write_bytes(better.preview)
+            worker.side_effect = lambda *cmd: cmd[4].write_bytes(better.preview)
             try_color_candidate(*args, regions, {})
         self.assertEqual(len(candidates), 2)
         self.assertEqual(choose(candidates, None).method, 'isnet_color')
@@ -641,6 +641,136 @@ class DeliveryRecovery(unittest.TestCase):
                 self.assertEqual(result['stop_reason'], 'resume_conflict' if key else 'completed', result)
                 self.assertEqual(self.registry.call.call_count, 0 if key else 1)
 
+    def local_scene(self):
+        layers = [{'id': 5, 'name': '海报标题', 'kind': 'Type', 'visible': True, 'text': {'content': '原稿'}}]
+        self.registry.backend.inspect = Mock(return_value={'layers': layers, 'width': 960, 'height': 720})
+
+        def execute(name, args, **kw):
+            if name == 'batch_export':
+                return self.result
+            if name == 'create_text_layer':
+                layers.append({'id': 6, 'name': args['text'], 'kind': 'Type', 'visible': True})
+            node = layers[-1] if name == 'create_text_layer' else next(n for n in layers if n['id'] == args['layer'])
+            node['text'] = {'content': args['text']}
+            return {'mode': 'headless', 'output': str(self.doc), 'layer_id': node['id'], 'layer_name': node['name'],
+                    'text': args['text'], 'verification_warnings': [], 'visual_review': {'verified': True}}
+        self.registry.call.side_effect = execute
+        return layers
+
+    def test_local_recovery_rechecks_layer_and_handles_planner_disconnect_or_stall(self):
+        from agent.model_client import ModelAPIError
+        for i, (reason, steps) in enumerate([
+                ('planner_error', [batch(self.export), ModelAPIError('规划连接断开')]),
+                ('stalled', [batch(self.export), batch(self.export)]),
+                ('early_finish', [batch(self.export)])]):
+            layers = self.local_scene()
+            self.planner.chat.reset_mock()
+            out = self.turn(*steps, sid=f'local-{i}', context={'document_path': str(self.doc)},
+                            text='主标题改成「盛夏上新」，新增副标题「周末限定」，自动排版，导出一个尺寸')
+            self.assertEqual(out['stop_reason'], 'completed', out)
+            self.assertEqual(self.planner.chat.call_count, 2)
+            self.assertEqual(out['task_progress']['verified_files'], 1)
+            self.assertEqual(out['task_progress']['replans'][0]['trigger'], reason)
+            self.assertEqual([t['tool'] for t in out['tool_trace'] if t.get('executor') == 'harness'],
+                             ['edit_text_layer', 'create_text_layer', 'batch_export'])
+            self.assertEqual([n['text']['content'] for n in layers], ['盛夏上新', '周末限定'])
+
+    def test_multiple_independent_recoverable_targets_are_rebound_one_at_a_time(self):
+        layers = self.local_scene()
+        layers.append({'id': 9, 'kind': 'Type', 'name': '副标题', 'text': {'content': '旧款'}, 'visible': True})
+        run = self.registry.call.side_effect
+
+        def dispatch(name, args, **kw):
+            if isinstance(args.get('layer'), str):
+                raise ValueError('找不到图层')
+            return run(name, args, **kw)
+
+        self.registry.call.side_effect = dispatch
+        out = self.turn(batch(call('edit_text_layer', {'layer': '错A', 'text': '新品'}, 'a'),
+                              call('edit_text_layer', {'layer': '错B', 'text': '优惠'}, 'b')),
+                        text='主标题改为「新品」，副标题改为「优惠」，自动排版', context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'completed', out)
+        plans = out['task_progress']['replans']
+        self.assertEqual([step['retry_of'] for step in plans], ['a', 'b'])
+        self.assertEqual(plans[1]['verified_ids'], [1])
+        self.assertEqual([n['text']['content'] for n in layers], ['新品', '优惠'])
+
+    def test_local_recovery_respects_constraints_and_unknown_failures(self):
+        from agent.task_plan import TaskPlan
+        for request in ('主标题改为「春天」，指定用红色，自动排版', '主标题改为「春天」，不许移动，自动排版',
+                        '主标题改为「春天」，新增副标题，自动排版', '抠图并做视觉验收，自动排版',
+                        '新增副标题「春天」，自动排版，另存到「A.psd」'):
+            self.assertFalse(TaskPlan.parse(request, '').explicit_plan(request), request)
+        query = '主标题改为「春天」，自动排版'
+        layers = self.local_scene()
+        layers.append({**layers[0], 'id': 9})
+        out = self.turn(text=query, sid='ambiguous', context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.registry.call.assert_not_called()
+        self.local_scene()
+        out = self.turn(ChatTurnResult(content='请确认要用什么字号？'), text=query, sid='question',
+                        context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.registry.call.assert_not_called()
+        self.registry.call.side_effect = OSError('文件写入状态未知')
+        out = self.turn(batch(call('edit_text_layer', {'layer': 5, 'text': '春天'})), text=query,
+                        sid='unknown', context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.registry.call.assert_called_once()
+
+    def test_local_recovery_uses_checkpoint_after_cancel_and_never_overwrites_verified_copy(self):
+        layers = self.local_scene()
+        self.planner.chat.side_effect = [ChatTurnResult(content='完成了')]
+        orch = self.restart()
+
+        def cancel(event, data):
+            if event == 'replan' and data['verified_ids'] == [1]:
+                orch.cancel_session('draft')
+
+        first = orch.run_turn('主标题改为「春天」，新增副标题「晴天」，自动排版', session_id='draft',
+                              context={'document_path': str(self.doc)}, emit=cancel)
+        self.assertEqual(first['stop_reason'], 'cancelled')
+        self.assertTrue(first['task_progress']['can_resume'])
+        self.assertEqual(self.registry.call.call_count, 1)
+        retry = call('edit_text_layer', {'layer': '海报标题', 'text': '误改', 'dx': 3})
+        result = self.turn(batch(retry))
+        self.assertTrue(result['task_progress']['resumed'])
+        self.assertTrue(result['tool_trace'][0]['blocked'])
+        self.assertEqual(result['stop_reason'], 'completed', result)
+        self.assertEqual(self.registry.call.call_count, 2)
+        self.assertEqual([n['text']['content'] for n in layers], ['春天', '晴天'])
+
+    def test_local_recovery_obeys_version_write_and_approval_guards(self):
+        request = '主标题改为「春天」，新增副标题「晴天」，自动排版'
+        layers = self.local_scene()
+        self.cfg.max_writes_per_turn = 1
+        out = self.turn(text=request, sid='limit', context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.assertEqual(out['write_calls_dispatched'], 1)
+        self.assertEqual(len(layers), 1)
+        self.cfg.max_writes_per_turn = 10
+        with patch.object(self.registry, 'needs_confirmation', return_value=(True, '需确认')):
+            out = self.turn(text=request, sid='deny', context={'document_path': str(self.doc)})
+        self.assertEqual(out['stop_reason'], 'needs_review')
+        self.assertEqual(out['write_calls_dispatched'], 0)
+        self.planner.chat.side_effect = [ChatTurnResult(content='已完成')]
+        def change(event, data):
+            if event == 'replan':
+                self.doc.write_bytes(b'changed')
+        out = self.restart().run_turn(request, 'changed', {'document_path': str(self.doc)}, emit=change)
+        self.assertEqual(out['stop_reason'], 'resume_conflict')
+        self.assertEqual(out['write_calls_dispatched'], 0)
+
+    def test_automatic_text_edit_needs_render_proof(self):
+        from agent.task_plan import TaskPlan
+
+        plan = TaskPlan.parse('主标题改为「春天」，自动排版', 'a')
+        receipt = {'layer_id': 5, 'layer_name': '海报标题', 'text': '春天', 'verification_warnings': []}
+        plan.record('a', 'a', 'edit_text_layer', receipt)
+        self.assertFalse(plan.goals[0].verified)
+        plan.record('a', 'a', 'edit_text_layer', {**receipt, 'visual_review': {'verified': True}})
+        self.assertTrue(plan.goals[0].verified)
+
     def test_direct_repair_blocks_duplicate_before_planner_finishes(self):
         self.registry.call.side_effect = [
             {'layer_id': 6, 'text': '折扣', 'verification_warnings': ['超出画布']},
@@ -838,7 +968,7 @@ class DeliveryRecovery(unittest.TestCase):
 
     def test_plan_restores_missing_subtitle_without_repeating_title(self):
         self.registry.call.return_value = {
-            'layer_id': 5, 'layer_name': '海报标题', 'text': '新款', 'verification_warnings': [],
+            'layer_id': 5, 'layer_name': '海报标题', 'text': '新款', 'verification_warnings': [], 'visual_review': {'verified': True},
         }
         title = call('edit_text_layer', {'layer': 5, 'text': '新款'})
         sub = call('create_text_layer', {'text': '限时优惠'})

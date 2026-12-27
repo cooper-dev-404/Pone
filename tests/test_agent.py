@@ -2394,6 +2394,107 @@ class PyixiaAgentIntegrationTests(unittest.TestCase):
         finally:
             write_scope.reset(token)
 
+    def test_local_recovery_after_failed_contrast_preserves_history_and_delivery(self):
+        from unittest.mock import Mock
+        from agent.model_client import ChatTurnResult
+        from agent.orchestrator import AgentOrchestrator
+
+        doc = self.tmp / '自动补齐.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', doc)
+        original = doc.read_bytes()
+        output = self.tmp / '指定目录'
+        planner = Mock()
+
+        def call(name, **args):
+            return {'function': {'name': name, 'arguments': json.dumps(args)}}
+
+        planner.chat.side_effect = [
+            ChatTurnResult(tool_calls=[
+                call('edit_text_layer', layer=5, text='盛夏上新', color='#A5C8B6', y=25),
+                call('batch_export', output_dir=str(output)),
+            ]),
+            ChatTurnResult(content='处理好了。'),
+        ]
+        orch = AgentOrchestrator(self.cfg, self.runtime.registry, planner, self.tmp / 'sessions')
+        result = orch.run_turn('主标题改为「盛夏上新」，新增副标题「限时优惠」，自动排版，导出三个尺寸',
+                               context={'document_path': str(doc)})
+        self.assertEqual(result['stop_reason'], 'completed', result['reply'])
+        self.assertEqual(planner.chat.call_count, 2)
+        trace = result['tool_trace']
+        self.assertEqual([d['committed'] for d in result['task_progress']['diagnostics']], [False, True, True])
+        self.assertTrue(trace[0]['layout_rejected'])
+        self.assertIn('渲染后文字对比不足', trace[0]['visual_review']['final']['problems'])
+        self.assertTrue(trace[1]['deferred'])
+        self.assertEqual(trace[2]['args']['retry_of'], trace[0]['tool_call_id'])
+        self.assertEqual([t['tool'] for t in trace if t.get('executor') == 'harness'],
+                         ['edit_text_layer', 'create_text_layer', 'batch_export'])
+        for entry in trace[2:4]:
+            self.assertTrue(entry['result']['visual_review']['verified'])
+        self.assertEqual(result['task_progress']['verified_files'], 3)
+        self.assertEqual(len(list(output.iterdir())), 1)
+        self.assertEqual(len(self.backend.list_snapshots(str(doc))), 2)
+        for entry in reversed(trace[2:4]):
+            self.backend.undo_snapshot(entry['result']['snapshot_id'])
+        self.assertEqual(doc.read_bytes(), original)
+
+    def test_existing_title_repairs_overflow_in_one_snapshot(self):
+        from agent.engine_backend import WriteScope, write_scope
+
+        doc = self.tmp / '自动避让.psd'
+        shutil.copy2(PRACTICE / '产品合成.psd', doc)
+        original = doc.read_bytes()
+        scope = write_scope.set(WriteScope('layout', lambda: None, {}, True, True))
+        self.addCleanup(write_scope.reset, scope)
+        result = self.runtime.registry.call('edit_text_layer', {
+            'document_path': str(doc), 'text': '盛夏上新', 'layer': 5, 'dx': 865,
+        })
+        report = result['visual_review']
+        self.assertGreater(report['initial']['bounds'][2], 960)
+        self.assertTrue(report['moved'] and report['verified'])
+        self.assertLessEqual(report['final']['bounds'][2], 960)
+        self.assertGreater(report['final']['changed_pixels'], 6)
+        self.assertEqual(len(self.backend.list_snapshots(str(doc))), 1)
+        self.backend.undo_snapshot(result['snapshot_id'])
+        self.assertEqual(doc.read_bytes(), original)
+
+    def test_matte_to_text_to_delivery_follows_new_document(self):
+        from unittest.mock import Mock
+        from agent.model_client import ChatTurnResult
+        from agent.orchestrator import AgentOrchestrator
+        from agent.milestone4_ops import _rgba_to_png_bytes
+
+        # 单色底上放置高对比主体。实际分割、重新打开分层工作稿、文字避让和三尺寸导出。
+        doc = self.tmp / '原稿.png'
+        pixels = bytearray([250, 250, 250, 255] * (640*480))
+        for y in range(75, 455):
+            pixels[(640*y+165)*4:(640*y+475)*4] = bytes([55, 64, 84, 255])*310
+        original = _rgba_to_png_bytes(640, 480, pixels)
+        doc.write_bytes(original)
+        planner = Mock()
+        output = self.tmp / '交付原片'
+        export = {'function': {'name': 'batch_export', 'arguments': json.dumps({'output_dir': str(output)})}}
+        planner.chat.side_effect = [ChatTurnResult(tool_calls=[export]), ChatTurnResult(content='处理好了。')]
+        orch = AgentOrchestrator(self.cfg, self.runtime.registry, planner, self.tmp / 'sessions')
+        result = orch.run_turn('先仅本地抠图，再新增标题「遇见你」，自动排版，导出三个尺寸',
+                               context={'document_path': str(doc)})
+        self.assertEqual(result['stop_reason'], 'completed', result)
+        self.assertFalse(result['pending_issues'])
+        self.assertEqual(planner.chat.call_count, 2)
+        self.assertEqual(doc.read_bytes(), original)
+        trace = result['tool_trace']
+        self.assertEqual([t['tool'] for t in trace if t['ok']],
+                         ['semantic_matte', 'create_text_layer', 'batch_export'])
+        working = result['active_document']
+        self.assertTrue(working.endswith('.pcraft'))
+        self.assertEqual(trace[-1]['args']['sources'], [working])
+        visual = trace[2]['result']['visual_review']
+        self.assertIn('遮挡抠图主体', visual['initial']['problems'])
+        self.assertLessEqual(visual['final']['subject_ratio'], 0.02)
+        self.assertEqual(result['task_progress']['verified_files'], 3)
+        self.assertEqual(len(list(output.iterdir())), 1)
+        layers = self.backend.inspect(working)['layers']
+        self.assertEqual(len([n for n in layers if n.get('hasMask') and n['visible']]), 1)
+
     def test_auto_replan_on_real_title_overflow_and_deferred_export(self):
         from unittest.mock import Mock
         from agent.model_client import ChatTurnResult

@@ -252,10 +252,10 @@ def choose(candidates: list[Candidate], reviews: dict[str, dict] | None) -> Cand
         if not 0.005 <= m['coverage'] <= 0.985:
             continue
         score = 90 if c.method == 'isnet' else 72
-        if c.method == 'isnet_color':
+        if c.method in ('isnet_color', 'isnet_exterior'):
             if not m.get('color_check', {}).get('accepted'):
                 continue
-            score = 92
+            score = 93 if m['color_check'].get('exterior_pixels') else 92
         if reviews is not None:
             vote = reviews[c.method]
             if (not vote['complete'] or not vote['clean'] or vote['score'] < 75

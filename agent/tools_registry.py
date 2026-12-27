@@ -21,7 +21,7 @@ from .engine_backend import (
     checkpoint_write, staged_cli, write_scope,
 )
 from .turn_harness import validate_arguments
-from .visual_layout import Preview, assess
+from .visual_layout import Preview, verify_layout
 from .layer_context import find_layer, walk_layers
 from .milestone4_ops import (
     GRADING_RECIPES,
@@ -268,6 +268,10 @@ def _text_warnings(
             area = f'画板「{board_name}」' if board_name else '画布'
             warnings.append(f'文字可见范围 {bounds} 超出{area} {w}×{h}。')
     return warnings
+
+
+def _subject_layers(layers):
+    return [n['id'] for n in layers if n.get('visible') and n.get('hasMask') and n.get('name') == matte.NAME]
 
 
 def _text_conflicts(layers: list[dict[str, Any]], layer_id: int, bounds: Any) -> list[str]:
@@ -1552,6 +1556,34 @@ class DesignToolRegistry:
                 )
                 type_details = _last_type_info(adj)
 
+        visual = {}
+        scope = write_scope.get()
+        if scope and scope.auto_layout and target_doc and doc_path:
+            if any(not p.get('visible', True) or p.get('opacity') == 0 for p in (*parents, entry)):
+                raise ValueError('文字层或父组不可见，取消暂存修改。')
+            # 隐去原文字层再测量。直接拿旧版文字作底图会把旧字消失误判为新字可见。
+            canvas = (doc_w, doc_h)
+            with tempfile.TemporaryDirectory(prefix='pyixia-layout-') as folder:
+                hidden = Path(folder) / 'background.pcraft'
+                self.backend.editor.edit(Path(target_doc), [
+                    ('layer.setProps', {'layer': resolved_ref, 'visible': False}),
+                ], hidden)
+                background = Preview.render(self.backend, str(hidden), canvas, subjects=_subject_layers(pre_layers))
+
+            def move(dx, dy):
+                response = self.backend.execute_commands([
+                    ('layer.select', {'layer': resolved_ref}),
+                    ('layer.translate', {'layer': resolved_ref, 'dx': dx, 'dy': dy}),
+                    ('type.info', {'layer': resolved_ref}),
+                ], document_path=target_doc, output_path=target_doc, continue_snapshot=exec_res.get('snapshot_id'))
+                return _last_type_info(response)
+
+            expected_copy = args.get('text', type_details.get('text'))
+            type_details, visual['visual_review'] = verify_layout(
+                background, lambda: Preview.render(self.backend, target_doc, canvas),
+                type_details, resolved_ref, frame, lambda box: bool(_text_conflicts(pre_layers, resolved_ref, box)),
+                move, lambda info: _text_warnings(info, expected_copy, frame, board.get('name') if board else None))
+
         expected = str(args['text']) if 'text' in args else None
         warnings = _text_warnings(type_details, expected, frame, board.get('name') if board else None)
         warnings.extend(_text_conflicts(pre_layers, resolved_ref, type_details.get('bounds')))
@@ -1561,6 +1593,7 @@ class DesignToolRegistry:
             'mode': exec_res['mode'],
             'output': exec_res.get('output'),
             'snapshot_id': exec_res.get('snapshot_id'),
+            **visual,
             'layer_id': resolved_ref,
             'layer_name': entry.get('name'),
             'artboard': {'name': board.get('name'), 'rect': frame} if board else None,
@@ -1704,55 +1737,15 @@ class DesignToolRegistry:
             if type(new_layer_id) is not int or not bounds or len(bounds) != 4:
                 raise ValueError('未能读取新文字层，已取消自动排版。')
             canvas = (doc_w, doc_h)
-            background = Preview.render(self.backend, doc_path, canvas)
+            background = Preview.render(self.backend, doc_path, canvas, subjects=_subject_layers(layers))
 
-            def overlaps(box: list) -> bool:
-                return bool(_text_conflicts(layers, new_layer_id, box))
-
-            def inspect_layout(box: list) -> dict:
-                rendered = Preview.render(self.backend, target_doc, canvas)
-                return assess(background, rendered, box, overlaps(box))
-
-            initial = final = inspect_layout(bounds)
-            trials = []
-
-            def move_to(y):
-                check_write()
-                info = calibrate([('layer.translate', {'dx': 0, 'dy': round(y - bounds[1])})])
-                if info.get('layer') != new_layer_id or len(info.get('bounds') or []) != 4:
-                    raise ValueError('移动后无法核实文字层，已取消自动排版。')
-                return info
-
-            if initial['problems']:
-                # 试两处相隔至少一行的留白，低对比度背景不能仅按空白面积选中。
-                for dy in background.candidates(bounds, overlaps):
-                    y = initial['bounds'][1] + dy
-                    if trials and abs(y - trials[0]['bounds'][1]) < initial['bounds'][3] - initial['bounds'][1]:
-                        continue
-                    type_details = move_to(y)
-                    bounds = type_details['bounds']
-                    final = inspect_layout(bounds)
-                    trials.append(final)
-                    if len(trials) >= 2:
-                        break
-                valid = [t for t in trials if not t['problems']]
-                if valid:
-                    def score(trial):
-                        offset = trial['bounds'][1] - initial['bounds'][1]
-                        # 文字重叠时优先保留从上到下的阅读顺序。
-                        penalty = 0.04 if offset < 0 and overlaps(initial['bounds']) else 0
-                        return min(0.25, trial['visible_ratio']) - trial['edge_ratio'] - 0.2 * abs(offset) / doc_h - penalty
-
-                    winner = max(valid, key=score)
-                    if winner is not final:
-                        type_details = move_to(winner['bounds'][1])
-                        bounds = type_details['bounds']
-                        final = inspect_layout(bounds)
-            problems = final['problems'] + _text_warnings(type_details, text, [0, 0, doc_w, doc_h])
-            if problems:
-                raise ValueError('自动排版未通过，未写入新文字层。' + '、'.join(problems))
-            visual = {'visual_review': {'initial': initial, 'trials': trials, 'final': final, 'verified': True,
-                                        'moved': initial['bounds'] != final['bounds']}}
+            frame = [0, 0, doc_w, doc_h]
+            type_details, visual['visual_review'] = verify_layout(
+                background, lambda: Preview.render(self.backend, target_doc, canvas),
+                type_details, new_layer_id, frame, lambda box: bool(_text_conflicts(layers, new_layer_id, box)),
+                lambda dx, dy: calibrate([('layer.translate', {'dx': dx, 'dy': dy})]),
+                lambda info: _text_warnings(info, text, frame))
+            bounds = type_details['bounds']
 
         return {
             **visual,
@@ -2114,6 +2107,11 @@ class DesignToolRegistry:
             variants, formats = batch_export.load_recipe(recipe)
             out_dir = resolve_user_path(args['output_dir'], must_exist=False) if args.get('output_dir') else (batch_export.state_path() / 'Exports')
             mode = str(args.get('mode') or 'document')
+            scope = write_scope.get()
+            if (scope and scope.requested_count is not None and mode == 'document' and len(sources) == 1
+                    and len({(w, h) for _, w, h, _, _ in variants}) != scope.requested_count
+                    and not any(layer.get('artboard') for layer in self.backend.editor.info(sources[0])['layers'])):
+                raise ValueError(f'预设尺寸与要求的 {scope.requested_count} 个尺寸不一致，未发布交付目录。')
             scales = batch_export.asset_scales(args['scales']) if args.get('scales') else (1, 2)
             prefix = str(args.get('prefix') or '')
             protect_text = args.get('protect_text', True)

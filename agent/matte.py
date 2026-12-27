@@ -120,11 +120,19 @@ def check_color_candidate(base, preview):
     after = inspect_mask(w, h, pixels)
     iou, changes = compare_alpha(w, h, original[3::4], pixels[3::4], ('isnet', 'isnet_color'))
     reduction = 1 - after['soft_fraction'] / max(before['soft_fraction'], 1e-5)
-    accepted = (iou >= 0.95 and not changes and reduction >= 0.15 and locally_acceptable(after)
-                and after['holes'] <= before['holes']
-                and after['hole_fraction'] <= before['hole_fraction'] + 0.0005
-                and after['detached'] <= before['detached'] + 0.001)
-    after['color_check'] = {'accepted': accepted, 'iou': round(iou, 4),
+    problems = []
+    if iou < 0.95 or changes:
+        problems.append('主体轮廓变化过大')
+    if reduction < 0.15:
+        problems.append('半透明区域改善不足')
+    if after['holes'] > before['holes'] or after['hole_fraction'] > before['hole_fraction'] + 0.0005:
+        problems.append('透明孔洞增加')
+    if after['detached'] > before['detached'] + 0.001:
+        problems.append('分离前景增加')
+    if not locally_acceptable(after):
+        problems.append('蒙版结构检查失败')
+    after['color_check'] = {'accepted': not problems, 'problems': problems, 'iou': round(iou, 4),
+                            'detached_before': before['detached'], 'detached_after': after['detached'],
                             'soft_reduction': round(reduction, 4)}
     return after
 
@@ -153,25 +161,47 @@ def try_color_candidate(backend, root, original, candidates, failures, regions, 
     points = [(x, y) for kind, x, y in base.metrics['focus'] if kind == 'soft']
     if not points or not all(covered(regions, w, h, x, y) for x, y in points):
         return
-    path = root / 'isnet_color.png'
+    paths = [root / 'isnet_color.png']
+    if len(candidates) < 4:
+        paths.append(root / 'isnet_exterior.png')
+    method = 'isnet_color'
     try:
         checkpoint_write()
         runtime = agent_home() / 'matte' / 'venv' / 'bin' / 'python'
-        run_worker(runtime, 'matte_color.py', original, base.path, path)
+        run_worker(runtime, 'matte_color.py', original, base.path, *paths)
         checkpoint_write()
-        if not path.exists():
-            failures.append({'method': 'isnet_color', 'error': '原片不适用或颜色区分不足'})
+        if not paths[0].exists():
+            failures.append({'method': method, 'error': '原片不适用或颜色区分不足'})
             return
-        preview = base64.b64decode(backend.render_preview_png(str(path), max_side=384)['png_base64'])
-        metrics = check_color_candidate(base, preview)
-        if not metrics['color_check']['accepted']:
-            failures.append({'method': 'isnet_color', 'error': '结构或校正幅度未通过', **metrics['color_check']})
-            return
-        add_trial(Candidate('isnet_color', path, preview, metrics), candidates, failures, regions)
+        for path in paths:
+            if not path.exists():
+                break
+            method = path.stem
+            checkpoint_write()
+            preview = base64.b64decode(backend.render_preview_png(str(path), max_side=384)['png_base64'])
+            metrics = check_color_candidate(base, preview)
+            if not metrics['color_check']['accepted']:
+                failures.append({'method': method, 'error': '、'.join(metrics['color_check']['problems']),
+                                 **metrics['color_check']})
+                break
+            if method == 'isnet_exterior':
+                if not candidates or candidates[-1].method != 'isnet_color':
+                    break
+                # 第二份必须确实减少外围低透明度像素，且没有损失前景核心或新增孔洞。
+                previous = candidates[-1]
+                _, _, left = _decode_png_to_rgba(previous.preview)
+                _, _, right = _decode_png_to_rgba(preview)
+                removed = sum(a >= 32 > b for a, b in zip(left[3::4], right[3::4]))
+                if (removed < max(4, w*h*0.0003) or metrics['holes'] > previous.metrics['holes']
+                        or any(a >= 128 and b < 96 for a, b in zip(left[3::4], right[3::4]))):
+                    failures.append({'method': method, 'error': '清理外围残留的证据不足'})
+                    break
+                metrics['color_check']['exterior_pixels'] = removed
+            add_trial(Candidate(method, path, preview, metrics), candidates, failures, regions)
     except (CanvasChanged, InterruptedError):
         raise
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        failures.append({'method': 'isnet_color', 'error': type(exc).__name__})
+        failures.append({'method': method, 'error': type(exc).__name__})
 
 
 def combined_trials(backend, root, original, candidates, pair, failures, regions):

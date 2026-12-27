@@ -130,6 +130,7 @@ class WriteScope:
     auto_layout: bool = False
     cost_limit: Callable[[], bool] | None = None
     control: TurnControl | None = None
+    requested_count: int | None = None
 
 
 # 工具可嵌套调用引擎。不同会话的取消信号和画布检查不能共用可变字段。
